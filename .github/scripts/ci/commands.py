@@ -78,9 +78,7 @@ def report(api, repository, number, sha, platform, conclusion, run_url):
     if not re.fullmatch(r"https://[^\s)]+", run_url):
         raise ValueError("Expected an HTTPS workflow run URL")
 
-    status = {"success": "passed", "failure": "failed", "cancelled": "was cancelled"}[
-        conclusion
-    ]
+    status = {"success": "passed", "failure": "failed", "cancelled": "was cancelled"}[conclusion]
     body = (
         f"Supplemental CI **{status}** for **{platform}**, commit `{sha[:7]}`. "
         f"[View workflow run]({run_url}). This requested run is associated with this PR "
