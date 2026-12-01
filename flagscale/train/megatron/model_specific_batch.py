@@ -5,11 +5,13 @@
 import torch
 
 from megatron.core import mpu
+from megatron.core.context_parallel.utils import get_batches_on_this_cp_rank
 from megatron.core.parallel_state import get_context_parallel_group, get_hybrid_data_context_parallel_groups
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank as mtp_on_this_rank_func
-from megatron.core.utils import get_batch_on_this_cp_rank
+from megatron.core.utils import flatten_batch_for_packed_sequences
 from megatron.training import get_args
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.plugin.platform import get_platform
 
 
@@ -31,7 +33,7 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
             torch.distributed.broadcast(item, mpu.get_tensor_model_parallel_src_rank(), group=mpu.get_tensor_model_parallel_group())
 
     if tp_rank == 0:
-        batch = next(data_iterator)
+        batch = dict(next(data_iterator))
         for key in BATCH_KEYS:
             batch[key] = batch[key].to(cur_platform.device(), non_blocking=True) if key in batch and batch[key] is not None else None
     else:
@@ -70,5 +72,13 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         batch["position_ids"] = None
         batch["attention_mask"] = None
 
-    batch = get_batch_on_this_cp_rank(batch, is_hybrid_cp=args.hybrid_context_parallel, cp_group=get_context_parallel_group(), hybrid_cp_group_func=get_hybrid_data_context_parallel_groups)
-    return [batch[key] for key in BATCH_KEYS]
+    batch = flatten_batch_for_packed_sequences(batch)
+    if batch['cu_seqlens'] is not None:
+        update_seqlen_stats_from_cu_seqlens(batch['cu_seqlens'].squeeze(0))
+    return get_batches_on_this_cp_rank(
+        batch,
+        boundary_layout=config.attention_cp_layout,
+        is_hybrid_cp=args.hybrid_context_parallel,
+        cp_group=get_context_parallel_group(),
+        hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+    )

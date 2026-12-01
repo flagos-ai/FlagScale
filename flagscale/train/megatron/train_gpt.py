@@ -234,6 +234,14 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
         dualpipev_stage = get_attr_wrapped_model(model, "dualpipev_stage")
+        batch = get_batch_func(data_iterator, vp_stage, dualpipev_stage)
+
+    padding_mask = packed_seq_params = None
+    if len(batch) == 7:
+        # The provider already prepared the model inputs and packed metadata.
+        tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params, padding_mask = batch
+    else:
+        # The raw batch contains ten fields, including the optional packed offsets.
         (
             attention_mask,
             cu_seqlens,
@@ -245,45 +253,46 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
             max_seqlen,
             position_ids,
             tokens,
-        ) = get_batch_func(data_iterator, vp_stage, dualpipev_stage)
+        ) = batch
 
-    packed_seq_params = None
-    if cu_seqlens is not None:
-        # cu_seqlens / cu_seqlens_padded carry the dataloader's batch dim (1, n).
-        # PackedSeqParams (and TE attention) expect 1-D, so squeeze before use.
-        cu_seqlens = cu_seqlens[0]
-        if cu_seqlens_padded is not None:
-            cu_seqlens_padded = cu_seqlens_padded[0]
-        # Use real (unpadded) cu_seqlens to feed the FLOPs accounting: varlen
-        # attention only computes work for real tokens within each chunk.
-        update_seqlen_stats_from_cu_seqlens(cu_seqlens)
-        cu_seqlens_for_params = cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens  # TODO(asolergi-nv): Currently there is a bug forcing cu_seqlens to be cu_seqlens_padded
-        packed_seq_params = PackedSeqParams(
-            qkv_format="thd",
-            cu_seqlens_q=cu_seqlens_for_params,
-            cu_seqlens_kv=cu_seqlens_for_params,
-            cu_seqlens_q_padded=cu_seqlens_padded,
-            cu_seqlens_kv_padded=cu_seqlens_padded,
-            max_seqlen_q=int(max_seqlen.item()),
-            max_seqlen_kv=int(max_seqlen.item()),
-            local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
-            cp_group=hybrid_cp_group,
-        )
+        if cu_seqlens is not None:
+            # cu_seqlens / cu_seqlens_padded carry the dataloader's batch dim (1, n).
+            # PackedSeqParams (and TE attention) expect 1-D, so squeeze before use.
+            cu_seqlens = cu_seqlens[0]
+            if cu_seqlens_padded is not None:
+                cu_seqlens_padded = cu_seqlens_padded[0]
+            # Use real (unpadded) cu_seqlens to feed the FLOPs accounting: varlen
+            # attention only computes work for real tokens within each chunk.
+            update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+            cu_seqlens_for_params = cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens  # TODO(asolergi-nv): Currently there is a bug forcing cu_seqlens to be cu_seqlens_padded
+            packed_seq_params = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=cu_seqlens_for_params,
+                cu_seqlens_kv=cu_seqlens_for_params,
+                cu_seqlens_q_padded=cu_seqlens_padded,
+                cu_seqlens_kv_padded=cu_seqlens_padded,
+                max_seqlen_q=int(max_seqlen.item()),
+                max_seqlen_kv=int(max_seqlen.item()),
+                local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
+                cp_group=hybrid_cp_group,
+            )
 
     timers('batch-generator').stop()
 
+    padding_kwargs = {"padding_mask": padding_mask} if padding_mask is not None else {}
     with stimer:
         if return_schedule_plan:
             assert args.overlap_moe_expert_parallel_comm, \
                 "overlap_moe_expert_parallel_comm must be enabled to return the schedule plan"
             schedule_plan = model.build_schedule_plan(
-                tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask
+                tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask,
+                packed_seq_params=packed_seq_params, **padding_kwargs,
             )
             return schedule_plan, partial(loss_func, loss_mask, model=model)
         else:
             output_tensor = model(
                 tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask,
-                packed_seq_params=packed_seq_params
+                packed_seq_params=packed_seq_params, **padding_kwargs,
             )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses

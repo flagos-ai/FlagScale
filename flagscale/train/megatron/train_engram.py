@@ -8,7 +8,12 @@ from model_specific_batch import get_batch_for_model_with_all_stage_tokens
 
 
 def get_batch(data_iterator, vp_stage=None, dualpipev_stage=None):
-    return get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage, dualpipev_stage)
+    cp_batch = get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage, dualpipev_stage)
+    batch = cp_batch.get_batch()
+    return (
+        batch['tokens'], batch['labels'], batch['loss_mask'], batch['attention_mask'],
+        batch['position_ids'], cp_batch.get_packed_seq_params(), None,
+    )
 
 
 if __name__ == "__main__":
