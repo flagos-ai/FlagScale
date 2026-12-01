@@ -63,7 +63,7 @@ def _patch_standard_attention_specs(
             attn_spec.module = attention_cls
 
 
-def get_qwen35_language_model_spec(config, patch=True) -> TransformerBlockSubmodules:
+def get_qwen35_language_model_spec(config, patch=True, vp_stage=None) -> TransformerBlockSubmodules:
     """Build hybrid GDN + Attention block spec for Qwen3.5 language model.
 
     Args:
@@ -82,7 +82,7 @@ def get_qwen35_language_model_spec(config, patch=True) -> TransformerBlockSubmod
     # standard SelfAttention + standard MLP)
     block_spec = get_transformer_block_with_experimental_attention_variant_spec(
         config,
-        vp_stage=None,
+        vp_stage=vp_stage,
     )
 
     # This flag only for mtp layer (patch = false).
@@ -137,6 +137,7 @@ def get_mlp_module_spec(
 
 def get_qwen35_mtp_block_spec(args, config):
     mtp_block_spec = None
+    use_te = args.transformer_impl == "transformer_engine"
     if getattr(args, "mtp_num_layers", None) is not None:
         # MTP uses standard SelfAttention (not Qwen35SelfAttention or GDN).
         # Generate an unpatched block spec so MTP gets vanilla SelfAttention.
@@ -145,6 +146,6 @@ def get_qwen35_mtp_block_spec(args, config):
         mtp_block_spec = get_gpt_mtp_block_spec(
             config,
             unpatched_spec,
-            use_transformer_engine=args.use_te,
+            use_transformer_engine=use_te,
         )
     return mtp_block_spec

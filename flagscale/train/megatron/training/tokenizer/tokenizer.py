@@ -8,7 +8,9 @@ megatron.core.tokenizers.utils.build_tokenizer. This module provides:
 2. Each registered tokenizer owns its special token definitions internally
 """
 
+import os
 from collections import OrderedDict
+from collections.abc import Mapping
 
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
 from megatron.core.tokenizers.utils.build_tokenizer import (
@@ -18,7 +20,6 @@ from megatron.core.tokenizers.utils.build_tokenizer import (
 
 from .gpt2_tokenization import AquilaTokenizer
 from .rwkv_tokenization import RWKVTokenizer
-
 
 # ---------------------------------------------------------------------------
 # Tokenizer factory registration system
@@ -44,8 +45,17 @@ def build_tokenizer(args, **kwargs):
     """
     from megatron.training.utils import print_rank_0
 
-    if args.tokenizer_type in _TOKENIZER_FACTORY_REGISTRY:
-        print_rank_0(f'> building {args.tokenizer_type} tokenizer ...')
+    if getattr(args, "sft_message_loss_mask", False):
+        if not args.sft or args.tokenizer_type not in ("HFTokenizerFS", "SFTTokenizer"):
+            raise ValueError("--sft-message-loss-mask requires --sft and HFTokenizerFS or SFTTokenizer")
+        from .qwen_message_tokenizer import QwenMessageLossTokenizer
+
+        path = args.tokenizer_path if args.tokenizer_type == "HFTokenizerFS" else args.tokenizer_model
+        if not path:
+            raise ValueError("Set the checkpoint tokenizer path for message-level SFT masking")
+        tokenizer = QwenMessageLossTokenizer(path)
+    elif args.tokenizer_type in _TOKENIZER_FACTORY_REGISTRY:
+        print_rank_0(f"> building {args.tokenizer_type} tokenizer ...")
         tokenizer = _TOKENIZER_FACTORY_REGISTRY[args.tokenizer_type](args, **kwargs)
     else:
         tokenizer = _upstream_build_tokenizer(args, **kwargs)
@@ -87,12 +97,13 @@ class _AquilaTokenizerFS(_FlagScaleTokenizerBase):
         super().__init__(path=vocab_file)
         special_tokens = []
         if special_tokens_file:
-            special_tokens = open(special_tokens_file, encoding='utf-8').read().split('\n')[:-1]
-        self.tokenizer = AquilaTokenizer(vocab_file, merge_file, errors='replace',
-                                         special_tokens=special_tokens, max_len=None)
-        self.eod_id = self.tokenizer.encoder['</s>']
-        self.cls_id = self.tokenizer.encoder['[CLS]']
-        self.pad_id = self.tokenizer.encoder['<|endoftext|>']
+            special_tokens = open(special_tokens_file, encoding="utf-8").read().split("\n")[:-1]
+        self.tokenizer = AquilaTokenizer(
+            vocab_file, merge_file, errors="replace", special_tokens=special_tokens, max_len=None
+        )
+        self.eod_id = self.tokenizer.encoder["</s>"]
+        self.cls_id = self.tokenizer.encoder["[CLS]"]
+        self.pad_id = self.tokenizer.encoder["<|endoftext|>"]
 
     @property
     def vocab_size(self):
@@ -128,10 +139,24 @@ class _AquilaTokenizerFS(_FlagScaleTokenizerBase):
 class _HFTokenizerFS(_FlagScaleTokenizerBase):
     """HuggingFace AutoTokenizer wrapper."""
 
-    def __init__(self, tokenizer_path):
+    def __init__(self, tokenizer_path, use_fast=True):
         super().__init__(path=tokenizer_path)
         from transformers import AutoTokenizer
-        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+
+        is_local_path = os.path.isabs(tokenizer_path) or os.path.isdir(tokenizer_path)
+        if is_local_path:
+            tokenizer_path = os.path.abspath(tokenizer_path)
+            if not os.path.isdir(tokenizer_path):
+                raise FileNotFoundError(
+                    f"Local tokenizer directory does not exist or is not mounted: {tokenizer_path}"
+                )
+
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_path,
+            trust_remote_code=True,
+            use_fast=use_fast,
+            local_files_only=is_local_path,
+        )
         self.eod_id = self.tokenizer.eos_token_id
         self.cls_id = self.tokenizer.bos_token_id
         self.pad_id = self.tokenizer.pad_token_id
@@ -182,10 +207,10 @@ class _QwenTokenizerFS(_HFTokenizerFS):
     """Qwen tokenizer with custom special tokens."""
 
     def __init__(self, tokenizer_path):
-        super().__init__(tokenizer_path)
-        self.eod_id = self.tokenizer.encode('<|extra_204|>')[0]
-        self.cls_id = self.tokenizer.encode('<|extra_203|>')[0]
-        self.pad_id = self.tokenizer.encode('<|endoftext|>')[0]
+        super().__init__(tokenizer_path, use_fast=False)
+        self.eod_id = self.tokenizer.encode("<|extra_204|>")[0]
+        self.cls_id = self.tokenizer.encode("<|extra_203|>")[0]
+        self.pad_id = self.tokenizer.encode("<|endoftext|>")[0]
 
 
 class _HFTokenizersTokenizerFS(_FlagScaleTokenizerBase):
@@ -194,6 +219,7 @@ class _HFTokenizersTokenizerFS(_FlagScaleTokenizerBase):
     def __init__(self, json_file):
         super().__init__(path=json_file)
         from tokenizers import Tokenizer
+
         self.tokenizer = Tokenizer.from_file(json_file)
         print(f"Vocab size: {self.tokenizer.get_vocab_size()}")
         self.eod_id = self.tokenizer.token_to_id("<|endoftext|>")
@@ -234,9 +260,9 @@ class _Qwen2TokenizerFS(_HFTokenizerFS):
 
     def __init__(self, tokenizer_path, args):
         super().__init__(tokenizer_path)
-        self.eod_id = self.tokenizer.encode('<|extra_204|>')[0]
-        self.cls_id = self.tokenizer.encode('<|extra_203|>')[0]
-        self.pad_id = self.tokenizer.encode('<|endoftext|>')[0]
+        self.eod_id = self.tokenizer.encode("<|extra_204|>")[0]
+        self.cls_id = self.tokenizer.encode("<|extra_203|>")[0]
+        self.pad_id = self.tokenizer.encode("<|endoftext|>")[0]
         assert args.vocab_size is not None
         self._vocab_size = args.vocab_size
 
@@ -249,41 +275,80 @@ class _Qwen2VLTokenizer(_FlagScaleTokenizerBase):
     def __init__(self, tokenizer_path, extra_vocab_size):
         super().__init__(tokenizer_path)
         from transformers import AutoTokenizer
+
         self.tokenizer = AutoTokenizer.from_pretrained(
             tokenizer_path,
             padding_side="right",
             use_fast=True,
             split_special_tokens=False,
             trust_remote_code=True,
-            revision = "main",
-            token = None,
+            revision="main",
+            token=None,
         )
         self.extra_vocab_size = extra_vocab_size
-        self.special_tokens_map = {k:v for k, v in zip(self.tokenizer.all_special_tokens, self.tokenizer.all_special_ids)}
-        self.image_token = '<|image_pad|>'
-        self.video_token = '<|video_pad|>'
-        self.vision_start_token = '<|vision_start|>'
-        self.vision_end_token = '<|vision_end|>'
+        self.special_tokens_map = {
+            k: v for k, v in zip(self.tokenizer.all_special_tokens, self.tokenizer.all_special_ids)
+        }
+        self.image_token = "<|image_pad|>"
+        self.video_token = "<|video_pad|>"
+        self.vision_start_token = "<|vision_start|>"
+        self.vision_end_token = "<|vision_end|>"
 
         from transformers import AutoProcessor
+
         self.processor = AutoProcessor.from_pretrained(
             tokenizer_path,
-            revision = "main",
-            token = None,
+            revision="main",
+            token=None,
         )
         # NOTE: In Qwen2-VL, template in chat_template.json is same within tokenizer_config.json and both can be used.
         # However, in Qwen 2.5-VL, the two templates are different and only the one in chat_template.json is OK.
         self.chat_template = self.processor.chat_template
 
-    def __call__(self, text, return_tensors=None,
-                    padding=None, max_length=None, truncation=None, add_special_tokens=None):
+    def __call__(
+        self,
+        text,
+        return_tensors=None,
+        padding=None,
+        max_length=None,
+        truncation=None,
+        add_special_tokens=None,
+    ):
 
-        return self.tokenizer(text, return_tensors=return_tensors, padding=padding,
-                max_length=max_length, truncation=truncation, add_special_tokens=add_special_tokens)
+        return self.tokenizer(
+            text,
+            return_tensors=return_tensors,
+            padding=padding,
+            max_length=max_length,
+            truncation=truncation,
+            add_special_tokens=add_special_tokens,
+        )
 
-    def apply_chat_template(self, conversations, tokenize:bool=True, **kwargs):
-        return self.tokenizer.apply_chat_template(conversations, tokenize=tokenize, chat_template=self.chat_template, **kwargs)
-    
+    def apply_chat_template(self, conversations, tokenize: bool = True, **kwargs):
+        """Apply the chat template while preserving the legacy return type by default.
+
+        Transformers 5 defaults ``return_dict`` to ``True``, while Transformers 4
+        defaults it to ``False``. FlagScale callers expect token IDs unless they
+        explicitly request a mapping, so keep that contract stable across versions.
+        """
+        return_dict = kwargs.setdefault("return_dict", False)
+        output = self.tokenizer.apply_chat_template(
+            conversations,
+            tokenize=tokenize,
+            chat_template=self.chat_template,
+            **kwargs,
+        )
+
+        # Be defensive around custom/remote tokenizers that ignore return_dict=False.
+        if tokenize and not return_dict and isinstance(output, Mapping):
+            if "input_ids" not in output:
+                raise ValueError(
+                    "Tokenizer returned a mapping without 'input_ids' while tokenize=True"
+                )
+            return output["input_ids"]
+
+        return output
+
     @property
     def vocab_size(self):
         return self.tokenizer.vocab_size + self.extra_vocab_size
@@ -317,25 +382,26 @@ class _Qwen2VLTokenizer(_FlagScaleTokenizerBase):
     @property
     def eos_token_id(self):
         return self.tokenizer.eos_token_id
-    
+
     @property
     def image_token_id(self):
         return self.special_tokens_map[self.image_token]
-    
+
     @property
     def video_token_id(self):
         return self.special_tokens_map[self.video_token]
-    
+
     @property
     def vision_start_token_id(self):
         return self.special_tokens_map[self.vision_start_token]
-    
+
     @property
     def vision_end_token_id(self):
         return self.special_tokens_map[self.vision_end_token]
-    
+
     def encode(self, x):
         return self.tokenizer.encode(x)
+
 
 class _RWKVTokenizerFS(_FlagScaleTokenizerBase):
     """RWKV Trie-based tokenizer."""
@@ -371,6 +437,7 @@ class _RWKVTokenizerFS(_FlagScaleTokenizerBase):
 # Factory functions and registration
 # ---------------------------------------------------------------------------
 
+
 def _build_aquila(args, **kwargs):
     assert args.vocab_file and args.merge_file and args.special_tokens_file
     return _AquilaTokenizerFS(args.vocab_file, args.merge_file, args.special_tokens_file)
@@ -404,7 +471,13 @@ def _build_qwen2(args, **kwargs):
 def _build_qwen2vl(args, **kwargs):
     assert args.tokenizer_path
     tok = _Qwen2VLTokenizer(args.tokenizer_path, args.extra_vocab_size)
-    args.padded_vocab_size = tok.vocab_size
+    # Released VL checkpoints can pad embedding rows beyond the tokenizer vocabulary.
+    args.padded_vocab_size = getattr(args, "vocab_size", None) or tok.vocab_size
+    if args.padded_vocab_size < len(tok.tokenizer):
+        raise ValueError(
+            f"Model vocabulary ({args.padded_vocab_size}) is smaller than the tokenizer "
+            f"including special tokens ({len(tok.tokenizer)}). Set vocab_size or extra_vocab_size."
+        )
     return tok
 
 
@@ -413,11 +486,11 @@ def _build_rwkv(args, **kwargs):
     return _RWKVTokenizerFS(args.tokenizer_path)
 
 
-register_tokenizer_factory('AquilaTokenizerFS', _build_aquila)
-register_tokenizer_factory('HFTokenizerFS', _build_hf)
-register_tokenizer_factory('Llama3TokenizerFS', _build_llama3)
-register_tokenizer_factory('QwenTokenizerFS', _build_qwen)
-register_tokenizer_factory('HFTokenizersTokenizerFS', _build_hftokenizers)
-register_tokenizer_factory('Qwen2TokenizerFS', _build_qwen2)
-register_tokenizer_factory('Qwen2VLTokenizer', _build_qwen2vl)
-register_tokenizer_factory('RWKVTokenizer', _build_rwkv)
+register_tokenizer_factory("AquilaTokenizerFS", _build_aquila)
+register_tokenizer_factory("HFTokenizerFS", _build_hf)
+register_tokenizer_factory("Llama3TokenizerFS", _build_llama3)
+register_tokenizer_factory("QwenTokenizerFS", _build_qwen)
+register_tokenizer_factory("HFTokenizersTokenizerFS", _build_hftokenizers)
+register_tokenizer_factory("Qwen2TokenizerFS", _build_qwen2)
+register_tokenizer_factory("Qwen2VLTokenizer", _build_qwen2vl)
+register_tokenizer_factory("RWKVTokenizer", _build_rwkv)
