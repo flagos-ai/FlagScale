@@ -1,16 +1,22 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
 import pytest
 import torch
 
 from megatron.training import training
 
-from flagscale.train.megatron import train_qwen35
+from flagscale.train import megatron
 
 
 @pytest.mark.parametrize("chunks", [[None], [0], [0, 1], [2, 0, 1]])
 def test_packed_length_stats_count_each_microbatch_once(monkeypatch, chunks):
+    # Match the script directory on sys.path when train_qwen35.py runs as an entry point.
+    monkeypatch.syspath_prepend(str(Path(megatron.__file__).parent))
+    from flagscale.train.megatron import train_qwen35
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(training, "_seqlen_stats_in_iteration", None)
     monkeypatch.setattr(training, "_seqlen_stats_active", False)
