@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include "retention_socket.h"
 
 namespace flagscale::tracing {
 
@@ -375,7 +376,10 @@ class Runtime {
   }
 
   void WorkerLoopImpl() {
-    const int fd = ::open(file_path_.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+    const char* socket = flagscale_trace::collector_path();
+    streaming_ = socket != nullptr;
+    const int fd = streaming_ ? flagscale_trace::connect_collector(socket)
+                              : ::open(file_path_.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
     WriteEvent(fd, MakeProcessStart());
     WriteProbeStatus(fd, 0);
@@ -416,17 +420,24 @@ class Runtime {
       if (batch.empty()) break;
       for (const Event& event : batch) WriteEvent(fd, event);
     }
-    ::fsync(fd);
+    if (!streaming_) ::fsync(fd);
     ::close(fd);
   }
 
   void WriteAll(int fd, const std::string& line) const {
+    if (stream_failed_) return;
     const char* cursor = line.data();
     std::size_t remaining = line.size();
     while (remaining > 0) {
-      const ssize_t written = ::write(fd, cursor, remaining);
+      const ssize_t written = streaming_ ? ::send(fd, cursor, remaining, MSG_NOSIGNAL) : ::write(fd, cursor, remaining);
       if (written < 0 && errno == EINTR) continue;
-      if (written <= 0) return;
+      if (written <= 0) {
+        if (streaming_) {
+          stream_failed_ = true;
+          std::fprintf(stderr, "FlagScale collector write failed: errno=%d\n", errno);
+        }
+        return;
+      }
       cursor += written;
       remaining -= static_cast<std::size_t>(written);
     }
@@ -497,6 +508,8 @@ class Runtime {
     WriteAll(fd, line);
   }
 
+  bool streaming_ = false;
+  mutable bool stream_failed_ = false;
   bool enabled_ = false;
   int rank_ = -1;
   int local_rank_ = -1;

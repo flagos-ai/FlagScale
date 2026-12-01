@@ -20,6 +20,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -31,6 +32,8 @@ from flagscale.runner.heartbeat.health_reader import HardwareHealthReader
 
 logger = logging.getLogger("flagscale.tracing")
 
+_TRACE_SOURCE_PATTERN = re.compile(r"^rank_(\d+)_pid_(\d+)\.jsonl$")
+
 
 class JsonlTailer:
     """Incrementally read complete JSON lines from per-process trace files."""
@@ -39,23 +42,64 @@ class JsonlTailer:
         self.trace_dir = trace_dir
         self._offsets: dict[Path, int] = {}
         self._remainders: dict[Path, str] = {}
+        self.read_errors: dict[str, dict] = {}
+        self._source_paths: dict[tuple[int, int], Path] = {}
+        self._source_issues: dict[tuple[int, int], set[str]] = {}
+
+    @staticmethod
+    def _source_key(path: Path) -> tuple[int, int] | None:
+        match = _TRACE_SOURCE_PATTERN.fullmatch(path.name)
+        if match is None:
+            return None
+        return int(match.group(1)), int(match.group(2))
+
+    def source_issues(self) -> dict[tuple[int, int], tuple[str, ...]]:
+        """Return collector-visible source files and permanent/transient issues."""
+
+        return {
+            source: tuple(sorted(self._source_issues.get(source, set())))
+            for source in self._source_paths
+        }
 
     def poll(self) -> list[dict]:
         events: list[dict] = []
-        for path in sorted(self.trace_dir.glob("rank_*_pid_*.jsonl")):
+        paths = sorted(self.trace_dir.glob("rank_*_pid_*.jsonl"))
+        visible_paths = set(paths)
+        for source, path in self._source_paths.items():
+            if path not in visible_paths:
+                self._source_issues.setdefault(source, set()).add("trace_file_missing")
+
+        for path in paths:
+            source = self._source_key(path)
+            if source is not None:
+                self._source_paths[source] = path
+                issues = self._source_issues.setdefault(source, set())
+                issues.discard("trace_file_missing")
+                issues.discard("trace_read_error")
             offset = self._offsets.get(path, 0)
             try:
                 size = path.stat().st_size
                 if size < offset:
                     offset = 0
                     self._remainders.pop(path, None)
+                    if source is not None:
+                        issues.add("trace_file_truncated")
                 with path.open("r", encoding="utf-8", errors="replace") as file_obj:
                     file_obj.seek(offset)
                     chunk = file_obj.read()
                     self._offsets[path] = file_obj.tell()
             except OSError as exc:
+                self.read_errors[str(path)] = {
+                    "path": str(path),
+                    "error_type": type(exc).__name__,
+                    "errno": exc.errno,
+                    "error": str(exc),
+                }
                 logger.debug("Could not read %s: %s", path, exc)
+                if source is not None:
+                    issues.add("trace_read_error")
                 continue
+            self.read_errors.pop(str(path), None)
 
             if not chunk:
                 continue
@@ -64,14 +108,20 @@ class JsonlTailer:
             for line in lines:
                 if not line.endswith(("\n", "\r")):
                     self._remainders[path] = line
+                    if source is not None:
+                        issues.add("partial_json_record")
                     continue
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     logger.warning("Ignored malformed trace line in %s", path)
+                    if source is not None:
+                        issues.add("malformed_json_record")
                     continue
                 if isinstance(event, dict):
                     events.append(event)
+            if source is not None and path not in self._remainders:
+                issues.discard("partial_json_record")
         return events
 
 
@@ -117,9 +167,24 @@ def run_monitor(args: argparse.Namespace) -> int:
         p2p_match_window_s=args.p2p_match_window,
         missing_exit_timeout_s=args.missing_exit_timeout,
     )
-    tailers = [JsonlTailer(trace_dir)]
+    live = None
+    if getattr(args, "retention_nodes", 0):
+        from .retention_monitor import LiveNodes
+
+        live = LiveNodes(
+            trace_dir,
+            args.run_id,
+            args.retention_nodes,
+            args.local_processes,
+            worker_collectors=getattr(args, "worker_collectors", False),
+        )
+    trace_tailer = live or JsonlTailer(trace_dir)
+    tailers = [trace_tailer]
     if args.heartbeat_dir:
-        tailers.append(JsonlTailer(Path(args.heartbeat_dir)))
+        from flagscale.runner.heartbeat.monitor import JsonlTailer as HeartbeatTailer
+
+        heartbeat_tailer = HeartbeatTailer if live else JsonlTailer
+        tailers.append(heartbeat_tailer(Path(args.heartbeat_dir)))
     hardware_reader = HardwareHealthReader(
         Path(args.heartbeat_dir) if args.heartbeat_dir else trace_dir,
         args.run_id,
@@ -128,7 +193,7 @@ def run_monitor(args: argparse.Namespace) -> int:
     )
     inspector_reader = InspectorReader(
         Path(args.inspector_dir) if args.inspector_dir else trace_dir / "inspector",
-        enabled=bool(args.inspector_dir),
+        enabled=bool(args.inspector_dir) and live is None,
         correlation_window_s=args.inspector_correlation_window,
     )
     stopping = False
@@ -153,16 +218,24 @@ def run_monitor(args: argparse.Namespace) -> int:
                         observed_unix_ns=observed_unix_ns,
                     )
 
+            if live:
+                live.capture_gaps(analyzer)
             scan_unix_ns = time.time_ns()
             hardware_health, _hardware_findings = hardware_reader.poll(scan_unix_ns)
-            inspector = inspector_reader.poll()
+            inspector = live or inspector_reader.poll()
             findings = analyzer.scan(
                 now_monotonic_s=time.monotonic(),
                 now_unix_ns=scan_unix_ns,
                 hardware_health=hardware_health,
                 inspector=inspector,
+                trace_source_issues=trace_tailer.source_issues(),
             )
-            _append_findings(output, findings)
+            if not stopping and not (trace_dir / "stop.requested").exists():
+                if live:
+                    if args.heartbeat_dir:
+                        live.heartbeat_incidents(args.heartbeat_dir, analyzer)
+                    live.freeze_findings(findings, analyzer)
+                _append_findings(output, findings)
 
             exit_code = _completion_exit_code(completion_file)
             if exit_code is not None and exit_code != 0:
@@ -179,7 +252,15 @@ def run_monitor(args: argparse.Namespace) -> int:
                 and time.monotonic() - failed_completion_seen_monotonic_s
                 >= args.failure_grace_period
             )
-            if exit_code == 0 or failure_grace_elapsed:
+            all_nodes_sealed = False
+            if live:
+                all_nodes_sealed = all(
+                    live.statuses.get(i, {}).get("sealed")
+                    or (live.shared / f"node-{i}.final.json").exists()
+                    for i in range(live.count)
+                )
+            stop_requested = live and (trace_dir / "stop.requested").exists()
+            if exit_code == 0 or failure_grace_elapsed or all_nodes_sealed or stop_requested:
                 # One last poll prevents losing lines appended immediately before the
                 # training shell wrote its completion marker. A failed run stays alive
                 # for a bounded grace period so timeout-based crash evidence can mature.
@@ -192,17 +273,33 @@ def run_monitor(args: argparse.Namespace) -> int:
                         )
                 final_unix_ns = time.time_ns()
                 final_hardware_health, _hardware_findings = hardware_reader.poll(final_unix_ns)
-                _append_findings(
-                    output,
-                    analyzer.scan(
-                        now_monotonic_s=time.monotonic(),
-                        now_unix_ns=final_unix_ns,
-                        hardware_health=final_hardware_health,
-                        inspector=inspector_reader.poll(),
-                    ),
+                final_findings = analyzer.scan(
+                    now_monotonic_s=time.monotonic(),
+                    now_unix_ns=final_unix_ns,
+                    hardware_health=final_hardware_health,
+                    inspector=live or inspector_reader.poll(),
+                    trace_source_issues=trace_tailer.source_issues(),
                 )
+                if not stopping and not (trace_dir / "stop.requested").exists():
+                    if live:
+                        live.freeze_findings(final_findings, analyzer)
+                    _append_findings(output, final_findings)
                 break
             time.sleep(args.scan_interval)
+        if live:
+            result = live.finish(analyzer, args.shutdown_timeout)
+            _append_findings(
+                output,
+                analyzer.scan(
+                    now_monotonic_s=time.monotonic(),
+                    now_unix_ns=time.time_ns(),
+                    hardware_health=hardware_reader.poll(time.time_ns())[0],
+                    inspector=live,
+                    trace_source_issues=live.source_issues(),
+                ),
+            )
+            live.acknowledge()
+            return 0 if result["status"] == "complete" else 2
     return 0
 
 
@@ -227,6 +324,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hardware-health-stale-after", type=float, default=180.0)
     parser.add_argument("--inspector-dir")
     parser.add_argument("--inspector-correlation-window", type=float, default=5.0)
+    parser.add_argument("--worker-collectors", action="store_true")
+    parser.add_argument("--retention-nodes", type=int, default=0)
+    parser.add_argument("--local-processes", type=int, default=0)
+    parser.add_argument("--shutdown-timeout", type=float, default=30.0)
     return parser
 
 

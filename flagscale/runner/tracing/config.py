@@ -24,6 +24,8 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
+from flagscale.runner.diagnostics import stop_process_shell_lines
+
 _PROBE_LIBRARY_NAME = "libflagscale_nccl_probe.so"
 
 
@@ -80,6 +82,12 @@ class TraceLaunchConfig:
     monitor_nice: int = 10
     hardware_health_enabled: bool = False
     hardware_health_stale_after_s: float = 180.0
+    peer_hosts: tuple[str, ...] = ()
+    expected_nodes: int = 0
+    local_processes: int = 0
+    shutdown_timeout_s: float = 30.0
+    retention_window_bytes: int = 0
+    processes_per_node: tuple[int, ...] = ()
     inspector_enabled: bool = False
     inspector_plugin_library: str = ""
     inspector_bridge_library: str = ""
@@ -174,6 +182,43 @@ class TraceLaunchConfig:
         else:
             lines.append("unset FLAGSCALE_TRACE_PROFILER_BRIDGE")
 
+        if self.retention_window_bytes:
+            counts = self.processes_per_node or (self.local_processes or 1,) * (
+                self.expected_nodes or 1
+            )
+            local_host = self.peer_hosts[node_rank] if self.peer_hosts else "127.0.0.1"
+            command = [
+                "python",
+                "-m",
+                "flagscale.runner.tracing.retention_node",
+                "--directory",
+                self.trace_dir,
+                "--run-id",
+                self.run_id,
+                "--node",
+                str(node_rank),
+                "--bind",
+                local_host,
+                "--window-bytes",
+                str(self.retention_window_bytes),
+                "--workers",
+                str(counts[node_rank]),
+                "--first-collector",
+                str(sum(counts[:node_rank])),
+            ]
+            if self.heartbeat_dir:
+                command.extend(["--heartbeat-dir", self.heartbeat_dir])
+            for library in (qlib, bridge_library):
+                lines.append(
+                    f"LC_ALL=C grep -aqF FLAGSCALE_TRACE_WORKER_SOCKET_DIR {library} || "
+                    "{ echo 'Rebuild the FlagScale Probe and Profiler bridge for per-worker recording' >&2; exit 1; }"
+                )
+            lines.extend(
+                [
+                    f"FLAGSCALE_TRACE_WORKER_SOCKET_DIR=$({shlex.join(command)}) || exit 1",
+                    "export FLAGSCALE_TRACE_WORKER_SOCKET_DIR",
+                ]
+            )
         # With a shared trace directory, a single analyzer on node zero sees all ranks.
         if node_rank == 0:
             monitor_cmd = [
@@ -207,6 +252,16 @@ class TraceLaunchConfig:
                 "--nice",
                 str(self.monitor_nice),
             ]
+            if self.retention_window_bytes:
+                monitor_cmd.extend(
+                    [
+                        "--retention-nodes",
+                        str(sum(counts)),
+                        "--worker-collectors",
+                        "--shutdown-timeout",
+                        str(self.shutdown_timeout_s),
+                    ]
+                )
             if self.heartbeat_dir:
                 monitor_cmd.extend(
                     [
@@ -252,20 +307,44 @@ class TraceLaunchConfig:
 
     def command_exit_actions(self, node_rank: int) -> list[str]:
         """Return analyzer completion actions for a shared diagnostic wrapper."""
-        if not self.enabled or node_rank != 0:
+        if not self.enabled:
             return []
-        completion = shlex.quote(self.completion_file)
-        return [f"printf '%s\\n' \\$rc > {completion}"]
+        actions = self.publication_lines(node_rank)
+        if node_rank == 0:
+            completion = shlex.quote(self.completion_file)
+            actions.append(f"printf '%s\\n' \\$rc > {completion}")
+        return actions
 
     def stop_shell_lines(self, node_rank: int) -> list[str]:
+        if self.enabled and self.retention_window_bytes:
+            return [self._mark_workers(node_rank, "seal")]
         if not self.enabled or node_rank != 0:
             return []
-        pid_file = shlex.quote(self.monitor_pid_file)
-        return [
-            f"if [ -f {pid_file} ]; then",
-            f'    kill "$(cat {pid_file})" 2>/dev/null || true',
-            "fi",
-        ]
+        return stop_process_shell_lines(
+            self.monitor_pid_file,
+            f"flagscale.runner.tracing.monitor --trace-dir {self.trace_dir}",
+        )
+
+    def publication_lines(self, node_rank: int) -> list[str]:
+        if self.enabled and self.retention_window_bytes:
+            requested = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
+            return [
+                f"if [ \\$rc -ne 0 ] && [ ! -e {requested} ]; then {self._mark_workers(node_rank, 'failed')}; fi",
+                self._mark_workers(node_rank, "seal"),
+            ]
+        return []
+
+    def planned_stop_lines(self):
+        if self.enabled and self.retention_window_bytes:
+            return ["touch " + shlex.quote(os.path.join(self.trace_dir, "stop.requested"))]
+        return []
+
+    def _mark_workers(self, node_rank, kind):
+        from .retention_node import socket_path
+
+        local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(f".{kind}")
+        shared = Path(self.trace_dir) / "retention" / f"{kind}-{node_rank}"
+        return f"if [ -d {shlex.quote(str(local.parent))} ]; then touch {shlex.quote(str(local))}; fi; touch {shlex.quote(str(shared))}"
 
 
 def _default_probe_path() -> str:
@@ -369,6 +448,16 @@ def prepare_trace_launch_config(
     if not isinstance(inspector, dict):
         raise ValueError("tracing.inspector must be a mapping")
     inspector_enabled = _bool(inspector.get("enabled", False), "inspector.enabled")
+    # A bridged NVIDIA H3 run collects bounded evidence by default. The budget
+    # is per host and is shared by its workers.
+    default_window = (
+        32 * 1024 * 1024 if inspector_enabled and inspector.get("bridge_library") else 0
+    )
+    retention_window_bytes = _non_negative_int(
+        raw_dict.get("retention_window_bytes", default_window), "retention_window_bytes"
+    )
+    if retention_window_bytes and not (inspector_enabled and inspector.get("bridge_library")):
+        raise ValueError("Bounded trace retention requires the NVIDIA Profiler bridge")
     inspector_plugin_library = str(
         inspector.get("plugin_library") or os.getenv("NCCL_PROFILER_PLUGIN") or ""
     )
@@ -437,6 +526,7 @@ def prepare_trace_launch_config(
             if heartbeat_config is not None and heartbeat_config.enabled
             else 180.0
         ),
+        retention_window_bytes=retention_window_bytes,
         inspector_enabled=inspector_enabled,
         inspector_plugin_library=inspector_plugin_library,
         inspector_bridge_library=inspector_bridge_library,

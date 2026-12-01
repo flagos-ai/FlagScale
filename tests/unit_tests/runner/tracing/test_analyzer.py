@@ -52,6 +52,21 @@ def _ingest(analyzer, event, observed=1.0, unix_ns=1_000_000_000):
     )
 
 
+def _ingest_probe_start(analyzer, rank):
+    _ingest(analyzer, _event("process_start", rank=rank))
+    _ingest(analyzer, _event("probe_status", rank=rank, dropped_events=0))
+
+
+def test_missing_enter_with_heartbeat_only_has_unknown_trace_coverage():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=2)
+    _ingest(analyzer, _event("comm_init", rank=1, comm_rank=1))
+    _ingest(analyzer, _event("heartbeat", rank=1))
+    _ingest(analyzer, _event("nccl_call", rank=0, comm_rank=0))
+    (finding,) = analyzer.scan(now_monotonic_s=5, now_unix_ns=5_000_000_000)
+    assert finding.details["reason"] == "trace_source_unavailable"
+    assert finding.details["confidence"] == "unknown"
+
+
 def test_missing_enter_reports_live_missing_rank_without_claiming_crash():
     analyzer = TraceAnalyzer(
         run_id=RUN_ID,
@@ -59,6 +74,7 @@ def test_missing_enter_reports_live_missing_rank_without_claiming_crash():
         collective_timeout_s=5,
     )
     _ingest(analyzer, _event("comm_init", rank=0, comm_rank=0))
+    _ingest_probe_start(analyzer, rank=1)
     _ingest(analyzer, _event("comm_init", rank=1, comm_rank=1))
     _ingest(
         analyzer,
@@ -91,6 +107,7 @@ def test_missing_enter_correlates_a_stale_heartbeat_as_suspected_crash():
         heartbeat_timeout_s=3,
         collective_timeout_s=2,
     )
+    _ingest_probe_start(analyzer, rank=1)
     _ingest(analyzer, _event("comm_init", rank=1, comm_rank=1))
     _ingest(analyzer, _event("heartbeat", rank=1), observed=1.0)
     _ingest(analyzer, _event("nccl_call", rank=0, comm_rank=0), observed=1.0)
@@ -606,6 +623,7 @@ def test_missing_enter_is_downgraded_when_probe_dropped_events():
         heartbeat_timeout_s=10,
         collective_timeout_s=2,
     )
+    _ingest_probe_start(analyzer, rank=1)
     _ingest(analyzer, _event("comm_init", rank=1, comm_rank=1))
     _ingest(
         analyzer,
