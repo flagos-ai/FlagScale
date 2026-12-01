@@ -31,4 +31,3 @@ def padding_mask_from_cu_seqlens(
     segment_ids = torch.bucketize(positions, cu_seqlens_padded[1:], right=True)
     offsets = positions - cu_seqlens_padded[:-1][segment_ids]
     return offsets >= real_lengths[segment_ids]
-
