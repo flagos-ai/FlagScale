@@ -16,7 +16,8 @@
 
 # Platform configuration loading script
 # Extracts platform configuration and groups tests by task
-# Usage: source load_platform_config.sh && load_platform_config <platform_name>
+# Usage: source load_platform_config.sh && load_platform_config <platform_name> [train_image]
+# A non-empty train_image overrides ci_train_image from the platform config.
 
 set -euo pipefail
 
@@ -45,13 +46,14 @@ load_platform_config() {
 
     # Extract CI/CD configuration from .github/configs using yq
     echo "Extracting configuration from $CONFIG_FILE"
-    CI_TRAIN_IMAGE=$(/usr/local/bin/yq -r '.ci_train_image // .ci_image // ""' "$CONFIG_FILE")
+    # Candidate builds may supply an image before ci_train_image is promoted.
+    CI_TRAIN_IMAGE=${2:-$(/usr/local/bin/yq -r '.ci_train_image // .ci_image // ""' "$CONFIG_FILE")}
     RUNNER_LABELS=$(/usr/local/bin/yq -o=json -I=0 '.runner_labels' "$CONFIG_FILE")
     VOLUMES=$(/usr/local/bin/yq -o=json -I=0 '.container_volumes' "$CONFIG_FILE")
     CONTAINER_OPTIONS=$(/usr/local/bin/yq -r '.container_options' "$CONFIG_FILE")
     UNIT_TIMEOUT_MINUTES=$(/usr/local/bin/yq -r '.test_matrix.unit.timeout_minutes // 20' "$CONFIG_FILE")
     validate_unit_timeout_minutes "$UNIT_TIMEOUT_MINUTES" "$CONFIG_FILE" || return 1
-    RUNTIME_RECOVERY_TIMEOUT_MINUTES=$(/usr/local/bin/yq -r '.timeouts.runtime_recovery_minutes // 15' "$CONFIG_FILE")
+    RUNTIME_RECOVERY_TIMEOUT_MINUTES=$(/usr/local/bin/yq -r '.timeouts.runtime_recovery_minutes // 60' "$CONFIG_FILE")
     validate_timeout_minutes "$RUNTIME_RECOVERY_TIMEOUT_MINUTES" "$CONFIG_FILE" "runtime recovery timeout_minutes" || return 1
 
     # Extract package manager configuration
