@@ -13,18 +13,28 @@ import json
 import os
 import warnings
 
-rank = int(os.environ.get('RANK', 0))
+rank = int(os.environ.get("RANK", 0))
 
 if rank != 0:
     warnings.filterwarnings("ignore", category=UserWarning)
     warnings.filterwarnings("ignore", category=FutureWarning)
 
 from functools import partial
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import torch
 
+######### FlagScale Begin #########
+# Use FlagScale's tokenizer shim which handles FlagScale-specific tokenizer
+# types (QwenTokenizerFS, etc.) and delegates standard types to upstream.
+from data.packed_seq_utils import padding_mask_from_cu_seqlens
 from gpt_builders import gpt_builder
+from model_provider import model_provider
+from model_specific_batch import (
+    broadcast_loss_scale_on_tp_rank,
+    slice_loss_scale_on_cp_rank,
+)
+
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
@@ -36,8 +46,8 @@ from megatron.core.parallel_state import (
     get_hybrid_data_context_parallel_groups,
 )
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 from megatron.core.transformer.multi_token_prediction import (
+    get_mtp_ranks,
     mtp_on_this_rank as mtp_on_this_rank_func,
 )
 from megatron.core.utils import (
@@ -46,6 +56,8 @@ from megatron.core.utils import (
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
 )
+from megatron.plugin.hetero.parallel_context import get_parallel_context
+from megatron.plugin.platform import get_platform
 from megatron.training import (
     get_args,
     get_timers,
@@ -58,23 +70,11 @@ from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.datasets.fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDataset
+from megatron.training.extra_valid import extra_valid_datasets_provider
+from megatron.training.tokenizer import build_tokenizer
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.training.utils import get_blend_and_blend_per_split, is_first_or_last_pipeline_stage
-from model_provider import model_provider
 
-######### FlagScale Begin #########
-# Use FlagScale's tokenizer shim which handles FlagScale-specific tokenizer
-# types (QwenTokenizerFS, etc.) and delegates standard types to upstream.
-from data.packed_seq_utils import padding_mask_from_cu_seqlens
-from megatron.training.tokenizer import build_tokenizer
-from megatron.training.extra_valid import extra_valid_datasets_provider
-from megatron.plugin.hetero.parallel_context import get_parallel_context
-from megatron.plugin.platform import get_platform
-
-from model_specific_batch import (
-    broadcast_loss_scale_on_tp_rank,
-    slice_loss_scale_on_cp_rank,
-)
 ######### FlagScale End #########
 
 cur_platform = get_platform()
@@ -90,12 +90,24 @@ except ImportError:
 stimer = StragglerDetector()
 
 
-def get_batch(data_iterator, vp_stage: Optional[int] = None, dualpipev_stage: Optional[int] = None):
+def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int | None = None):
     """Generate a batch."""
 
     # See model_specific_batch.BATCH_KEYS for why 'loss_scale' is carried
     # separately from 'loss_mask'.
-    BATCH_KEYS = ["attention_mask", "cu_seqlens", "cu_seqlens_padded", "hybrid_cp_group", "labels", "local_cp_size", "loss_mask", "loss_scale", "max_seqlen", "position_ids", "tokens"]
+    BATCH_KEYS = [
+        "attention_mask",
+        "cu_seqlens",
+        "cu_seqlens_padded",
+        "hybrid_cp_group",
+        "labels",
+        "local_cp_size",
+        "loss_mask",
+        "loss_scale",
+        "max_seqlen",
+        "position_ids",
+        "tokens",
+    ]
 
     args = get_args()
     config = core_transformer_config_from_args(args)
@@ -103,20 +115,49 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None, dualpipev_stage: Op
     cp_size = args.context_parallel_size
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = args.sft
+    is_swift_sft = is_sft and getattr(args, "sft_data_backend", "megatron") == "swift"
     create_attention_mask_in_dataloader = args.create_attention_mask_in_dataloader
-    mtp_on_this_rank = mtp_on_this_rank_func(layout=config.pipeline_model_parallel_layout, mtp_num_layers=config.mtp_num_layers, ignore_virtual=False, vp_stage=vp_stage, ignore_dualpipev=False, dualpipev_stage=dualpipev_stage)
+    mtp_on_this_rank = mtp_on_this_rank_func(
+        layout=config.pipeline_model_parallel_layout,
+        mtp_num_layers=config.mtp_num_layers,
+        ignore_virtual=False,
+        vp_stage=vp_stage,
+        ignore_dualpipev=False,
+        dualpipev_stage=dualpipev_stage,
+    )
     is_hybrid_cp = args.hybrid_context_parallel
 
-    if not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage) and not mtp_on_this_rank and not is_sft:
+    if (
+        not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage)
+        and not mtp_on_this_rank
+        and not is_sft
+    ):
         return [None for _ in BATCH_KEYS]
 
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
         for key in BATCH_KEYS:
-            batch[key] = batch[key].to(cur_platform.device(), non_blocking=True) if key in batch and batch[key] is not None else None
+            batch[key] = (
+                batch[key].to(cur_platform.device(), non_blocking=True)
+                if key in batch and batch[key] is not None
+                else None
+            )
 
-    if tp_rank == 0 and is_sft:
+    seq_length = args.seq_length
+    if getattr(args, "sft_online_packing", False) and args.variable_seq_lengths:
+        # The core TP broadcast allocates its receive buffers from seq_length.
+        seq_length = batch["tokens"].shape[1] if tp_rank == 0 else 0
+        if mpu.get_tensor_model_parallel_world_size() > 1:
+            length = torch.tensor(seq_length, dtype=torch.int64, device=cur_platform.device())
+            torch.distributed.broadcast(
+                length,
+                mpu.get_tensor_model_parallel_src_rank(),
+                group=mpu.get_tensor_model_parallel_group(),
+            )
+            seq_length = int(length.item())
+
+    if tp_rank == 0 and is_swift_sft:
         # SFT packed sequences are variable-length (total <= seq_length); the TP
         # broadcast path allocates fixed (mbs, seq_length) receive buffers, so pad
         # the pack up to seq_length here to keep sender/receiver shapes equal.
@@ -126,32 +167,64 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None, dualpipev_stage: Op
         total = None if physical_cu is None else int(physical_cu.reshape(-1)[-1])
         for key in ("tokens", "labels", "loss_mask", "loss_scale", "position_ids"):
             item = batch.get(key)
-            if item is None or item.shape[-1] >= args.seq_length:
+            if item is None or item.shape[-1] >= seq_length:
                 continue
-            batch[key] = torch.nn.functional.pad(item, (0, args.seq_length - item.shape[-1]))
+            batch[key] = torch.nn.functional.pad(item, (0, seq_length - item.shape[-1]))
         # Append a zero-real-token physical segment for TP-shape padding. Real
         # and physical prefix arrays must retain matching shapes.
-        if cu is not None and total is not None and total < args.seq_length:
+        if cu is not None and total is not None and total < seq_length:
             cu_flat = cu.reshape(-1)
             physical_flat = physical_cu.reshape(-1)
             batch["cu_seqlens"] = torch.cat([cu_flat, cu_flat[-1:]], dim=0).unsqueeze(0)
             batch["cu_seqlens_padded"] = torch.cat(
-                [physical_flat, physical_flat.new_tensor([args.seq_length])], dim=0
+                [physical_flat, physical_flat.new_tensor([seq_length])], dim=0
             ).unsqueeze(0)
             physical_lengths = batch["cu_seqlens_padded"][0].diff()
             batch["max_seqlen"] = physical_lengths.max().reshape_as(batch["max_seqlen"])
 
-    batch = get_batch_on_this_tp_rank(batch, broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(), broadcast_group=mpu.get_tensor_model_parallel_group(), is_sft=is_sft, is_hybrid_cp=is_hybrid_cp, create_attention_mask_in_dataloader=create_attention_mask_in_dataloader, cp_size=cp_size, tp_rank=tp_rank, micro_batch_size=args.micro_batch_size, seq_length=args.seq_length, mtp_on_this_rank=mtp_on_this_rank, pipeline_model_parallel_size=args.pipeline_model_parallel_size, is_pipeline_first_stage=mpu.is_pipeline_first_stage(), is_pipeline_last_stage=mpu.is_pipeline_last_stage(), is_dualpipev=mpu.get_dualpipev_pipeline_model_parallel_world_size() is not None)
-    
+    batch = get_batch_on_this_tp_rank(
+        batch,
+        broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
+        broadcast_group=mpu.get_tensor_model_parallel_group(),
+        is_sft=is_sft,
+        is_hybrid_cp=is_hybrid_cp,
+        create_attention_mask_in_dataloader=create_attention_mask_in_dataloader,
+        cp_size=cp_size,
+        tp_rank=tp_rank,
+        micro_batch_size=args.micro_batch_size,
+        seq_length=seq_length,
+        mtp_on_this_rank=mtp_on_this_rank,
+        pipeline_model_parallel_size=args.pipeline_model_parallel_size,
+        is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
+        is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
+        is_dualpipev=mpu.get_dualpipev_pipeline_model_parallel_world_size() is not None,
+    )
+
     # Upstream's broadcast covers a fixed key set; 'loss_scale' is carried here.
     batch = broadcast_loss_scale_on_tp_rank(
-        batch, args, tp_rank, mpu.get_tensor_model_parallel_src_rank(),
-        mpu.get_tensor_model_parallel_group(), args.seq_length,
+        batch,
+        args,
+        tp_rank,
+        mpu.get_tensor_model_parallel_src_rank(),
+        mpu.get_tensor_model_parallel_group(),
+        seq_length,
     )
 
     if not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage) and not mtp_on_this_rank:
         assert is_sft
-        return None, batch['cu_seqlens'], batch['cu_seqlens_padded'], None, None, None, None, None, batch['max_seqlen'], None, None
+        return (
+            None,
+            batch["cu_seqlens"],
+            batch["cu_seqlens_padded"],
+            None,
+            None,
+            None,
+            None,
+            None,
+            batch["max_seqlen"],
+            None,
+            None,
+        )
 
     cp_group = get_context_parallel_group()
     batch = get_batch_on_this_cp_rank(
@@ -184,8 +257,8 @@ SPIKY_LOSS_FACTOR = 10
 def loss_func(
     loss_mask: torch.Tensor,
     output_tensor: torch.Tensor,
-    loss_scale: Optional[torch.Tensor] = None,
-    model: Optional[GPTModel] = None,
+    loss_scale: torch.Tensor | None = None,
+    model: GPTModel | None = None,
 ):
     """Loss function.
 
@@ -206,7 +279,7 @@ def loss_func(
     """
     args = get_args()
 
-    if has_nvidia_modelopt and getattr(args, 'modelopt_enabled', False):  # [ModelOpt]
+    if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):  # [ModelOpt]
         assert loss_scale is None, "a non-binary loss_scale is not supported with ModelOpt"
         loss, num_tokens, report = loss_func_modelopt(loss_mask, output_tensor, model=model)
     else:
@@ -221,7 +294,7 @@ def loss_func(
         loss = torch.sum(losses * loss_mask)
 
         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-        report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+        report = {"lm loss": torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
@@ -259,11 +332,11 @@ def loss_func(
 
 def _padding_mask_from_cu_seqlens(
     cu_seqlens: torch.Tensor,
-    cu_seqlens_padded: Optional[torch.Tensor],
+    cu_seqlens_padded: torch.Tensor | None,
     local_seq_length: int,
     micro_batch_size: int,
     use_contiguous_cp: bool,
-) -> Optional[torch.Tensor]:
+) -> torch.Tensor | None:
     """Recover the local MoE padding mask from real and physical THD boundaries."""
     padding_mask = padding_mask_from_cu_seqlens(cu_seqlens, cu_seqlens_padded)
     if padding_mask is None:
@@ -288,7 +361,9 @@ def _padding_mask_from_cu_seqlens(
     return padding_mask.unsqueeze(0).expand(micro_batch_size, -1)
 
 
-def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = False, get_batch_func=get_batch):
+def forward_step(
+    data_iterator, model: GPTModel, return_schedule_plan: bool = False, get_batch_func=get_batch
+):
     """Forward training step.
 
     Args:
@@ -300,7 +375,7 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     timers = get_timers()
 
     # Get the batch.
-    timers('batch-generator', log_level=2).start()
+    timers("batch-generator", log_level=2).start()
     global stimer
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
@@ -347,15 +422,17 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
         # DSv4 consumes the same batch on every virtual pipeline chunk. Count
         # it once per physical rank; consume_seqlen_stats_in_iteration already
         # removes TP/CP/PP replication, but not virtual chunks.
-        if (
-            getattr(args, "experimental_attention_variant", None) != "dsv4_hybrid"
-            or vp_stage in (None, 0)
+        if getattr(args, "experimental_attention_variant", None) != "dsv4_hybrid" or vp_stage in (
+            None,
+            0,
         ):
             update_seqlen_stats_from_cu_seqlens(cu_seqlens)
         cu_seqlens_for_params = (
             cu_seqlens
             if getattr(args, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
+            else cu_seqlens_padded
+            if cu_seqlens_padded is not None
+            else cu_seqlens
         )
         packed_seq_params = PackedSeqParams(
             qkv_format="thd",
@@ -369,21 +446,32 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
             cp_group=hybrid_cp_group,
         )
 
-    timers('batch-generator').stop()
+    timers("batch-generator").stop()
 
     with stimer:
         if return_schedule_plan:
-            assert args.overlap_moe_expert_parallel_comm, \
+            assert args.overlap_moe_expert_parallel_comm, (
                 "overlap_moe_expert_parallel_comm must be enabled to return the schedule plan"
+            )
             schedule_plan = model.build_schedule_plan(
-                tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask,
-                packed_seq_params=packed_seq_params, padding_mask=padding_mask,
+                tokens,
+                position_ids,
+                attention_mask,
+                labels=labels,
+                loss_mask=loss_mask,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
             )
             return schedule_plan, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
         else:
             output_tensor = model(
-                tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask,
-                packed_seq_params=packed_seq_params, padding_mask=padding_mask,
+                tokens,
+                position_ids,
+                attention_mask,
+                labels=labels,
+                loss_mask=loss_mask,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
             )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
@@ -399,9 +487,11 @@ def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
         return False
     elif is_packed_sequence:
         return True
-    return (
-        is_first_or_last_pipeline_stage(vp_stage)
-        or mtp_on_this_rank_func(layout=config.pipeline_model_parallel_layout, mtp_num_layers=config.mtp_num_layers, ignore_virtual=False, vp_stage=vp_stage)
+    return is_first_or_last_pipeline_stage(vp_stage) or mtp_on_this_rank_func(
+        layout=config.pipeline_model_parallel_layout,
+        mtp_num_layers=config.mtp_num_layers,
+        ignore_virtual=False,
+        vp_stage=vp_stage,
     )
 
 
@@ -409,8 +499,8 @@ def core_gpt_dataset_config_from_args(args: Any) -> GPTDatasetConfig:
     tokenizer = build_tokenizer(args)
 
     # Sometimes --data-path is too long, instead we parse it from a file.
-    blend: Optional[Tuple[List[str], Optional[List[float]]]]
-    blend_per_split: Optional[List[Optional[Tuple[List[str], Optional[List[float]]]]]]
+    blend: tuple[list[str], list[float] | None] | None
+    blend_per_split: list[tuple[list[str], list[float] | None] | None] | None
     blend, blend_per_split = get_blend_and_blend_per_split(args)
 
     sequences_per_dataset = None
@@ -487,6 +577,48 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     if config is None:
         config = core_gpt_dataset_config_from_args(args)
 
+    if getattr(args, "sft_online_packing", False):
+        from megatron.training.datasets.streaming_sft_dataset import StreamingPackedSFTDataset
+
+        if not args.sft or args.micro_batch_size != 1 or args.context_parallel_size != 1:
+            raise ValueError("Online text SFT packing requires SFT, micro batch size 1 and CP=1")
+        if args.sft_packing_window_size < 1:
+            raise ValueError("sft_packing_window_size must be positive")
+        if args.full_validation or args.dataloader_type == "external":
+            raise ValueError("Online packing uses a step-based, internally managed data loader")
+        if config.create_attention_mask or config.reset_attention_mask or config.reset_position_ids:
+            raise ValueError(
+                "Online SFT packing uses THD boundaries for attention and position resets"
+            )
+        if not is_dataset_built_on_rank(vp_stage, is_packed_sequence=True):
+            return None, None, None
+        if config.blend is not None:
+            sources = [(config.blend, split) for split in config.split_matrix]
+        else:
+            sources = [(blend, (0.0, 1.0)) for blend in config.blend_per_split]
+        print_rank_0(
+            f"> online SFT packing: {args.sft_packing_window_size} x "
+            f"{config.sequence_length} token window per input worker"
+        )
+        pad_to_multiple = None
+        if args.variable_seq_lengths:
+            pad_to_multiple = args.tensor_model_parallel_size if args.sequence_parallel else 1
+        return tuple(
+            StreamingPackedSFTDataset(
+                blend,
+                config.tokenizer,
+                config.sequence_length,
+                args.sft_packing_window_size,
+                config.random_seed,
+                mpu.get_data_parallel_rank(),
+                mpu.get_data_parallel_world_size(),
+                split,
+                pad_to_multiple=pad_to_multiple,
+            )
+            if blend and split and num_samples
+            else None
+            for (blend, split), num_samples in zip(sources, train_val_test_num_samples)
+        )
 
     # ms-swift online SFT data backend (Phase 1): bypass the BlendedMegatron
     # builder and return SwiftSFTDataset instances directly. The custom collator
@@ -535,7 +667,9 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
 
-    is_dataset_built = partial(is_dataset_built_on_rank, vp_stage=vp_stage, is_packed_sequence=is_packed_sequence)
+    is_dataset_built = partial(
+        is_dataset_built_on_rank, vp_stage=vp_stage, is_packed_sequence=is_packed_sequence
+    )
     train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
         dataset_type, train_val_test_num_samples, is_dataset_built, config
     ).build()
@@ -545,7 +679,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     return train_ds, valid_ds, test_ds
 
 
-def get_embedding_ranks(pp_ranks: List[int]):
+def get_embedding_ranks(pp_ranks: list[int]):
     """Get the embedding ranks."""
     embedding_ranks = [pp_ranks[0]]
     if len(pp_ranks) > 1:
@@ -560,7 +694,9 @@ def get_embedding_ranks(pp_ranks: List[int]):
     return embedding_ranks
 
 
-def main(model_builder=gpt_builder, get_batch_func=get_batch, build_dataset_on_all_pipeline_stages=False):
+def main(
+    model_builder=gpt_builder, get_batch_func=get_batch, build_dataset_on_all_pipeline_stages=False
+):
     # Timestamp right after entering __main__ block (after all imports/library setup)
     _MAIN_ENTRY_TIME = time.time()
 
@@ -568,7 +704,7 @@ def main(model_builder=gpt_builder, get_batch_func=get_batch, build_dataset_on_a
     set_startup_timestamps(program_start=_PROGRAM_START_TIME, main_entry=_MAIN_ENTRY_TIME)
 
     # Temporary for transition to core datasets
-    setattr(train_valid_test_datasets_provider, "is_distributed", True)
+    train_valid_test_datasets_provider.is_distributed = True
 
     ######### FlagScale Begin #########
     extra_valid_datasets_provider.is_distributed = True
@@ -579,11 +715,12 @@ def main(model_builder=gpt_builder, get_batch_func=get_batch, build_dataset_on_a
 
     args = parse_and_validate_args(
         extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
-        args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
+        args_defaults={"tokenizer_type": "GPT2BPETokenizer"},
     )
     args.build_dataset_on_all_pipeline_stages = build_dataset_on_all_pipeline_stages
     full_config = pretrain_cfg_container_from_args(args)
-    pretrain_func(full_config,
+    pretrain_func(
+        full_config,
         train_valid_test_datasets_provider,
         partial(model_provider, model_builder),
         ModelType.encoder_or_decoder,
