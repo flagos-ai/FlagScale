@@ -12,8 +12,8 @@ _TRAIN_START_TIME = time.time()
 # Startup timestamps for tracking program initialization phases
 _STARTUP_TIMESTAMPS = {
     'program_start': None,  # Set by entry script before imports
-    'main_entry': None,     # Set by entry script at start of __main__
-    'pretrain_entry': None, # Set at top of pretrain()
+    'main_entry': None,  # Set by entry script at start of __main__
+    'pretrain_entry': None,  # Set at top of pretrain()
 }
 
 
@@ -64,22 +64,23 @@ from .log_handler import CustomHandler
 ######### FlagScale Begin #########
 import json
 import socket
+
 ######### FlagScale Begin #########
 
 # Make default logging level INFO, but filter out all log messages not from MCore.
 logging.basicConfig(handlers=[CustomHandler()], level=logging.INFO)
 from .theoretical_memory_usage import report_theoretical_memory
 
-_LEGACY_TRAIN_START_TIME = time.time() # NOTE(asolergi-nv): Legacy timestamp
+_LEGACY_TRAIN_START_TIME = time.time()  # NOTE(asolergi-nv): Legacy timestamp
 
 import torch
 
 try:
     from megatron.rl import rl_utils
+
     has_rl_utils = True
 except ImportError:
     has_rl_utils = False
-
 
 # Canonical list of RL timer names to include in timers_to_log.
 # When the profiling branch is merged, this will be imported from rl_profiling
@@ -240,6 +241,7 @@ from megatron.training.utils import is_hybrid_model
 
 try:
     from torch_memory_saver import torch_memory_saver
+
     torch_memory_saver.hook_mode = "torch"
     HAVE_TORCH_MEMORY_SAVER = True
 except ImportError:
@@ -292,10 +294,9 @@ from .utils import (
 
 stimer = StragglerDetector()
 
-
 ########## FlagScale Begin ##########
 from megatron.training.global_vars import get_spiky_loss_detector
-from megatron.training.peft import PEFT # Import PEFT from peft module
+from megatron.training.peft import PEFT  # Import PEFT from peft module
 from megatron.plugin.hetero.parallel_context import get_parallel_context
 from flagscale.runner.straggler import (
     OptionalSectionContext,
@@ -310,6 +311,7 @@ from flagscale.train.perf_monitor.hooks import (
 )
 
 from megatron.plugin.platform import get_platform
+
 cur_platform = get_platform()
 
 # Register FlagScale training overrides before decorated functions are called.
@@ -381,6 +383,8 @@ def _is_global_rank_zero() -> bool:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return torch.distributed.get_rank() == 0
     return True
+
+
 ########## FlagScale End ##########
 
 
@@ -484,32 +488,32 @@ def _dsv4_hybrid_self_attention_flops(
     # Two projections per layer (wkv + wgate): ``hidden -> coff * v_head_dim``.
     # ratio == 4: coff = 2 (overlapping windows); ratio == 128: coff = 1.
     main_compressor_term = (
-        n_layers_r4 * hidden_size * (2 * v_head_dim) * 2
-        + n_layers_r128 * hidden_size * (1 * v_head_dim) * 2
+            n_layers_r4 * hidden_size * (2 * v_head_dim) * 2
+            + n_layers_r128 * hidden_size * (1 * v_head_dim) * 2
     )
 
     # ---- r=4 layers: sparse attention + indexer ----
     sparse_attn_r4_core = 0
     if n_layers_r4 > 0 and not csa_dense_mode:
         assert (
-            dsa_indexer_n_heads is not None
+                dsa_indexer_n_heads is not None
         ), "dsa_indexer_n_heads must be set for dsv4_hybrid with ratio==4 layers."
         assert (
-            dsa_indexer_head_dim is not None
+                dsa_indexer_head_dim is not None
         ), "dsa_indexer_head_dim must be set for dsv4_hybrid with ratio==4 layers."
         assert (
-            dsa_indexer_topk is not None
+                dsa_indexer_topk is not None
         ), "dsa_indexer_topk must be set for dsv4_hybrid with ratio==4 layers."
         effective_topk_4 = min(dsa_indexer_topk, seq_length // 4)
         avg_comp_4 = effective_topk_4 * (1 - effective_topk_4 * 4 / (2 * seq_length))
         sparse_attn_r4 = (
-            n_layers_r4 * num_attention_heads * (csa_window_size + avg_comp_4) * v_head_dim * 2
+                n_layers_r4 * num_attention_heads * (csa_window_size + avg_comp_4) * v_head_dim * 2
         )
         # Indexer token-linear: compressor (coff=2, wkv + wgate), Q proj, weights proj.
         indexer_token_term = (
-            n_layers_r4 * hidden_size * (2 * dsa_indexer_head_dim) * 2
-            + n_layers_r4 * q_lora_rank * dsa_indexer_n_heads * dsa_indexer_head_dim
-            + n_layers_r4 * hidden_size * dsa_indexer_n_heads
+                n_layers_r4 * hidden_size * (2 * dsa_indexer_head_dim) * 2
+                + n_layers_r4 * q_lora_rank * dsa_indexer_n_heads * dsa_indexer_head_dim
+                + n_layers_r4 * hidden_size * dsa_indexer_n_heads
         )
         # Indexer L^2: scoring each query against ~L/4 compressed positions.
         indexer_scoring_core = n_layers_r4 * dsa_indexer_n_heads * dsa_indexer_head_dim / 4
@@ -522,15 +526,17 @@ def _dsv4_hybrid_self_attention_flops(
         indexer_scoring_core = 0
 
     token_linear = (
-        mla_proj_term
-        + sparse_attn_r0
-        + sparse_attn_r4
-        + sparse_attn_r128_window
-        + main_compressor_term
-        + indexer_token_term
+            mla_proj_term
+            + sparse_attn_r0
+            + sparse_attn_r4
+            + sparse_attn_r128_window
+            + main_compressor_term
+            + indexer_token_term
     )
     core = sparse_attn_r128_core + sparse_attn_r4_core + indexer_scoring_core
     return token_linear, core
+
+
 ########## FlagScale End ##########
 
 
@@ -641,10 +647,10 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
 
 
 def num_floating_point_operations(
-    args,
-    batch_size,
-    seqlen_squared_sum_in_batch=None,
-    total_real_tokens_in_batch=None,
+        args,
+        batch_size,
+        seqlen_squared_sum_in_batch=None,
+        total_real_tokens_in_batch=None,
 ):
     """Compute the number of floating-point operations for one global batch.
 
@@ -681,7 +687,7 @@ def num_floating_point_operations(
     def mlp_layer_flops(total_tokens, hidden_size, expansion=4.0, swiglu=False):
         """Calculate FLOPs for an MLP layer."""
         scale_factor = 3.0 / 2.0 if swiglu else 1.0
-        return 4 * expansion * scale_factor * total_tokens * hidden_size**2
+        return 4 * expansion * scale_factor * total_tokens * hidden_size ** 2
 
     def moe_layer_flops(total_tokens, hidden_size, moe_ffn_hidden_size,
                         shared_expert_ffn_hidden_size, num_experts_routed_to,
@@ -701,8 +707,8 @@ def num_floating_point_operations(
         return routed_flops + shared_flops
 
     def attn_layer_flops(
-        total_tokens, seqlen_squared_sum, hidden_size, num_heads, gqa=True,
-        gqa_groups=8, kv_channels=None,
+            total_tokens, seqlen_squared_sum, hidden_size, num_heads, gqa=True,
+            gqa_groups=8, kv_channels=None,
     ):
         """Calculate FLOPs for an attention layer.
 
@@ -718,9 +724,9 @@ def num_floating_point_operations(
         # 4 * total_tokens * h * p * (h + h*(g/n)): QKV + output projections (fwd*3, with FMA*2).
         # 2 * sum(L^2) * h * p: core attention (causal mask -> /2 cancels with FMA *2).
         return (
-            4 * total_tokens * hidden_size * p
-            * (hidden_size + hidden_size * (g / num_heads))
-            + 2 * seqlen_squared_sum * hidden_size * p
+                4 * total_tokens * hidden_size * p
+                * (hidden_size + hidden_size * (g / num_heads))
+                + 2 * seqlen_squared_sum * hidden_size * p
         )
 
     def mamba_layer_flops(total_tokens, hidden_size, state_dim=16,
@@ -734,14 +740,14 @@ def num_floating_point_operations(
         else:
             nheads = d_in // head_dim
         return (
-            (
-                2
-                * total_tokens
-                * hidden_size
-                * (2 * d_in + 2 * num_groups * state_dim + nheads)
-            )  # in_proj
-            + (7 * total_tokens * d_in * state_dim)  # scan
-            + (2 * total_tokens * d_in * hidden_size)  # out_proj
+                (
+                        2
+                        * total_tokens
+                        * hidden_size
+                        * (2 * d_in + 2 * num_groups * state_dim + nheads)
+                )  # in_proj
+                + (7 * total_tokens * d_in * state_dim)  # scan
+                + (2 * total_tokens * d_in * hidden_size)  # out_proj
         )
 
     def gdn_layer_flops(total_tokens, hidden_size,
@@ -752,8 +758,8 @@ def num_floating_point_operations(
         qk_dim = qk_head_dim * num_qk_heads
         v_dim = v_head_dim * num_v_heads
         return (
-            2 * total_tokens * (
-                # in_proj: hidden_size -> (2*qk_dim + 2*v_dim + 2*num_v_heads)
+                2 * total_tokens * (
+            # in_proj: hidden_size -> (2*qk_dim + 2*v_dim + 2*num_v_heads)
                 hidden_size * (2 * qk_dim + 2 * v_dim + 2 * num_v_heads)
                 # conv1d
                 + conv_kernel_dim * (2 * qk_dim + v_dim)
@@ -761,7 +767,7 @@ def num_floating_point_operations(
                 + num_v_heads * (v_head_dim ** 2) * 4
                 # out_proj: v_dim -> hidden_size
                 + hidden_size * v_dim
-            )
+        )
         )
 
     def hybrid_flops(total_tokens, seqlen_squared_sum, hidden_size,
@@ -792,9 +798,9 @@ def num_floating_point_operations(
                                                  shared_expert_ffn_hidden_size, num_experts_routed_to,
                                                  moe_latent_size, swiglu) +
                 num_gdn_layers * gdn_layer_flops(total_tokens, hidden_size,
-                                                  gdn_qk_head_dim, gdn_v_head_dim,
-                                                  gdn_num_qk_heads, gdn_num_v_heads,
-                                                  gdn_conv_kernel_dim) +
+                                                 gdn_qk_head_dim, gdn_v_head_dim,
+                                                 gdn_num_qk_heads, gdn_num_v_heads,
+                                                 gdn_conv_kernel_dim) +
                 (2 * total_tokens * hidden_size * vocab_size * (1 + mtp_num_layers))  # logits computation
         )
         return flops_fwd * 3
@@ -965,29 +971,29 @@ def num_floating_point_operations(
             gate_projection_size = query_projection_size if args.attention_output_gate else 0
             # Token-linear part of self-attention (QKV projection + output projection).
             standard_self_attn_term = (
-                forward_backward_expansion_factor
-                * fma_expansion_factor
-                * (
-                    ## qkv proj
-                    args.hidden_size
+                    forward_backward_expansion_factor
+                    * fma_expansion_factor
                     * (
-                        query_projection_size
-                        + key_projection_size
-                        + value_projection_size
-                        + gate_projection_size
+                        ## qkv proj
+                            args.hidden_size
+                            * (
+                                    query_projection_size
+                                    + key_projection_size
+                                    + value_projection_size
+                                    + gate_projection_size
+                            )
+                            ## out proj
+                            + query_projection_size
+                            * args.hidden_size
                     )
-                    ## out proj
-                    + query_projection_size
-                    * args.hidden_size
-                )
             )
             # Core-attention (L^2) part: ``QK^T`` and ``(softmax(QK^T)) V``.
             standard_self_attn_core_term = (
-                forward_backward_expansion_factor
-                * fma_expansion_factor
-                * query_projection_size
-                / 2  # causal mask (only half of the mask is non-zero)
-                * 2  # QK^T and (QK^T)V
+                    forward_backward_expansion_factor
+                    * fma_expansion_factor
+                    * query_projection_size
+                    / 2  # causal mask (only half of the mask is non-zero)
+                    * 2  # QK^T and (QK^T)V
             )
 
         if is_linear_attention_variant(args.experimental_attention_variant):
@@ -1029,23 +1035,23 @@ def num_floating_point_operations(
                 qk_dim = qk_head_dim * num_qk_heads
                 v_dim = v_head_dim * num_v_heads
                 linear_self_attn_term = (
-                    forward_backward_expansion_factor
-                    * fma_expansion_factor
-                    * (
-                        ## in proj
-                        args.hidden_size
-                        * (2 * qk_dim + 2 * v_dim + 2 * num_v_heads)
-                        ## conv1d
-                        + args.linear_conv_kernel_dim
-                        * (2 * qk_dim + v_dim)
-                        ## gated delta rule
-                        + num_v_heads
-                        * (v_head_dim ** 2)
-                        * 4  # KK^T, VK^T, S(a(I-bKK^T)), and SQ
-                        ## out proj
-                        + args.hidden_size
-                        * v_dim
-                    )
+                        forward_backward_expansion_factor
+                        * fma_expansion_factor
+                        * (
+                            ## in proj
+                                args.hidden_size
+                                * (2 * qk_dim + 2 * v_dim + 2 * num_v_heads)
+                                ## conv1d
+                                + args.linear_conv_kernel_dim
+                                * (2 * qk_dim + v_dim)
+                                ## gated delta rule
+                                + num_v_heads
+                                * (v_head_dim ** 2)
+                                * 4  # KK^T, VK^T, S(a(I-bKK^T)), and SQ
+                                ## out proj
+                                + args.hidden_size
+                                * v_dim
+                        )
                 )
             else:
                 raise ValueError(
@@ -1069,60 +1075,60 @@ def num_floating_point_operations(
         # Token-linear FLOPs scale with the real (unpadded) token count.
         # For BSHD this falls back to ``batch_size * seq_length`` (no padding).
         total_floating_point_operations = (
-            total_real_tokens_in_batch
-            * (
-                # MLP
-                forward_backward_expansion_factor
-                * fma_expansion_factor
-                * args.hidden_size
+                total_real_tokens_in_batch
                 * (
-                    # dense layer (deepseek v2, v3 style)
-                    (args.ffn_hidden_size * ffn_expansion_factor)
-                    * num_dense_layers
-                    # routed experts
-                    + (
-                        (moe_ffn_hidden_size * num_experts_routed_to * ffn_expansion_factor)
-                        if moe_latent_size is None
-                        else (
-                            (
-                                moe_ffn_hidden_size
-                                * num_experts_routed_to
-                                * ffn_expansion_factor
-                                * moe_latent_size
-                                / args.hidden_size
-                            )  # Routed experts run on moe_latent_size.
-                            + 2 * moe_latent_size  # Up proj and down proj.
+                    # MLP
+                        forward_backward_expansion_factor
+                        * fma_expansion_factor
+                        * args.hidden_size
+                        * (
+                            # dense layer (deepseek v2, v3 style)
+                                (args.ffn_hidden_size * ffn_expansion_factor)
+                                * num_dense_layers
+                                # routed experts
+                                + (
+                                    (moe_ffn_hidden_size * num_experts_routed_to * ffn_expansion_factor)
+                                    if moe_latent_size is None
+                                    else (
+                                            (
+                                                    moe_ffn_hidden_size
+                                                    * num_experts_routed_to
+                                                    * ffn_expansion_factor
+                                                    * moe_latent_size
+                                                    / args.hidden_size
+                                            )  # Routed experts run on moe_latent_size.
+                                            + 2 * moe_latent_size  # Up proj and down proj.
+                                    )
+                                )
+                                * num_moe_layers
+                                # Shared Experts.
+                                + (shared_expert_ffn_hidden_size * ffn_expansion_factor)
+                                * num_moe_layers
                         )
-                    )
-                    * num_moe_layers
-                    # Shared Experts.
-                    + (shared_expert_ffn_hidden_size * ffn_expansion_factor)
-                    * num_moe_layers
+                        # Self Attention (token-linear part).
+                        + self_attn_term
+                        # MTP norms and proj
+                        + forward_backward_expansion_factor
+                        * fma_expansion_factor
+                        * mtp_num_layers
+                        * (
+                            # MTP eh norm + final nrom
+                                3 * args.hidden_size
+                                # MTH eh proj
+                                + 2 * args.hidden_size * args.hidden_size
+                        )
+                        # Logit.
+                        + forward_backward_expansion_factor
+                        * fma_expansion_factor
+                        * args.hidden_size
+                        * args.padded_vocab_size
+                        * (mtp_num_layers + 1)  # MTP + final logit
                 )
-                # Self Attention (token-linear part).
-                + self_attn_term
-                # MTP norms and proj
-                + forward_backward_expansion_factor
-                * fma_expansion_factor
-                * mtp_num_layers
-                * (
-                    # MTP eh norm + final nrom
-                    3 * args.hidden_size
-                    # MTH eh proj
-                    + 2 * args.hidden_size * args.hidden_size
-                )
-                # Logit.
-                + forward_backward_expansion_factor
-                * fma_expansion_factor
-                * args.hidden_size
-                * args.padded_vocab_size
-                * (mtp_num_layers + 1)  # MTP + final logit
-            )
-            # Self Attention (core L^2 part). For BSHD the default
-            # ``seqlen_squared_sum_in_batch = batch_size * seq_length^2`` recovers the
-            # original ``batch * seq^2 * Q_proj`` term; for THD this uses the actual
-            # ragged ``sum(L_i^2)`` and so undercounts the BSHD figure correctly.
-            + seqlen_squared_sum_in_batch * self_attn_core_term
+                # Self Attention (core L^2 part). For BSHD the default
+                # ``seqlen_squared_sum_in_batch = batch_size * seq_length^2`` recovers the
+                # original ``batch * seq^2 * Q_proj`` term; for THD this uses the actual
+                # ragged ``sum(L_i^2)`` and so undercounts the BSHD figure correctly.
+                + seqlen_squared_sum_in_batch * self_attn_core_term
         )
         return total_floating_point_operations
 
@@ -1234,7 +1240,7 @@ def get_start_time_from_progress_log():
                     start_time = line_tokens[0]
                     start_num_floating_point_operations = latest_num_floating_point_operations
     assert (
-        start_time is not None and start_num_floating_point_operations is not None
+            start_time is not None and start_num_floating_point_operations is not None
     ), "Should have seen at least one 'Starting job' entry with same world_size"
     print_rank_0(f"megatron.training.get_start_time_from_progress_log: "
                  f"{start_time=}, {start_num_floating_point_operations=}")
@@ -1251,8 +1257,8 @@ def preprocess_common_state_dict(common_state_dict):
     preprocessed_common_state_dict['args'].pop('local_rank', None)
     preprocessed_common_state_dict['args'].pop('rank', None)
     if (
-        preprocessed_common_state_dict['args']['use_distributed_optimizer']
-        and "optimizer" in preprocessed_common_state_dict
+            preprocessed_common_state_dict['args']['use_distributed_optimizer']
+            and "optimizer" in preprocessed_common_state_dict
     ):
         def reorder_inner_param_groups(optimizer_state_dict):
             # When distributed optimizer loading, source param groups will be reordered,
@@ -1287,18 +1293,18 @@ def preprocess_common_state_dict(common_state_dict):
 
 
 def pretrain(
-    cfg_container: PretrainConfigContainer,
-    train_valid_test_dataset_provider,
-    model_provider,
-    model_type,
-    forward_step_func,
-    process_non_loss_data_func=None,
-    get_embedding_ranks=None,
-    get_position_embedding_ranks=None,
-    non_loss_data_func=None,
-    store=None,
-    inprocess_call_wrapper: Optional[Any] = None,
-    extra_valid_dataset_provider=None,  # FlagScale Modify
+        cfg_container: PretrainConfigContainer,
+        train_valid_test_dataset_provider,
+        model_provider,
+        model_type,
+        forward_step_func,
+        process_non_loss_data_func=None,
+        get_embedding_ranks=None,
+        get_position_embedding_ranks=None,
+        non_loss_data_func=None,
+        store=None,
+        inprocess_call_wrapper: Optional[Any] = None,
+        extra_valid_dataset_provider=None,  # FlagScale Modify
 ):
     """Main training program.
 
@@ -1382,7 +1388,7 @@ def pretrain(
             import flag_gems
         except ImportError:
             raise RuntimeError("Failed to import 'flag_gems'. Please install flag_gems.")
-        
+
         try:
             flag_gems.enable(record=True, once=True, unused=args.flag_gems_unused, path=args.flag_gems_log_path)
         except Exception as e:
@@ -1414,7 +1420,8 @@ def pretrain(
     # Initialize program_start_global with a fallback value in case set_startup_timestamps() wasn't called
     program_start_global = _TRAIN_START_TIME
     if _STARTUP_TIMESTAMPS['program_start'] is not None:
-        program_start_global = torch.tensor([_STARTUP_TIMESTAMPS['program_start']], dtype=torch.double, device=cur_platform.device())  # FlagScale Modify
+        program_start_global = torch.tensor([_STARTUP_TIMESTAMPS['program_start']], dtype=torch.double,
+                                            device=cur_platform.device())  # FlagScale Modify
         torch.distributed.all_reduce(program_start_global, op=torch.distributed.ReduceOp.MIN)
         program_start_global = program_start_global.item()
     set_startup_timestamps(program_start=program_start_global)
@@ -1424,7 +1431,8 @@ def pretrain(
     if torch.distributed.get_backend() == "cpu:gloo":
         start_time_tensor = torch.tensor([_LEGACY_TRAIN_START_TIME], dtype=torch.double, device='cpu')
     else:
-        start_time_tensor = torch.tensor([_LEGACY_TRAIN_START_TIME], dtype=torch.double, device=cur_platform.device_name())
+        start_time_tensor = torch.tensor([_LEGACY_TRAIN_START_TIME], dtype=torch.double,
+                                         device=cur_platform.device_name())
     ########## FlagScale End ##########
     torch.distributed.all_reduce(start_time_tensor, op=torch.distributed.ReduceOp.MIN)
     _LEGACY_TRAIN_START_TIME = start_time_tensor.item()
@@ -1449,16 +1457,22 @@ def pretrain(
     if program_start is not None and main_entry is not None and pretrain_entry is not None:
         # Inject startup deltas into timers
         startup_timers = {
-            'startup-program-entry-spread': program_start - program_start_global, # Local program start timestamp vs the global earliest program start timestamp
-            'startup-library-setup': main_entry - program_start, # Local library imports
-            'startup-program-setup': pretrain_entry - main_entry, # Local __main__ entry to pretrain entry
-            'startup-in-process-setup': timestamp_after_inprocess_setup - pretrain_entry, # Local in-process setup
-            'startup-in-job-setup': timestamp_after_in_job_setup - timestamp_after_inprocess_setup, # Local in-job setup
-            'startup-initialize-megatron': timestamp_after_initialize_megatron - timestamp_after_in_job_setup, # Local initialize megatron
-            'startup-set-jit-fusion-options': timestamp_after_set_jit_fusion_options - timestamp_after_initialize_megatron, # Local set JIT fusion options
-            'all-reduce-start-timestamps-tensor': megatron_init_end - timestamp_after_set_jit_fusion_options, # 2x All-reduce, first collective call
-            'startup-megatron-init-local': megatron_init_end - pretrain_entry, # Local megatron init
-            'startup-megatron-init-global': megatron_init_end - program_start_global, # Local megatron init vs the global earliest program start timestamp
+            'startup-program-entry-spread': program_start - program_start_global,
+            # Local program start timestamp vs the global earliest program start timestamp
+            'startup-library-setup': main_entry - program_start,  # Local library imports
+            'startup-program-setup': pretrain_entry - main_entry,  # Local __main__ entry to pretrain entry
+            'startup-in-process-setup': timestamp_after_inprocess_setup - pretrain_entry,  # Local in-process setup
+            'startup-in-job-setup': timestamp_after_in_job_setup - timestamp_after_inprocess_setup,
+            # Local in-job setup
+            'startup-initialize-megatron': timestamp_after_initialize_megatron - timestamp_after_in_job_setup,
+            # Local initialize megatron
+            'startup-set-jit-fusion-options': timestamp_after_set_jit_fusion_options - timestamp_after_initialize_megatron,
+            # Local set JIT fusion options
+            'all-reduce-start-timestamps-tensor': megatron_init_end - timestamp_after_set_jit_fusion_options,
+            # 2x All-reduce, first collective call
+            'startup-megatron-init-local': megatron_init_end - pretrain_entry,  # Local megatron init
+            'startup-megatron-init-global': megatron_init_end - program_start_global,
+            # Local megatron init vs the global earliest program start timestamp
         }
         for name, delta in startup_timers.items():
             timers(name, log_level=0).set_elapsed(delta)
@@ -1528,10 +1542,10 @@ def pretrain(
     inference_model = None
     if args.perform_rl_step:
         if (
-            args.rl_inference_tensor_model_parallel_size is not None
-            or args.rl_inference_pipeline_model_parallel_size is not None
-            or args.rl_inference_expert_model_parallel_size is not None
-            or args.rl_inference_expert_tensor_model_parallel_size is not None
+                args.rl_inference_tensor_model_parallel_size is not None
+                or args.rl_inference_pipeline_model_parallel_size is not None
+                or args.rl_inference_expert_model_parallel_size is not None
+                or args.rl_inference_expert_tensor_model_parallel_size is not None
         ):
             from megatron.rl.parallel_utils import build_inference_pg_collection
 
@@ -1579,9 +1593,9 @@ def pretrain(
             # Determine which context manager to use for model allocation
             # Use torch_memory_saver if offloading is requested but UVM is not enabled
             use_torch_saver_for_inference_model = (
-                args.rl_offload_inference_model_weights_when_idle
-                and uvm_level == 0
-                and HAVE_TORCH_MEMORY_SAVER
+                    args.rl_offload_inference_model_weights_when_idle
+                    and uvm_level == 0
+                    and HAVE_TORCH_MEMORY_SAVER
             )
             if use_torch_saver_for_inference_model:
                 # Use torch_memory_saver for offloading - allocate within a tagged region
@@ -1826,7 +1840,6 @@ def pretrain(
 
 
 def update_train_iters(args):
-
     # For iteration-based training, we don't need to do anything
     if args.train_iters:
         return
@@ -1850,16 +1863,16 @@ def update_train_iters(args):
 
 
 def wrap_model_chunks_with_ddp(
-    model_chunks,
-    config,
-    ddp_config,
-    *,
-    use_layer_wise_distributed_optimizer=False,
-    use_layer_wise_param_layout=True,
-    DP=DDP,
-    pg_collection=None,
-    bucket_sizes=None,
-    disable_bucketing_per_chunk=None,
+        model_chunks,
+        config,
+        ddp_config,
+        *,
+        use_layer_wise_distributed_optimizer=False,
+        use_layer_wise_param_layout=True,
+        DP=DDP,
+        pg_collection=None,
+        bucket_sizes=None,
+        disable_bucketing_per_chunk=None,
 ):
     """Wrap each model chunk in DDP, pre-computing per-chunk param layouts as needed.
 
@@ -1943,7 +1956,7 @@ def wrap_model_chunks_with_ddp(
     # Wrap each chunk.
     wrapped = []
     for chunk, layout, disable_bucketing in zip(
-        model_chunks, per_chunk_layouts, disable_bucketing_per_chunk
+            model_chunks, per_chunk_layouts, disable_bucketing_per_chunk
     ):
         chunk_kwargs = {}
         if pg_collection is not None and DP is not DDP:
@@ -1962,7 +1975,8 @@ def wrap_model_chunks_with_ddp(
     return wrapped
 
 
-def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None):
+def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None,
+              pg_collection=None):
     """Build the model."""
     args = get_args()
     args.model_type = model_type
@@ -1997,8 +2011,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     # Build model.
     def build_model():
         if (
-            get_pg_size(pg_collection.pp) > 1
-            and args.virtual_pipeline_model_parallel_size is not None
+                get_pg_size(pg_collection.pp) > 1
+                and args.virtual_pipeline_model_parallel_size is not None
         ):
             model = []
             vp_size = args.virtual_pipeline_model_parallel_size
@@ -2052,7 +2066,6 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             )
             model.model_type = model_type
         return model
-
 
     if args.init_model_with_meta_device:
         with torch.device('meta'):
@@ -2109,8 +2122,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     # For FSDP2, we don't allocate GPU memory here. We allocate GPU memory
     # in the fully_shard function of FSDP2 instead.
     if (
-        not (args.use_torch_fsdp2 and args.use_cpu_initialization)
-        and not args.init_model_with_meta_device
+            not (args.use_torch_fsdp2 and args.use_cpu_initialization)
+            and not args.init_model_with_meta_device
     ):
         for model_module in model:
             model_module.to(cur_platform.current_device())  # FlagScale Modify
@@ -2122,7 +2135,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
 
     # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
     if args.init_model_with_meta_device and not args.use_torch_fsdp2 and not args.use_megatron_fsdp:
-        model = [to_empty_if_meta_device(model_module, device=torch.device(cur_platform.device_name())) for model_module in model]  # FlagScale Modify
+        model = [to_empty_if_meta_device(model_module, device=torch.device(cur_platform.device_name())) for model_module
+                 in model]  # FlagScale Modify
 
     # Before TE2.x: The model_module.bfloat16()/model_module.half() above will call the inplace
     #               copy of TE's Float8Tensor, which will write an unwanted value (amax calculated
@@ -2247,14 +2261,14 @@ def get_optimizer_param_scheduler(optimizer):
     if args.lr_decay_style == 'stablelm2-scheduler':
         from megatron.training.stablelm2_scheduler import StableLM2SchedulerConfig
         stablelm2_scheduler_config = StableLM2SchedulerConfig(
-          args.global_batch_size,
-          args.lr_decay_stablelm2_cosine_samples,
-          args.lr_decay_stablelm2_rsqrt_samples,
-          args.lr_decay_stablelm2_alpha,
-          args.lr_decay_stablelm2_beta,
-          cosine_max_lr=args.lr_decay_stablelm2_cosine_max_lr,
-          cosine_period_samples=args.lr_decay_stablelm2_cosine_period_samples,
-          decay_samples=args.lr_decay_stablelm2_decay_samples)
+            args.global_batch_size,
+            args.lr_decay_stablelm2_cosine_samples,
+            args.lr_decay_stablelm2_rsqrt_samples,
+            args.lr_decay_stablelm2_alpha,
+            args.lr_decay_stablelm2_beta,
+            cosine_max_lr=args.lr_decay_stablelm2_cosine_max_lr,
+            cosine_period_samples=args.lr_decay_stablelm2_cosine_period_samples,
+            decay_samples=args.lr_decay_stablelm2_decay_samples)
     ########## FlagScale End ##########
 
     opt_param_scheduler = OptimizerParamScheduler(
@@ -2293,6 +2307,7 @@ def get_megatron_optimizer_config(args: Any) -> OptimizerConfig:
     config_overrides = get_standard_config_overrides(config=config)
 
     return config, config_overrides
+
 
 def get_megatron_ddp_config(args: argparse.Namespace) -> DistributedDataParallelConfig:
     """Return an MCore DDPConfig from the argparse arguments."""
@@ -2335,9 +2350,9 @@ def get_megatron_ddp_config(args: argparse.Namespace) -> DistributedDataParallel
 
 
 def setup_model_and_optimizer(
-    model_provider_func,
-    model_type,
-    checkpointing_context=None,
+        model_provider_func,
+        model_type,
+        checkpointing_context=None,
 ):
     """Setup model and optimizer."""
     args = get_args()
@@ -2442,7 +2457,7 @@ def setup_model_and_optimizer(
         print_rank_0(f'Upcycled checkpoint saved to {args.save}')
 
     if (
-        args.load is not None or args.pretrained_checkpoint is not None
+            args.load is not None or args.pretrained_checkpoint is not None
     ) and not args.moe_use_upcycling:
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
@@ -2455,8 +2470,8 @@ def setup_model_and_optimizer(
             opt_param_scheduler,
             checkpointing_context=checkpointing_context,
             skip_load_to_model_and_opt=HAVE_FSDP2
-            and getattr(args, "use_torch_fsdp2", False)
-            and args.ckpt_format == "torch_dist",
+                                       and getattr(args, "use_torch_fsdp2", False)
+                                       and args.ckpt_format == "torch_dist",
         )
         timers('load-checkpoint').stop(barrier=True)
         timers.log(['load-checkpoint'])
@@ -2487,9 +2502,9 @@ def setup_model_and_optimizer(
 
     # get model without FP16 and/or DDP wrappers
     if (
-        args.iteration == 0
-        and len(unwrapped_model) == 1
-        and hasattr(unwrapped_model[0], 'init_state_dict_from_bert')
+            args.iteration == 0
+            and len(unwrapped_model) == 1
+            and hasattr(unwrapped_model[0], 'init_state_dict_from_bert')
     ):
         print_rank_0("Initializing ICT from pretrained BERT model")
         unwrapped_model[0].init_state_dict_from_bert()
@@ -2541,7 +2556,8 @@ def dummy_train_step(data_iterator):
             if tp_rank == 0:
                 batch = next(data_iterator)
                 for key in BATCH_KEYS:
-                    batch[key] = batch[key].to(cur_platform.device(), non_blocking=True) if key in batch and batch[key] is not None else None
+                    batch[key] = batch[key].to(cur_platform.device(), non_blocking=True) if key in batch and batch[
+                        key] is not None else None
             batch = get_batch_on_this_tp_rank(
                 batch,
                 broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
@@ -2566,7 +2582,8 @@ def dummy_train_step(data_iterator):
             )
 
 
-def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
+def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func,
+               iteration=None):
     """Single training step."""
     args = get_args()
     timers = get_timers()
@@ -2576,10 +2593,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     if straggler_step is None and fs_straggler is not None:
         straggler_step = fs_straggler.current_step + 1
     should_profile_straggler = (
-        fs_straggler is not None
-        and fs_straggler.is_enabled()
-        and straggler_step is not None
-        and fs_straggler.should_profile(straggler_step)
+            fs_straggler is not None
+            and fs_straggler.is_enabled()
+            and straggler_step is not None
+            and fs_straggler.should_profile(straggler_step)
     )
     profile_cuda = getattr(args, "straggler_enable_gpu_profile", True)
     ########## FlagScale End ##########
@@ -2646,12 +2663,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             enable_dgrad_logging(model, args.save)
         ########## FlagScale Begin ##########
         with OptionalSectionContext(
-            fs_straggler,
-            "forward_backward",
-            enabled=should_profile_straggler,
-            profile_cuda=profile_cuda,
+                fs_straggler,
+                "forward_backward",
+                enabled=should_profile_straggler,
+                profile_cuda=profile_cuda,
         ):
-        ########## FlagScale End ##########
+            ########## FlagScale End ##########
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=data_iterator,
@@ -2701,7 +2718,8 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0
 
     ########## FlagScale Begin ##########
-    if args.auto_skip_spiky_loss and (args.consumed_train_samples > args.lr_warmup_samples and args.curr_iteration > args.lr_warmup_iters):
+    if args.auto_skip_spiky_loss and (
+            args.consumed_train_samples > args.lr_warmup_samples and args.curr_iteration > args.lr_warmup_iters):
         spiky_loss_detector = get_spiky_loss_detector()
         loss_ = spiky_loss_detector.reduce_losses(losses_reduced)
         is_spiky_loss = spiky_loss_detector.is_spkiy_loss(loss_)
@@ -2725,12 +2743,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
 
     ########## FlagScale Begin ##########
     with OptionalSectionContext(
-        fs_straggler,
-        "optimizer",
-        enabled=should_profile_straggler,
-        profile_cuda=profile_cuda,
+            fs_straggler,
+            "optimizer",
+            enabled=should_profile_straggler,
+            profile_cuda=profile_cuda,
     ):
-    ########## FlagScale End ##########
+        ########## FlagScale End ##########
         timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
 
@@ -2874,21 +2892,22 @@ def _get_indexer_logging_layer_counts(args) -> tuple[int, int | None]:
 
 
 def training_log(
-    loss_dict,
-    total_loss_dict,
-    learning_rate: float | None,
-    iteration,
-    loss_scale,
-    report_memory_flag,
-    skipped_iter,
-    grad_norm,
-    params_norm,
-    num_zeros_in_grad,
-    max_attention_logit,
-    pg_collection=None,
-    is_first_iteration=False,
-    seqlen_squared_sum_in_batch: float | None = None,
-    total_real_tokens_in_batch: float | None = None,
+        loss_dict,
+        total_loss_dict,
+        learning_rate: float | None,
+        iteration,
+        loss_scale,
+        report_memory_flag,
+        skipped_iter,
+        grad_norm,
+        params_norm,
+        num_zeros_in_grad,
+        max_attention_logit,
+        pg_collection=None,
+        is_first_iteration=False,
+        seqlen_squared_sum_in_batch: float | None = None,
+        total_real_tokens_in_batch: float | None = None,
+        interval_model_flops: float | None = None,
 ):
     """Log training information such as losses, timing, ...."""
     args = get_args()
@@ -2918,8 +2937,9 @@ def training_log(
     for key in loss_dict:
         if not skipped_iter:
             total_loss_dict[key] = (
-                total_loss_dict.get(key, torch.tensor([0.0], dtype=torch.float, device=cur_platform.device_name()))  # FlagScale Modify
-                + loss_dict[key]
+                    total_loss_dict.get(key, torch.tensor([0.0], dtype=torch.float,
+                                                          device=cur_platform.device_name()))  # FlagScale Modify
+                    + loss_dict[key]
             )
         else:
             value = loss_dict[key].float().sum().item()
@@ -2983,7 +3003,9 @@ def training_log(
                 writer.add_scalar('learning-rate vs samples', learning_rate, args.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({'learning-rate': learning_rate}, iteration)
-                wandb_writer.log({'consumed-tokens': args.consumed_train_samples * args.seq_length / 1000. / 1000 / 1000}, iteration)  # FlagScale Modify
+                wandb_writer.log(
+                    {'consumed-tokens': args.consumed_train_samples * args.seq_length / 1000. / 1000 / 1000},
+                    iteration)  # FlagScale Modify
         if args.skipped_train_samples > 0:
             if writer:  # FlagScale Modify
                 writer.add_scalar('skipped-train-samples', args.skipped_train_samples, iteration)
@@ -3041,7 +3063,8 @@ def training_log(
             if wandb_writer:
                 wandb_writer.log({'params-norm': params_norm}, iteration)
         if args.perform_rl_step:
-            grpo_collection_iteration = iteration // (args.grpo_iterations * ( ( args.grpo_samples_per_iteration )// args.global_batch_size ))
+            grpo_collection_iteration = iteration // (
+                        args.grpo_iterations * ((args.grpo_samples_per_iteration) // args.global_batch_size))
             if writer:  # FlagScale Modify
                 writer.add_scalar('grpo_collection_iteration', grpo_collection_iteration, iteration)
             if wandb_writer:
@@ -3163,14 +3186,14 @@ def training_log(
         elapsed_time = timers('interval-time').elapsed(barrier=True, reset=should_reset)
         elapsed_time_per_iteration = elapsed_time / total_iterations
 
-        throughput = num_floating_point_operations(
-            args,
-            batch_size,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-        ) / (
-            elapsed_time_per_iteration * 10**12 * args.world_size
-        )
+        if interval_model_flops is None:
+            interval_model_flops = total_iterations * num_floating_point_operations(
+                args,
+                batch_size,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+            )
+        throughput = interval_model_flops / (elapsed_time * 10 ** 12 * args.world_size)
 
         one_logger_utils.track_e2e_metrics(args.log_throughput, throughput)
 
@@ -3194,6 +3217,8 @@ def training_log(
         )
         if args.log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
+            if args.mfu_peak_tflops is not None:
+                log_string += f' MFU (%): {100 * throughput / args.mfu_peak_tflops:.4f} |'
             if args.log_timers_to_tensorboard:
                 if writer:
                     writer.add_scalar('throughput', throughput, iteration)
@@ -3222,7 +3247,8 @@ def training_log(
                 if avg >= 0.0:
                     log_string += ' {}: {:.6E} |'.format(key, avg)
                 if should_reset:
-                    total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float, device=cur_platform.device_name())  # FlagScale Modify
+                    total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float,
+                                                        device=cur_platform.device_name())  # FlagScale Modify
         if args.num_experts is not None and moe_log_string:
             log_string += moe_log_string
         log_string += f' loss scale: {loss_scale:.1f} |'
@@ -3261,7 +3287,7 @@ def training_log(
                 # Make sure the memory after the second iteration is reported to include optimizer state memory.
                 report_memory_flag = False
         if args.log_memory_interval is not None and iteration % args.log_memory_interval == 0 and \
-            not reported_memory_in_this_iteration:
+                not reported_memory_in_this_iteration:
             report_memory(f'(after {iteration} iterations)')
         # Write timers to wandb, don't reset the counts.
         if args.log_timers_to_tensorboard:
@@ -3298,8 +3324,8 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
     # completed at the start of job.
     global _TRAIN_START_TIME
     job_throughput = (
-        num_floating_point_operations_so_far - args.num_floating_point_operations_so_far
-    ) / ((time.time() - _TRAIN_START_TIME) * 10**12 * args.world_size)
+                             num_floating_point_operations_so_far - args.num_floating_point_operations_so_far
+                     ) / ((time.time() - _TRAIN_START_TIME) * 10 ** 12 * args.world_size)
 
     # Compute cumulative throughput since jobs of this world size were launched.
     # `get_start_time_from_progress_log` returns start time and number of floating-point
@@ -3307,8 +3333,8 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
     start_time, start_num_floating_point_operations = get_start_time_from_progress_log()
     elapsed_time = (datetime.now() - start_time).total_seconds()
     cumulative_throughput = (
-        num_floating_point_operations_so_far - start_num_floating_point_operations
-    ) / (elapsed_time * 10**12 * args.world_size)
+                                    num_floating_point_operations_so_far - start_num_floating_point_operations
+                            ) / (elapsed_time * 10 ** 12 * args.world_size)
 
     tokens_so_far = args.consumed_train_samples * args.seq_length
     saved_ckpt_prefix = 'Saving async checkpoint' if args.async_save else 'Saved checkpoint'
@@ -3318,7 +3344,7 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
         f"Job throughput: {job_throughput:.1f} TFLOP/s/GPU\t"
         f"Cumulative throughput: {cumulative_throughput:.1f} TFLOP/s/GPU\t"
         f"Floating-point operations: {num_floating_point_operations_so_far:.2e}\t"
-        f"Tokens (in billions): {tokens_so_far / 10**9:.2f}"
+        f"Tokens (in billions): {tokens_so_far / 10 ** 9:.2f}"
     )
 
 
@@ -3339,19 +3365,21 @@ def force_param_sync(model_chunks: list[DDP]) -> None:
         assert isinstance(model_chunk, DDP)
         model_chunk.start_param_sync(force_sync=True)
 
+
 # Only report memory for first 3 checkpoint saves.
 num_checkpoints_memory_reported = 0
 MAX_NUM_CHECKPOINTS_MEMORY_REPORTED = 3
 
+
 def save_checkpoint_and_time(
-    iteration,
-    model,
-    optimizer,
-    opt_param_scheduler,
-    num_floating_point_operations_so_far,
-    checkpointing_context,
-    non_persistent_ckpt=False,
-    train_data_iterator=None,
+        iteration,
+        model,
+        optimizer,
+        opt_param_scheduler,
+        num_floating_point_operations_so_far,
+        checkpointing_context,
+        non_persistent_ckpt=False,
+        train_data_iterator=None,
 ):
     args = get_args()
     timers = get_timers()
@@ -3398,11 +3426,11 @@ def save_checkpoint_and_time(
         train_data_iterator=train_data_iterator,
         preprocess_common_state_dict_fn=preprocess_common_state_dict,
     )
-    
+
     # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
     timers(timer_key).stop(barrier=True)
     save_checkpoint_duration = timers(timer_key).elapsed(reset=False)
-    
+
     if should_report_memory:
         # Track memory after checkpoint save.
         report_memory(f"(after save_checkpoint for iteration {iteration})")
@@ -3449,13 +3477,13 @@ def _run_gpu_sniff_test(tag):
 
 
 def post_training_step_callbacks(
-    model,
-    optimizer,
-    opt_param_scheduler,
-    iteration,
-    prof,
-    num_floating_point_operations_since_last_log_event,
-    nsys_nvtx_context = None,
+        model,
+        optimizer,
+        opt_param_scheduler,
+        iteration,
+        prof,
+        num_floating_point_operations_since_last_log_event,
+        nsys_nvtx_context=None,
 ):
     """Run all post-training-step functions (e.g., FT heartbeats, GC)."""
     args = get_args()
@@ -3472,8 +3500,8 @@ def post_training_step_callbacks(
 
     # Check weight hash across DP replicas.
     if (
-        args.check_weight_hash_across_dp_replicas_interval is not None
-        and iteration % args.check_weight_hash_across_dp_replicas_interval == 0
+            args.check_weight_hash_across_dp_replicas_interval is not None
+            and iteration % args.check_weight_hash_across_dp_replicas_interval == 0
     ):
         if should_disable_forward_pre_hook(args):
             disable_forward_pre_hook(model)
@@ -3491,10 +3519,10 @@ def post_training_step_callbacks(
 
     # Profiling.
     if (
-        args.profile
-        and iteration == args.profile_step_end
-        and (len(args.profile_ranks) == 0 or
-             torch.distributed.get_rank() in args.profile_ranks)
+            args.profile
+            and iteration == args.profile_step_end
+            and (len(args.profile_ranks) == 0 or
+                 torch.distributed.get_rank() in args.profile_ranks)
     ):
         # Disable NVTX range when profiling ends.
         if args.nvtx_ranges:
@@ -3511,8 +3539,8 @@ def post_training_step_callbacks(
 
     # GPU sniff test.
     if (
-        args.gpu_sniff_test_interval is not None
-        and iteration % args.gpu_sniff_test_interval == 0
+            args.gpu_sniff_test_interval is not None
+            and iteration % args.gpu_sniff_test_interval == 0
     ):
         _run_gpu_sniff_test(f'iteration {iteration:7d}')
 
@@ -3526,13 +3554,13 @@ def post_training_step_callbacks(
 
 
 def checkpoint_and_decide_exit(
-    model,
-    optimizer,
-    opt_param_scheduler,
-    iteration,
-    num_floating_point_operations_so_far,
-    checkpointing_context,
-    train_data_iterator,
+        model,
+        optimizer,
+        opt_param_scheduler,
+        iteration,
+        num_floating_point_operations_so_far,
+        checkpointing_context,
+        train_data_iterator,
 ):
     """Save checkpoint and decide whether to exit based on arguments (e.g., if
     --exit-duration-in-mins is set). Actual exit happens in main training loop
@@ -3573,9 +3601,9 @@ def checkpoint_and_decide_exit(
         saved_checkpoint = True
 
     elif (
-        args.save
-        and args.non_persistent_save_interval
-        and iteration % args.non_persistent_save_interval == 0
+            args.save
+            and args.non_persistent_save_interval
+            and iteration % args.non_persistent_save_interval == 0
     ):
         save_checkpoint_and_time(
             iteration,
@@ -3593,7 +3621,8 @@ def checkpoint_and_decide_exit(
     if args.exit_duration_in_mins:
         train_time = (time.time() - _TRAIN_START_TIME) / 60.0
         done_cuda = torch.tensor(
-            [train_time > args.exit_duration_in_mins], dtype=torch.int, device=cur_platform.device_name()  # FlagScale Modify
+            [train_time > args.exit_duration_in_mins], dtype=torch.int, device=cur_platform.device_name()
+            # FlagScale Modify
         )
         torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
         done = done_cuda.item()
@@ -3614,11 +3643,11 @@ def checkpoint_and_decide_exit(
 
     # Exit based on iterations.
     if (
-        args.exit_interval
-        and iteration % args.exit_interval == 0
+            args.exit_interval
+            and iteration % args.exit_interval == 0
     ) or (
-        args.phase_transition_iterations
-        and iteration in args.phase_transition_iterations
+            args.phase_transition_iterations
+            and iteration in args.phase_transition_iterations
     ):
         if args.save and not saved_checkpoint:
             save_checkpoint_and_time(
@@ -3638,18 +3667,18 @@ def checkpoint_and_decide_exit(
 
 
 def train(
-    forward_step_func,
-    model,
-    optimizer,
-    opt_param_scheduler,
-    train_data_iterator,
-    valid_data_iterator,
-    process_non_loss_data_func,
-    config,
-    checkpointing_context,
-    non_loss_data_func,
-    inference_model=None,
-    extra_valid_dataset_provider=None,  # FlagScale Modify
+        forward_step_func,
+        model,
+        optimizer,
+        opt_param_scheduler,
+        train_data_iterator,
+        valid_data_iterator,
+        process_non_loss_data_func,
+        config,
+        checkpointing_context,
+        non_loss_data_func,
+        inference_model=None,
+        extra_valid_dataset_provider=None,  # FlagScale Modify
 ):
     """Training function: run train_step desired number of times, run validation, checkpoint."""
     args = get_args()
@@ -3662,8 +3691,8 @@ def train(
 
     _maybe_raise_workload_exception = None
     if (
-        fault_injector_config.fault_injector_ranks is not None
-        or fault_injector_config.fault_injector_num_ranks is not None
+            fault_injector_config.fault_injector_ranks is not None
+            or fault_injector_config.fault_injector_num_ranks is not None
     ):
         from megatron.core.fault_injector import (
             maybe_raise_workload_exception as _maybe_raise_workload_exception,
@@ -3697,14 +3726,14 @@ def train(
             args.load = None
             args.finetune = True
             load_checkpoint(
-                    model,
-                    None,  # Don't load optimizer state
-                    None,  # Don't load scheduler state
-                    checkpointing_context=checkpointing_context,
-                    skip_load_to_model_and_opt=HAVE_FSDP2
-                    and getattr(args, "use_torch_fsdp2", False)
-                    and args.ckpt_format == "torch_dist",
-                )
+                model,
+                None,  # Don't load optimizer state
+                None,  # Don't load scheduler state
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=HAVE_FSDP2
+                                           and getattr(args, "use_torch_fsdp2", False)
+                                           and args.ckpt_format == "torch_dist",
+            )
             ref_state_dict = {k: (v.cpu() if v is not None else v) for k, v in model[0].state_dict().items()}
 
             # Reload RL training checkpoint weights
@@ -3712,14 +3741,14 @@ def train(
             args.finetune = finetune
             print_rank_0("> Reloading RL training checkpoint...")
             load_checkpoint(
-                    model,
-                    None,
-                    None,
-                    checkpointing_context=checkpointing_context,
-                    skip_load_to_model_and_opt=HAVE_FSDP2
-                    and getattr(args, "use_torch_fsdp2", False)
-                    and args.ckpt_format == "torch_dist",
-                )
+                model,
+                None,
+                None,
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=HAVE_FSDP2
+                                           and getattr(args, "use_torch_fsdp2", False)
+                                           and args.ckpt_format == "torch_dist",
+            )
 
             args.no_load_optim = no_load_optim
 
@@ -3836,13 +3865,14 @@ def train(
     should_exit = False
     exit_code = 0
     is_first_iteration = True
+    interval_model_flops = 0.0
     perf_callback = initialize_perf_monitor(args)  # FlagScale Modify
 
     if args.manual_gc:
         # Disable the default garbage collector and perform the collection manually.
         # This is to align the timing of garbage collection across ranks.
         assert (
-            args.manual_gc_interval >= 0
+                args.manual_gc_interval >= 0
         ), 'Manual garbage collection interval should be larger than or equal to 0'
         gc.disable()
         gc.collect()
@@ -3907,7 +3937,7 @@ def train(
     def get_e2e_base_metrics():
         """Get base metrics values for one-logger to calculate E2E tracking metrics."""
         num_floating_point_operations_since_current_train_start = (
-            num_floating_point_operations_so_far - args.num_floating_point_operations_so_far
+                num_floating_point_operations_so_far - args.num_floating_point_operations_so_far
         )
         return {
             'iteration': iteration,
@@ -3931,23 +3961,26 @@ def train(
             one_logger.store_set('get_e2e_base_metrics', get_e2e_base_metrics)
 
     prof = None
-    nsys_nvtx_context = None # reference to context for nsys profiling, so it can be cleaned up
+    nsys_nvtx_context = None  # reference to context for nsys profiling, so it can be cleaned up
     if (
-        args.profile
-        and (len(args.profile_ranks) == 0 or
-             torch.distributed.get_rank() in args.profile_ranks)
-        and args.use_pytorch_profiler
+            args.profile
+            and (len(args.profile_ranks) == 0 or
+                 torch.distributed.get_rank() in args.profile_ranks)
+            and args.use_pytorch_profiler
     ):
         if args.pytorch_profiler_collect_chakra:
             et_dir = Path(f"{args.tensorboard_dir}/../chakra")
             et_dir.mkdir(parents=True, exist_ok=True)
-            et = torch.profiler.ExecutionTraceObserver().register_callback(f"{et_dir}/rank-{torch.distributed.get_rank()}.json.gz")
+            et = torch.profiler.ExecutionTraceObserver().register_callback(
+                f"{et_dir}/rank-{torch.distributed.get_rank()}.json.gz")
         else:
             et = None
+
         def trace_handler(p):
             profile_dir = Path(f"{args.tensorboard_dir}/../torch_profile")
             profile_dir.mkdir(parents=True, exist_ok=True)
             p.export_chrome_trace(f"{profile_dir}/rank-{torch.distributed.get_rank()}.json.gz")
+
         prof = torch.profiler.profile(
             schedule=torch.profiler.schedule(
                 wait=max(args.profile_step_start - 1, 0),
@@ -3995,9 +4028,9 @@ def train(
     # Run training iterations till done.
     buffered_rollouts = None
     while iteration < args.train_iters:
-        if (args.profile 
-            and (len(args.profile_ranks) == 0 or
-                 torch.distributed.get_rank() in args.profile_ranks)):
+        if (args.profile
+                and (len(args.profile_ranks) == 0 or
+                     torch.distributed.get_rank() in args.profile_ranks)):
             # Enable NVTX range when profiling starts and nvtx_ranges is set.
             if iteration == args.profile_step_start and args.nvtx_ranges:
                 configure_nvtx_profiling(True)
@@ -4014,7 +4047,7 @@ def train(
         # Update the timeout for all process groups after initialization
         # We update the timeout after the first successful iteration,
         # which takes longer than others usually
-        if args.distributed_timeout_seconds_after_init is not None and iteration == start_iteration+1:
+        if args.distributed_timeout_seconds_after_init is not None and iteration == start_iteration + 1:
             # TODO: some dynamic timeout setting is required
             # based on the iteration time considering interval-based steps (e.g. eval, checkpoint)
             # e.g. timeout for normal iterations vs timeout for iterations with checkpoint
@@ -4030,7 +4063,7 @@ def train(
         # Skip automatic checkpoint on microbatch changes when sequence packing is active
         # as it intentionally reconfigures microbatches
         if get_num_microbatches() != num_microbatches and iteration != 0 \
-            and args.save_when_num_microbatches_change:  # FlagScale Modify
+                and args.save_when_num_microbatches_change:  # FlagScale Modify
             if args.rl_use_sequence_packing:
                 print_rank_0(
                     f"[Sequence Packing] Skipping automatic checkpoint at iteration {iteration} "
@@ -4056,9 +4089,9 @@ def train(
 
         # Capture CUDA Graphs.
         if (
-            args.cuda_graph_impl == "transformer_engine"
-            and not cuda_graph_helper.capture_finished()
-            and iteration - start_iteration == args.cuda_graph_warmup_steps
+                args.cuda_graph_impl == "transformer_engine"
+                and not cuda_graph_helper.capture_finished()
+                and iteration - start_iteration == args.cuda_graph_warmup_steps
         ):
             if args.cuda_graph_warmup_steps > 0 and should_disable_forward_pre_hook(args):
                 disable_forward_pre_hook(model, param_sync=False)
@@ -4075,7 +4108,7 @@ def train(
                 start_iteration = iteration + 1
             iteration += 1
             batch_size = (
-                mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
+                    mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
             )
             args.consumed_train_samples += batch_size
             args.skipped_train_samples += batch_size
@@ -4089,9 +4122,12 @@ def train(
             start_skip_iteration = 0
             end_skip_iteration = 0
             if args.skip_samples_range:
-                if args.consumed_train_samples + current_global_batch_size > args.skip_samples_range[0] and args.consumed_train_samples < args.skip_samples_range[1]:
-                    num_skipped_iters = (args.skip_samples_range[1] - args.consumed_train_samples + current_global_batch_size - 1) // current_global_batch_size
-                    args.skip_samples_range[1] = args.consumed_train_samples + num_skipped_iters * current_global_batch_size
+                if args.consumed_train_samples + current_global_batch_size > args.skip_samples_range[
+                    0] and args.consumed_train_samples < args.skip_samples_range[1]:
+                    num_skipped_iters = (args.skip_samples_range[
+                                             1] - args.consumed_train_samples + current_global_batch_size - 1) // current_global_batch_size
+                    args.skip_samples_range[
+                        1] = args.consumed_train_samples + num_skipped_iters * current_global_batch_size
                     start_skip_iteration = iteration
                     end_skip_iteration = iteration + num_skipped_iters
             else:
@@ -4103,8 +4139,8 @@ def train(
                     for _ in range(get_num_microbatches()):
                         _ = next(train_data_iterator)
                 args.consumed_train_samples += mpu.get_data_parallel_world_size() * \
-                                           args.micro_batch_size * \
-                                           get_num_microbatches()
+                                               args.micro_batch_size * \
+                                               get_num_microbatches()
                 update_num_microbatches(args.consumed_train_samples, consistency_check=True, verbose=True)
                 iteration += 1
 
@@ -4163,7 +4199,8 @@ def train(
                 num_zeros_in_grad,
                 max_attention_logit,
             ) = train_step(
-                forward_step_func, train_data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
+                forward_step_func, train_data_iterator, model, optimizer, opt_param_scheduler, config,
+                forward_backward_func, iteration=iteration
             )
             ft_integration.on_training_step_end()
             ########## FlagScale Begin ##########
@@ -4176,7 +4213,7 @@ def train(
             # (signals, GIL, GPU) may then manifest in iteration N or N+1 depending on the
             # configured delay; workload-exception faults manifest on a later poll.
             if _maybe_raise_workload_exception is not None and should_setup_fault_injection_at_iteration(
-                fault_injector_config, iteration
+                    fault_injector_config, iteration
             ):
                 setup_fault_injection(fault_injector_config)
         if should_checkpoint:
@@ -4211,8 +4248,8 @@ def train(
                     pre_hook_enabled = True
                     # Set the manual hooks here since it's not set right after the capturing.
                     if (
-                        args.cuda_graph_impl == "transformer_engine"
-                        and args.cuda_graph_warmup_steps == 0
+                            args.cuda_graph_impl == "transformer_engine"
+                            and args.cuda_graph_warmup_steps == 0
                     ):
                         assert (
                             cuda_graph_helper.capture_finished()
@@ -4223,14 +4260,14 @@ def train(
 
         # If requested, manually register FSDP communication buffers after a short warmup.
         if (
-            getattr(args, "fsdp_manual_registration", False)
-            and getattr(args, "nccl_ub", False)
-            and getattr(args, "use_megatron_fsdp", False)
-            and iteration ==  start_iteration + 1
+                getattr(args, "fsdp_manual_registration", False)
+                and getattr(args, "nccl_ub", False)
+                and getattr(args, "use_megatron_fsdp", False)
+                and iteration == start_iteration + 1
         ):
             for model_chunk in model:
                 if isinstance(model_chunk, megatron_FSDP) and getattr(
-                    model_chunk.ddp_config, "fsdp_manual_registration", False
+                        model_chunk.ddp_config, "fsdp_manual_registration", False
                 ):
                     param_and_grad_buffer = getattr(model_chunk, "param_and_grad_buffer", None)
                     if param_and_grad_buffer is not None:
@@ -4240,12 +4277,12 @@ def train(
             iteration_sequences = rl_utils.get_iteration_sequence_count(args)
             # Track bins separately for packed mode
             bin_count = (
-                mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
+                    mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
             )
             args.consumed_train_bins += bin_count
         else:
             batch_size = (
-                mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
+                    mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
             )
             iteration_sequences = batch_size
 
@@ -4256,7 +4293,7 @@ def train(
         batch_size = iteration_sequences
 
         num_skipped_samples_in_batch = (
-            get_current_global_batch_size() - get_current_running_global_batch_size()
+                get_current_global_batch_size() - get_current_running_global_batch_size()
         )
         if args.decrease_batch_size_if_needed:
             assert num_skipped_samples_in_batch >= 0
@@ -4277,6 +4314,7 @@ def train(
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
         )
+        interval_model_flops += num_floating_point_operations_in_batch
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
 
@@ -4309,7 +4347,10 @@ def train(
             is_first_iteration=is_first_iteration,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
+            interval_model_flops=interval_model_flops,
         )
+        if iteration % args.log_interval == 0 and not is_first_iteration:
+            interval_model_flops = 0.0
         is_first_iteration = False
 
         ########## FlagScale Begin ##########
@@ -4367,10 +4408,10 @@ def train(
                 )
             else:
                 evaluate_and_print_results(prefix, forward_step_func,
-                                       valid_data_iterator, model,
-                                       iteration, process_non_loss_data_func,
-                                       config, verbose=False, write_to_tensorboard=True,
-                                       non_loss_data_func=non_loss_data_func)
+                                           valid_data_iterator, model,
+                                           iteration, process_non_loss_data_func,
+                                           config, verbose=False, write_to_tensorboard=True,
+                                           non_loss_data_func=non_loss_data_func)
 
             eval_duration += timers('eval-time').elapsed()
             eval_iterations += sum(args.eval_iters) if isinstance(args.eval_iters, list) else args.eval_iters
@@ -4536,15 +4577,15 @@ def train(
 
 
 def evaluate(
-    forward_step_func,
-    data_iterator,
-    model,
-    process_non_loss_data_func,
-    config,
-    verbose=False,
-    non_loss_data_func=None,
-    eval_iters=None,
-    extra_valid_index=None,  # FlagScale Modify
+        forward_step_func,
+        data_iterator,
+        model,
+        process_non_loss_data_func,
+        config,
+        verbose=False,
+        non_loss_data_func=None,
+        eval_iters=None,
+        extra_valid_index=None,  # FlagScale Modify
 ):
     """Evaluation."""
     args = get_args()
@@ -4639,7 +4680,8 @@ def evaluate(
                 # Reduce across processes.
                 for key in loss_dicts[0].keys():
                     if key not in total_loss_dict:
-                        total_loss_dict[key] = torch.tensor([0.0, 0.0], dtype=torch.float, device=cur_platform.device())  # FlagScale Modify
+                        total_loss_dict[key] = torch.tensor([0.0, 0.0], dtype=torch.float,
+                                                            device=cur_platform.device())  # FlagScale Modify
                     val = [x[key].view(-1) for x in loss_dicts]
 
                     if val[0].numel() == 2:
@@ -4657,7 +4699,7 @@ def evaluate(
                             )
                             total_loss_dict[key][0] += val
                             total_loss_dict[key][1] += 1
-                        else :
+                        else:
                             val = torch.vstack(val).sum(dim=0)
                             torch.distributed.all_reduce(
                                 val,
@@ -4676,7 +4718,8 @@ def evaluate(
             if args.exit_duration_in_mins:
                 train_time = (time.time() - _TRAIN_START_TIME) / 60.0
                 done_cuda = torch.tensor(
-                    [train_time > args.exit_duration_in_mins], dtype=torch.int, device=cur_platform.device()  # FlagScale Modify
+                    [train_time > args.exit_duration_in_mins], dtype=torch.int, device=cur_platform.device()
+                    # FlagScale Modify
                 )
                 torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
                 done = done_cuda.item()
@@ -4718,16 +4761,16 @@ def evaluate(
 
 
 def evaluate_and_print_results(
-    prefix,
-    forward_step_func,
-    data_iterator,
-    model,
-    iteration,
-    process_non_loss_data_func,
-    config,
-    verbose=False,
-    write_to_tensorboard=True,
-    non_loss_data_func=None,
+        prefix,
+        forward_step_func,
+        data_iterator,
+        model,
+        iteration,
+        process_non_loss_data_func,
+        config,
+        verbose=False,
+        write_to_tensorboard=True,
+        non_loss_data_func=None,
 ):
     """Helper function to evaluate and dump results on screen."""
     args = get_args()
@@ -4750,9 +4793,11 @@ def evaluate_and_print_results(
 
         # with full validation we need to distribute eval_iters to all ranks
         if mpu.get_tensor_model_parallel_rank() == 0:
-            eval_iters = torch.tensor(args.eval_iters, dtype=torch.long, device=cur_platform.device_name())  # FlagScale Modify
+            eval_iters = torch.tensor(args.eval_iters, dtype=torch.long,
+                                      device=cur_platform.device_name())  # FlagScale Modify
         else:
-            eval_iters = torch.tensor([0] * len(eval_iters), dtype=torch.long, device=cur_platform.device_name())  # FlagScale Modify
+            eval_iters = torch.tensor([0] * len(eval_iters), dtype=torch.long,
+                                      device=cur_platform.device_name())  # FlagScale Modify
         torch.distributed.broadcast(eval_iters, 0)
         eval_iters = eval_iters.tolist()
         args.eval_iters = eval_iters[0] if not args.multiple_validation_sets else eval_iters
@@ -4862,7 +4907,8 @@ def get_train_valid_test_num_samples():
 
     # Get train_samples in current phase.
     if args.phase_transition_iterations:
-        phase_transition_samples = [0] + [t * args.global_batch_size for t in args.phase_transition_iterations] + [args.train_samples]
+        phase_transition_samples = [0] + [t * args.global_batch_size for t in args.phase_transition_iterations] + [
+            args.train_samples]
         current_sample = args.iteration * args.global_batch_size
         last_transition_sample = max(s for s in phase_transition_samples if s <= current_sample)
         next_transition_sample = min(s for s in phase_transition_samples if s > current_sample)
@@ -4896,7 +4942,7 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
     # Backward compatibility, assume fixed batch size.
     if args.iteration > 0 and args.consumed_train_samples == 0:
         assert (
-            args.train_samples is None
+                args.train_samples is None
         ), 'Only backward compatiblity support for iteration-based training'
 
         args.consumed_train_samples = args.iteration * args.global_batch_size
@@ -4905,14 +4951,15 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             effective_start = args.start_eval_at_iter if args.start_eval_at_iter is not None else 0
             skipped_intervals = effective_start // args.eval_interval
             args.consumed_valid_samples = (
-                max(0, args.iteration // args.eval_interval - skipped_intervals)
-                * args.eval_iters
-                * getattr(args, 'eval_global_batch_size', args.global_batch_size)
+                    max(0, args.iteration // args.eval_interval - skipped_intervals)
+                    * args.eval_iters
+                    * getattr(args, 'eval_global_batch_size', args.global_batch_size)
             )
 
     # Get consumed train samples in this phase.
     if args.phase_transition_iterations:
-        last_transition = max(iteration for iteration in (0, *args.phase_transition_iterations) if iteration <= args.iteration)
+        last_transition = max(
+            iteration for iteration in (0, *args.phase_transition_iterations) if iteration <= args.iteration)
         consumed_train_samples_in_current_phase = (args.iteration - last_transition) * args.global_batch_size
     else:
         consumed_train_samples_in_current_phase = args.consumed_train_samples
@@ -4959,7 +5006,8 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             do_test = test_dataloader is not None and (args.full_validation or args.eval_iters > 0)
 
         flags = torch.tensor(
-            [int(do_train), int(do_valid), int(do_test)], dtype=torch.long, device=cur_platform.device_name()  # FlagScale Modify
+            [int(do_train), int(do_valid), int(do_test)], dtype=torch.long, device=cur_platform.device_name()
+            # FlagScale Modify
         )
     else:
         flags = torch.tensor([0, 0, 0], dtype=torch.long, device=cur_platform.device_name())  # FlagScale Modify
@@ -5070,11 +5118,11 @@ def should_disable_forward_pre_hook(args):
     # so in order to disable them, we must check that the optimizer actually exists.
     has_optimizer = has_normal_optimizer or has_rl_optimizer
     return (
-        not args.use_megatron_fsdp
-        and has_optimizer
-        and (
-            args.use_distributed_optimizer
-            or getattr(args, 'use_layer_wise_distributed_optimizer', False)
-        )
-        and args.overlap_param_gather
+            not args.use_megatron_fsdp
+            and has_optimizer
+            and (
+                    args.use_distributed_optimizer
+                    or getattr(args, 'use_layer_wise_distributed_optimizer', False)
+            )
+            and args.overlap_param_gather
     )
