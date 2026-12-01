@@ -48,7 +48,11 @@ class InspectorStore:
         from .inspector import InspectorCompletion, _as_int, _normalize_api
 
         kind = payload.get("record_type")
-        if kind in {"flagscale_profiler_v5_v1", "flagscale_bridge_error_v1"}:
+        if kind in {
+            "flagscale_profiler_v5_v1",
+            "flagscale_bridge_error_v1",
+            "flagscale_graph_snapshot_v1",
+        }:
             fields = (
                 kind,
                 str(payload.get("hostname", "")),
@@ -107,9 +111,10 @@ class InspectorStore:
             )
             rows.extend(
                 self._rows(
-                    "kind=? AND host=? AND pid=? AND token=? AND call=?",
+                    "kind IN (?,?) AND host=? AND pid=? AND token=? AND call=?",
                     (
                         "flagscale_profiler_v5_v1",
+                        "flagscale_graph_snapshot_v1",
                         host,
                         pid,
                         _as_int(event.get("profiler_process_token")),

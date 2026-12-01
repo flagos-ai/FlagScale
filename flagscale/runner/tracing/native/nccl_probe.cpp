@@ -729,6 +729,14 @@ __attribute__((constructor)) static void flagscale_nccl_probe_initialize() {
 
 #define FLAGSCALE_EXPORT extern "C" __attribute__((visibility("default")))
 
+FLAGSCALE_EXPORT uint64_t flagscale_trace_graph_call_v1(uint64_t* process_token) {
+  const auto& current = flagscale::tracing::profiler_call;
+  if (!process_token || !current.api || !current.sequence ||
+      !flagscale::tracing::ProfilerBridgeEnabled()) return 0;
+  *process_token = flagscale::tracing::ProfilerProcessToken();
+  return current.sequence;
+}
+
 // Returns zero when called outside the matching intercepted API.
 FLAGSCALE_EXPORT uint64_t flagscale_trace_profiler_call_v1(
     const char* api, uint64_t count, uint64_t* process_token) {

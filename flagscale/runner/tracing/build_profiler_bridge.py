@@ -11,7 +11,9 @@ import subprocess
 from pathlib import Path
 
 
-def build_bridge(*, profiler_include: str, output: str, cxx: str = "g++") -> Path:
+def build_bridge(
+    *, profiler_include: str, output: str, cxx: str = "g++", cuda_home: str | None = None
+) -> Path:
     if os.name != "posix":
         raise RuntimeError("The Profiler bridge requires Linux")
     compiler = shutil.which(cxx)
@@ -23,6 +25,20 @@ def build_bridge(*, profiler_include: str, output: str, cxx: str = "g++") -> Pat
             raise ValueError(f"Official Profiler v5 SDK header missing: {include / name}")
     destination = Path(output).expanduser().resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    native = Path(__file__).parent / "native"
+    graph_options = []
+    if cuda_home:
+        toolkit = Path(cuda_home).expanduser().resolve()
+        graph_options = [
+            "-DFLAGSCALE_TRACE_WITH_CUPTI",
+            str(native / "graph_trace.cpp"),
+            "-I",
+            str(toolkit / "include"),
+            "-L",
+            str(toolkit / "lib64"),
+            "-Wl,-rpath," + str(toolkit / "lib64"),
+            "-lcupti",
+        ]
     subprocess.run(
         [
             compiler,
@@ -33,13 +49,14 @@ def build_bridge(*, profiler_include: str, output: str, cxx: str = "g++") -> Pat
             "-shared",
             "-Wall",
             "-Wextra",
-            str(Path(__file__).parent / "native/profiler_bridge.cpp"),
+            str(native / "profiler_bridge.cpp"),
             "-I",
             str(include),
             "-o",
             str(destination),
             "-ldl",
             "-pthread",
+            *graph_options,
         ],
         check=True,
     )
@@ -51,8 +68,18 @@ def main() -> None:
     parser.add_argument("--profiler-include", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--cxx", default="g++")
+    parser.add_argument(
+        "--cuda-home", help="Enable optional CUDA Graph capture using this CUPTI toolkit"
+    )
     args = parser.parse_args()
-    print(build_bridge(profiler_include=args.profiler_include, output=args.output, cxx=args.cxx))
+    print(
+        build_bridge(
+            profiler_include=args.profiler_include,
+            output=args.output,
+            cxx=args.cxx,
+            cuda_home=args.cuda_home,
+        )
+    )
 
 
 if __name__ == "__main__":

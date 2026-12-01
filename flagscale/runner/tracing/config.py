@@ -91,6 +91,7 @@ class TraceLaunchConfig:
     inspector_enabled: bool = False
     inspector_plugin_library: str = ""
     inspector_bridge_library: str = ""
+    inspector_cuda_graph: bool = False
     inspector_dump_dir: str = ""
     inspector_dump_interval_us: int = 500_000
     inspector_min_size_bytes: int = 8192
@@ -179,6 +180,8 @@ class TraceLaunchConfig:
                     "export FLAGSCALE_TRACE_PROFILER_BRIDGE=1",
                 ]
             )
+            if self.inspector_cuda_graph:
+                lines.append("export FLAGSCALE_TRACE_CUDA_GRAPH=1")
         else:
             lines.append("unset FLAGSCALE_TRACE_PROFILER_BRIDGE")
 
@@ -448,6 +451,9 @@ def prepare_trace_launch_config(
     if not isinstance(inspector, dict):
         raise ValueError("tracing.inspector must be a mapping")
     inspector_enabled = _bool(inspector.get("enabled", False), "inspector.enabled")
+    inspector_cuda_graph = _bool(inspector.get("cuda_graph", False), "inspector.cuda_graph")
+    if inspector_cuda_graph and not (inspector_enabled and inspector.get("bridge_library")):
+        raise ValueError("inspector.cuda_graph requires an enabled Inspector bridge")
     # A bridged NVIDIA H3 run collects bounded evidence by default. The budget
     # is per host and is shared by its workers.
     default_window = (
@@ -528,6 +534,7 @@ def prepare_trace_launch_config(
         ),
         retention_window_bytes=retention_window_bytes,
         inspector_enabled=inspector_enabled,
+        inspector_cuda_graph=inspector_cuda_graph,
         inspector_plugin_library=inspector_plugin_library,
         inspector_bridge_library=inspector_bridge_library,
         inspector_dump_dir=inspector_dump_dir,

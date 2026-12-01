@@ -161,3 +161,29 @@ def test_copy_collectives_validate_official_byte_task_encoding(api, datatype, wi
     assert bridge_evidence(call, (task,))["kernel_execution_status"] == "completed"
     task["count"] += 1
     assert bridge_evidence(call, (task,))["kernel_execution_status"] == "unknown"
+
+
+def test_graph_replay_does_not_borrow_completion_from_previous_launch(tmp_path):
+    base = dict(
+        record_type="flagscale_graph_snapshot_v1",
+        hostname="node",
+        pid=10,
+        process_token=999,
+        call_seq=3,
+        graph_id=2,
+        observed_nodes=[31],
+    )
+    rows = [
+        dict(base, replay_id=15, completed_nodes=[31]),
+        dict(base, replay_id=16, completed_nodes=[]),
+        dict(base, replay_id=16, completed_nodes=[31], process_token=888),
+    ]
+    (tmp_path / "bridge-node-10.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    evidence = InspectorReader(tmp_path, enabled=True).poll().for_call(event())
+    assert evidence["inspector_match_method"] == "cupti_graph_replay"
+    assert [
+        (row["replay_id"], row["kernel_execution_status"]) for row in evidence["graph_replays"]
+    ] == [
+        (15, "completed"),
+        (16, "unknown"),
+    ]

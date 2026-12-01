@@ -33,6 +33,46 @@ def _hex(value: Any) -> int:
         return -1
 
 
+GRAPH_SNAPSHOT = "flagscale_graph_snapshot_v1"
+
+
+def graph_progress(row):
+    graph, replay = (_integer(row.get(key)) for key in ("graph_id", "replay_id"))
+    expected, completed = row.get("observed_nodes"), row.get("completed_nodes")
+    if min(graph, replay) <= 0 or not isinstance(expected, list) or not isinstance(completed, list):
+        raise ValueError("Invalid graph replay identity or node lists")
+    if not expected or any(_integer(node) <= 0 for node in (*expected, *completed)):
+        raise ValueError("Invalid graph node")
+    nodes, done = set(expected), set(completed)
+    if len(nodes) != len(expected) or len(done) != len(completed) or not done <= nodes:
+        raise ValueError("Inconsistent graph replay nodes")
+    return nodes, done
+
+
+def graph_replay_evidence(records):
+    # Each snapshot carries the complete node set for this API in this launch.
+    # A later complete snapshot remains usable after earlier snapshots expire.
+    replays = {}
+    for row in records:
+        nodes, done = graph_progress(row)
+        key = row["graph_id"], row["replay_id"]
+        if key in replays:
+            previous, earlier_done = replays[key]
+            if previous != nodes or not earlier_done <= done:
+                raise ValueError("Conflicting graph replay snapshots")
+        replays[key] = nodes, done
+    return [
+        dict(
+            graph_id=graph,
+            replay_id=replay,
+            observed_nodes=sorted(nodes),
+            completed_nodes=sorted(done),
+            kernel_execution_status="completed" if nodes == done else "unknown",
+        )
+        for (graph, replay), (nodes, done) in sorted(replays.items())
+    ]
+
+
 def bridge_evidence(event: dict, records: tuple[dict, ...]) -> dict:
     result = {
         "inspector_correlation": "none",
@@ -50,6 +90,26 @@ def bridge_evidence(event: dict, records: tuple[dict, ...]) -> dict:
     scoped = [r for r in records if r.get("hostname") == host and r.get("pid") == pid]
     if any(r.get("record_type") == "flagscale_bridge_error_v1" for r in scoped):
         return dict(result, inspector_correlation_reason="bridge_collection_error")
+    graph_rows = [
+        row
+        for row in scoped
+        if row.get("record_type") == GRAPH_SNAPSHOT
+        and row.get("process_token") == token
+        and row.get("call_seq") == call
+    ]
+    if graph_rows:
+        try:
+            replays = graph_replay_evidence(graph_rows)
+        except ValueError:
+            return dict(result, inspector_correlation_reason="graph_replay_snapshot_conflict")
+        if replays:
+            return dict(
+                result,
+                inspector_correlation="unique",
+                inspector_match_method="cupti_graph_replay",
+                inspector_correlation_reason="graph_replays_reported_separately",
+                graph_replays=replays,
+            )
     candidates = [
         r
         for r in scoped

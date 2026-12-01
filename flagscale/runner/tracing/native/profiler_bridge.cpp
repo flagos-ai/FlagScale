@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,11 @@
 #include <unordered_set>
 #include "profiler.h"
 #include "retention_socket.h"
+
+#ifdef FLAGSCALE_TRACE_WITH_CUPTI
+void start_graph_trace(const std::string& hostname) noexcept;
+void flush_graph_trace() noexcept;
+#endif
 
 namespace {
 using Getter = uint64_t (*)(const char*, uint64_t, uint64_t*);
@@ -53,6 +59,9 @@ struct BridgeState {
   std::mutex mutex;
   std::unordered_map<uintptr_t, std::shared_ptr<Event>> events;
   std::unordered_set<uintptr_t> dirty;
+  // CUDA callbacks enqueue without taking the NCCL event lock.
+  std::mutex queue_mutex;
+  bool snapshot_requested = false;
   std::condition_variable changed;
   std::deque<std::string> pending;
   size_t pending_bytes = 0, pending_rows = 0, contexts = 0;
@@ -73,7 +82,7 @@ static_assert(sizeof(uintptr_t) == sizeof(uint64_t), "Bridge requires 64-bit opa
 constexpr uintptr_t kApiTag = uintptr_t{1} << 63;
 constexpr uintptr_t kCapturedTag = uintptr_t{1} << 62;
 constexpr uintptr_t kCallMask = kCapturedTag - 1;
-bool broken = false;
+std::atomic<bool> broken{false};
 bool streaming = false;
 char hostname[256] = {};
 // Bound only live task/channel/delegate events. API identities are immutable
@@ -89,18 +98,28 @@ std::string quoted(const std::string& text) {
   }
   return out + '"';
 }
-void invalidate(const char* reason = "bridge_invalid") {
+void invalidate_locked(const char* reason) {
   if (broken) return;
   broken = true;
   bridge.failure = reason;
   bridge.changed.notify_all();
 }
+void invalidate(const char* reason = "bridge_invalid") {
+  std::lock_guard<std::mutex> guard(bridge.queue_mutex);
+  invalidate_locked(reason);
+}
+void schedule_snapshot() {
+  std::lock_guard<std::mutex> guard(bridge.queue_mutex);
+  bridge.snapshot_requested = true;
+  bridge.changed.notify_all();
+}
 void write_line(std::string line) {
+  std::lock_guard<std::mutex> guard(bridge.queue_mutex);
   if (bridge.fd < 0 || broken) return;
   line += '\n';
   if (line.size() > kMaxPendingBytes - bridge.pending_bytes ||
       bridge.pending_rows == kMaxPendingRows) {
-    invalidate("publisher_queue_full");
+    invalidate_locked("publisher_queue_full");
     return;
   }
   const size_t size = line.size();
@@ -168,22 +187,29 @@ bool write_all(int fd, const std::string& line) {
 void publish() noexcept {
   try {
     std::deque<std::string> batch;
-    std::unique_lock<std::mutex> lock(mutex);
+    std::unique_lock<std::mutex> lock(bridge.queue_mutex);
     auto next_snapshot = Clock::now() + kSnapshotInterval;
     while (!broken) {
-      if (Clock::now() >= next_snapshot) {
-        for (size_t n = 0; n < kSnapshotsPerInterval && !bridge.dirty.empty() && !broken; ++n) {
-          auto item = bridge.dirty.begin();
-          auto task = events.find(*item);
-          bridge.dirty.erase(item);
-          if (task != events.end()) emit(task->second, "periodic_partial_snapshot");
+      if (bridge.snapshot_requested && Clock::now() >= next_snapshot) {
+        bridge.snapshot_requested = false;
+        lock.unlock();
+        {
+          std::lock_guard<std::mutex> event_lock(mutex);
+          for (size_t n = 0; n < kSnapshotsPerInterval && !bridge.dirty.empty() && !broken; ++n) {
+            auto item = bridge.dirty.begin();
+            auto task = events.find(*item);
+            bridge.dirty.erase(item);
+            if (task != events.end()) emit(task->second, "periodic_partial_snapshot");
+          }
+          if (!bridge.dirty.empty()) schedule_snapshot();
         }
+        lock.lock();
         next_snapshot = Clock::now() + kSnapshotInterval;
       }
       if (broken) break;
       if (bridge.pending.empty()) {
-        if (bridge.dirty.empty()) bridge.changed.wait(lock);
-        else bridge.changed.wait_until(lock, next_snapshot);
+        if (bridge.snapshot_requested) bridge.changed.wait_until(lock, next_snapshot);
+        else bridge.changed.wait(lock);
         continue;
       }
       batch.swap(bridge.pending);
@@ -199,7 +225,7 @@ void publish() noexcept {
       bridge.pending_bytes -= published_bytes;
       bridge.pending_rows -= published_rows;
       bridge.published += published_rows;
-      if (published_rows != batch.size()) invalidate("publisher_write_failed");
+      if (published_rows != batch.size()) invalidate_locked("publisher_write_failed");
       batch.clear();
       bridge.changed.notify_all();
     }
@@ -256,6 +282,10 @@ ncclResult_t init(void** context, uint64_t comm, int* mask, const char* name,
         delegate = nullptr;
         throw;
       }
+#ifdef FLAGSCALE_TRACE_WITH_CUPTI
+      const char* graph = std::getenv("FLAGSCALE_TRACE_CUDA_GRAPH");
+      if (graph && std::strcmp(graph, "1") == 0) start_graph_trace(quoted(hostname));
+#endif
     }
     auto c = std::make_unique<Context>();
     c->comm = comm; c->rank = rank; c->ranks = ranks;
@@ -322,7 +352,7 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
           auto& channels = e->task->channels;
           if (channels.count(e->channel)) e->task->invalid = true;
           channels[e->channel].begin = descr->kernelCh.pTimer;
-          if (e->task->call && bridge.dirty.insert(e->task->id).second) bridge.changed.notify_all();
+          if (e->task->call && bridge.dirty.insert(e->task->id).second) schedule_snapshot();
         }
       }
       auto forwarded = *descr;
@@ -367,7 +397,7 @@ ncclResult_t state(void* handle, ncclProfilerEventState_v5_t state,
         bridge.dirty.erase(e->task->id);
         emit(e->task);
       } else if (e->task->call && !broken && bridge.dirty.insert(e->task->id).second) {
-        bridge.changed.notify_all();
+        schedule_snapshot();
       }
       if (e->task->stopped && complete) events.erase(e->task->id);
     }
@@ -379,6 +409,9 @@ ncclResult_t finalize(void* context) {
   auto c = static_cast<Context*>(context);
   // Delegate finalization may wait for callbacks; do not hold our mutex here.
   auto result = delegate ? delegate->finalize(c->delegate) : ncclSuccess;
+#ifdef FLAGSCALE_TRACE_WITH_CUPTI
+  flush_graph_trace();
+#endif
   std::unique_lock<std::mutex> guard(mutex);
   try {
     size_t incomplete = 0;
@@ -406,13 +439,15 @@ ncclResult_t finalize(void* context) {
   }
   delete c;
   if (--bridge.contexts == 0 && !broken) {
+    guard.unlock();
+    std::unique_lock<std::mutex> queue_lock(bridge.queue_mutex);
     const auto target = bridge.submitted;
-    if (!bridge.changed.wait_for(guard, kFinishTimeout, [target] {
+    if (!bridge.changed.wait_for(queue_lock, kFinishTimeout, [target] {
           return broken || bridge.published >= target;
         })) {
       const auto pending = target - bridge.published;
-      invalidate("publisher_flush_timeout");
-      guard.unlock();
+      invalidate_locked("publisher_flush_timeout");
+      queue_lock.unlock();
       std::fprintf(stderr, "FlagScale bridge final publication timed out: %llu rows unconfirmed\n",
                    static_cast<unsigned long long>(pending));
     }
@@ -420,6 +455,11 @@ ncclResult_t finalize(void* context) {
   return result;
 }
 }  // namespace
+#ifdef FLAGSCALE_TRACE_WITH_CUPTI
+void publish_graph_row(std::string row) {
+  write_line(std::move(row));
+}
+#endif
 extern "C" {
 // Read-only diagnostics for bounded-state acceptance and operational checks.
 __attribute__((visibility("default"))) void flagscale_profiler_bridge_stats_v1(

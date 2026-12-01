@@ -6,6 +6,8 @@ import json
 import threading
 from collections import Counter, OrderedDict
 
+from .profiler_bridge import GRAPH_SNAPSHOT, graph_progress, graph_replay_evidence
+
 
 def call_key(row):
     return (
@@ -69,14 +71,17 @@ class IncidentWatch:
     """Bound updates for the specific calls that were pending at first observation."""
 
     def __init__(self, keys, budget):
-        self.calls = {key[1:5] for key in keys}
+        self.calls = {key[1:5] for key in keys if key[0] != "graph"}
+        self.replays = {key for key in keys if key[0] == "graph"}
         self.budget = budget
         self.rows = {}
         self.size = 0
         self.omitted = 0
 
     def observe(self, key, raw):
-        if key[1:5] not in self.calls:
+        if key[0] == "graph" and key not in self.replays:
+            return
+        if key[0] != "graph" and key[1:5] not in self.calls:
             return
         size = self.size + len(raw) - len(self.rows.get(key, b""))
         if size > self.budget:
@@ -101,6 +106,7 @@ class NodeEvidence:
         self.bridged = set()
         self.bridge_errors = set()
         self.bridge_index = {}
+        self.graph_pending = {}
         self.sealed = False
         self.forgotten = {}
         self.counts = Counter()
@@ -131,14 +137,56 @@ class NodeEvidence:
                 self.enter_rows.pop(key)
 
     def _evicted_bridge(self, raw):
-        key = call_key(json.loads(raw))
+        row = json.loads(raw)
+        key = call_key(row)
         group = self.bridge_index.get(key)
         if group:
             group.popitem(last=False)
             if not group:
                 self.bridge_index.pop(key)
-        if type(key[-1]) is int:
+        if row.get("record_type") != GRAPH_SNAPSHOT and type(key[-1]) is int:
             self.forgotten[key[:3]] = max(key[-1], self.forgotten.get(key[:3], -1))
+
+    def _append_bridge(self, call, raw):
+        self.bridge_index.setdefault(call, OrderedDict())[self.bridge.end + 1] = raw
+        self.bridge.append(raw, self._evicted_bridge)
+
+    def _add_graph(self, row, raw):
+        call = call_key(row)
+        if (
+            not isinstance(call[0], str)
+            or not call[0]
+            or any(type(i) is not int or i <= 0 for i in call[1:])
+        ):
+            raise ValueError("Invalid graph capture call")
+        nodes, done = graph_progress(row)
+        key = ("graph", *call, row["graph_id"], row["replay_id"])
+        self.bridged.add(call[:2])
+        previous = self.pins.get(key)
+        if previous is not None:
+            old_nodes, old_done = graph_progress(json.loads(previous))
+            if nodes != old_nodes or not old_done <= done:
+                raise ValueError("Graph progress regressed")
+        elif done:
+            self.loss["graph_launch_missing"] += 1
+            self.loss_sources.add(call[:2])
+            return
+        else:
+            self.counts["graph_calls_launched"] += 1
+        for watch in self.watches.values():
+            watch.observe(key, raw)
+        if nodes == done:
+            self.counts["graph_calls_completed"] += 1
+            self._release(key)
+            active = self.graph_pending[call]
+            active.remove(key)
+            if not active:
+                del self.graph_pending[call]
+            self._append_bridge(call, raw)
+        else:
+            self._pin(key, raw)
+            if key in self.pins:
+                self.graph_pending.setdefault(call, set()).add(key)
 
     def add(self, raw):
         row = json.loads(raw)
@@ -146,13 +194,12 @@ class NodeEvidence:
             raise ValueError("Trace record must be an object")
         with self.lock:
             kind = row.get("record_type")
-            if kind == "flagscale_profiler_v5_v1":
+            if kind == GRAPH_SNAPSHOT:
+                self._add_graph(row, raw)
+            elif kind == "flagscale_profiler_v5_v1":
                 key = ("device", *call_key(row), row["task_id"])
                 self.bridged.add((row["hostname"], row["pid"]))
-                self.bridge_index.setdefault(call_key(row), OrderedDict())[self.bridge.end + 1] = (
-                    raw
-                )
-                self.bridge.append(raw, self._evicted_bridge)
+                self._append_bridge(call_key(row), raw)
                 self.counts["device_records"] += 1
                 call = call_key(row)
                 waiting = self.pins.get(("await_device", *call))
@@ -322,11 +369,18 @@ class NodeEvidence:
         with self.lock:
             if self.loss or (key[0], key[1]) in self.bridge_errors:
                 reason = "node_collection_incomplete"
-            elif self.forgotten.get(key[:3], -1) >= key[-1]:
-                reason = "device_history_outside_window"
             else:
                 rows = list(self.bridge_index.get(key, {}).values())
+                rows.extend(self.pins[k] for k in self.graph_pending.get(key, ()))
                 reason = None
+                if self.forgotten.get(key[:3], -1) >= key[-1]:
+                    # Graph snapshots are self-contained. Older ordinary task
+                    # revisions can still make a legacy API lookup ambiguous.
+                    rows = [
+                        raw for raw in rows if json.loads(raw).get("record_type") == GRAPH_SNAPSHOT
+                    ]
+                    if not rows:
+                        reason = "device_history_outside_window"
         if reason:
             with self.lock:
                 pinned = [
@@ -334,13 +388,17 @@ class NodeEvidence:
                     for k, raw in self.pins.items()
                     if k[0] == "device" and k[1:5] == key
                 ]
-            return {
+                graph = [json.loads(self.pins[k]) for k in self.graph_pending.get(key, ())]
+            result = {
                 "inspector_correlation": "none",
                 "kernel_execution_status": "unknown",
                 "retained_device_progress": pinned,
                 "inspector_kernel_status": "unknown",
                 "inspector_correlation_reason": reason,
             }
+            if graph:
+                result["graph_replays"] = graph_replay_evidence(graph)
+            return result
         return bridge_evidence(event, tuple(json.loads(raw) for raw in rows))
 
     def snapshot(self, include_recent):

@@ -219,3 +219,59 @@ def test_worker_collectors_validate_actual_global_ranks(tmp_path):
     live.statuses[1] = live.statuses[0]
     assert live.final_status()["status"] == "incomplete"
     live.pool.shutdown()
+
+
+def test_partial_graph_survives_eviction_and_only_its_own_completion_releases_it():
+    state = NodeEvidence("test", 2048)
+
+    def replay(launch, completed, graph=1):
+        return dict(
+            record_type="flagscale_graph_snapshot_v1",
+            hostname="n",
+            pid=2,
+            process_token=12,
+            call_seq=1,
+            graph_id=graph,
+            replay_id=launch,
+            observed_nodes=[31, 32],
+            completed_nodes=completed,
+        )
+
+    append(state, replay(1, []))
+    append(state, replay(1, [31]))
+    for i in range(2, 200):
+        append(state, replay(i, []))
+        append(state, replay(i, [31, 32]))
+    evidence = state.lookup(cpu(1, "enter"))["graph_replays"]
+    first = next(row for row in evidence if row["replay_id"] == 1)
+    assert first["completed_nodes"] == [31] and first["kernel_execution_status"] == "unknown"
+    assert 1 < len(evidence) < 199
+    assert state.status()["counts"]["graph_calls_completed"] == 198
+    assert state.status()["bridge_bytes"] <= 2048
+    assert state.snapshot(False)["pending"] == [replay(1, [31])]
+    append(state, replay(1, [31, 32]))
+    assert not state.snapshot(False)["pending"]
+    assert not state.graph_pending
+    assert not state.status()["loss"]
+
+
+def test_overflow_still_reports_the_graph_launch_that_fit():
+    state = NodeEvidence("test", 300)
+    row = dict(
+        record_type="flagscale_graph_snapshot_v1",
+        hostname="n",
+        pid=2,
+        process_token=12,
+        call_seq=1,
+        graph_id=1,
+        replay_id=1,
+        observed_nodes=[31],
+        completed_nodes=[],
+    )
+    append(state, row)
+    append(state, dict(row, replay_id=2))
+    result = state.lookup(cpu(1, "enter"))
+    assert result["inspector_correlation_reason"] == "node_collection_incomplete"
+    assert [(r["replay_id"], r["kernel_execution_status"]) for r in result["graph_replays"]] == [
+        (1, "unknown")
+    ]

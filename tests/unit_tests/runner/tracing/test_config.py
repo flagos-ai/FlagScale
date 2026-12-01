@@ -177,6 +177,11 @@ def test_profiler_bridge_is_explicit_and_keeps_delegate(tmp_path):
     assert "export FLAGSCALE_TRACE_PROFILER_BRIDGE=1" in shell
     assert resolved.retention_window_bytes == 32 * 1024 * 1024
     assert "FLAGSCALE_TRACE_WORKER_SOCKET_DIR" in shell
+    assert "FLAGSCALE_TRACE_CUDA_GRAPH" not in shell
+    config.experiment.runner.tracing.inspector.cuda_graph = True
+    graph = prepare_trace_launch_config(config, "run")
+    assert "export FLAGSCALE_TRACE_CUDA_GRAPH=1" in graph.shell_setup_lines(0)
+    assert graph.retention_window_bytes == resolved.retention_window_bytes
     config.experiment.runner.tracing.retention_window_bytes = 0
     assert prepare_trace_launch_config(config, "run").retention_window_bytes == 0
 
