@@ -14,9 +14,6 @@ The FlagScale-facing API consists of:
   so the data path no longer depends on ``swift.model`` (and through it ``peft``
   and ``swift.sequence_parallel``).
 
-The alignment tests in ``tests/unit_tests/train/megatron/test_swift_sft_align.py``
-compare this implementation against ms-swift when that optional reference
-package is installed.
 """
 
 from .collator import build_swift_sft_collator
