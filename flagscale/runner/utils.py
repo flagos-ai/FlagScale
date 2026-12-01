@@ -247,8 +247,8 @@ def parse_hostfile(hostfile_path):
         )
         return None
 
-    # e.g., worker0 slots=8 type=A100
-    pattern = re.compile(r"^(\S+)\s+slots=(\d+)(?:\s+type=(\S+))?")
+    # e.g., worker0 slots=8 type=A100 # optional comment
+    pattern = re.compile(r"(\S+)\s+slots=(\d+)(?:\s+type=(\S+))?(?:\s+#.*)?")
 
     resources = collections.OrderedDict()
 
@@ -257,7 +257,7 @@ def parse_hostfile(hostfile_path):
 
     for line in hostfile_lines:
         line = line.strip()
-        match = pattern.search(line)
+        match = pattern.fullmatch(line)
         if line.startswith("#") or line == "":
             # hostfile comment or empty line, ignore
             continue
