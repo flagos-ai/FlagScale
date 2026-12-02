@@ -3,33 +3,38 @@
 # driver is mounted at container runtime; credentials and drivers are never
 # baked into this image.
 
-ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-dev/megatron-lm-fl:manual-20260717-ascend-dev
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-20261201
 ARG PKG_MGR=pip
 ARG FLAGSCALE_HOME=/opt/flagscale
 ARG FLAGSCALE_TE_REPO=https://github.com/flagos-ai/TransformerEngine-FL.git
 ARG FLAGSCALE_TE_REF=main
 ARG FLAGSCALE_MEGATRON_REPO=https://github.com/flagos-ai/Megatron-LM-FL.git
 ARG FLAGSCALE_MEGATRON_REF=main
-
 FROM ${BASE_IMAGE} AS base
 
 ARG FLAGSCALE_HOME
 ARG FLAGSCALE_TE_REF
 ARG FLAGSCALE_MEGATRON_REF
-
 LABEL io.flagscale.transformer-engine-fl.revision=${FLAGSCALE_TE_REF} \
       io.flagscale.megatron-lm-fl.revision=${FLAGSCALE_MEGATRON_REF}
 
 ENV FLAGSCALE_HOME=${FLAGSCALE_HOME} \
     FLAGSCALE_DEPS=${FLAGSCALE_HOME}/deps \
     FLAGSCALE_DOWNLOADS=${FLAGSCALE_HOME}/downloads \
+    PIP_CONSTRAINT=${FLAGSCALE_HOME}/constraints-ascend.txt \
     FS_PLATFORM=npu \
+    FLAGSCALE_ALLOW_PYTHON311=true \
     UV_HTTP_TIMEOUT=500 \
     PATH="${FLAGSCALE_HOME}/venv/bin:/root/.local/bin:${PATH}"
 
-RUN python -m pip install --no-cache-dir ninja==1.13.0
-
 COPY tools/install/ascend/env.sh /etc/profile.d/flagscale-env.sh
+COPY requirements/ascend/constraints.txt ${FLAGSCALE_HOME}/constraints-ascend.txt
+RUN --mount=type=secret,id=proxy_env,required=false \
+    if [ -r /run/secrets/proxy_env ]; then . /run/secrets/proxy_env; fi; \
+    apt-get update && apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/* && \
+    node --version && \
+    python -m pip install --no-cache-dir ninja==1.13.0
 WORKDIR /workspace
 
 FROM base AS deps
@@ -42,7 +47,6 @@ ARG FLAGSCALE_MEGATRON_REPO
 ARG FLAGSCALE_MEGATRON_REF
 ARG PIP_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL
-
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL} \
     FLAGSCALE_TE_REPO=${FLAGSCALE_TE_REPO} \
@@ -55,12 +59,15 @@ COPY requirements /workspace/requirements
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/opt/flagscale/downloads,sharing=locked \
+    --mount=type=secret,id=proxy_env,required=false \
+    if [ -r /run/secrets/proxy_env ]; then . /run/secrets/proxy_env; fi; \
     . /etc/profile.d/flagscale-env.sh && \
     chmod +x /workspace/tools/install/*.sh \
         /workspace/tools/install/utils/*.sh \
         /workspace/tools/install/ascend/*.sh && \
     ./tools/install/install.sh --platform ascend --task train \
-        --pkg-mgr ${PKG_MGR} --no-system --no-base --force-build && \
+        --pkg-mgr ${PKG_MGR} --no-system --no-base \
+        --src-deps megatron-lm && \
     rm -rf /workspace/*
 
 FROM deps AS dev
@@ -76,7 +83,6 @@ ARG FLAGSCALE_MEGATRON_REPO
 ARG FLAGSCALE_MEGATRON_REF
 ARG PIP_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL
-
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL} \
     FLAGSCALE_TE_REPO=${FLAGSCALE_TE_REPO} \
@@ -88,12 +94,15 @@ COPY tools/install /workspace/tools/install
 COPY requirements /workspace/requirements
 
 RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=secret,id=proxy_env,required=false \
+    if [ -r /run/secrets/proxy_env ]; then . /run/secrets/proxy_env; fi; \
     . /etc/profile.d/flagscale-env.sh && \
     chmod +x /workspace/tools/install/*.sh \
         /workspace/tools/install/utils/*.sh \
         /workspace/tools/install/ascend/*.sh && \
     ./tools/install/install.sh --platform ascend --task train \
-        --pkg-mgr ${PKG_MGR} --no-system --no-dev --no-base --force-build && \
+        --pkg-mgr ${PKG_MGR} --no-system --no-dev --no-base \
+        --src-deps megatron-lm && \
     rm -rf /workspace/*
 
 CMD ["/bin/bash"]
