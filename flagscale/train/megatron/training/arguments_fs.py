@@ -265,9 +265,14 @@ class FSTrainArguments:
 
                 accumulated_world_size += temp_world_size
                 current_process_mesh_idx += 1
-        # DeepSeek-V4 Temporary
-        if self.args.experimental_attention_variant == "dsv4_hybrid":
-            assert self.args.context_parallel_size == 1, "Context parallelism is not supported with dsv4_hybrid attention variant yet!"
+        if (
+            self.args.experimental_attention_variant == "dsv4_hybrid"
+            and self.args.context_parallel_size > 1
+        ):
+            assert self.args.sft, "DeepSeek-V4 context parallelism requires packed SFT input."
+            assert self.args.attention_cp_layout == "contiguous", (
+                "DeepSeek-V4 context parallelism requires contiguous attention shards."
+            )
 
     def post_validate_args(self):
         """Post-validate the arguments after Megatron function `validate_args`."""
