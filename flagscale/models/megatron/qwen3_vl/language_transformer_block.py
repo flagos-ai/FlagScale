@@ -163,10 +163,10 @@ class LanguageTransformerBlock(TransformerBlock):
             # A method to further reduce memory usage reducing checkpoints.
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + self.config.recompute_num_layers)
+                chunk_end = min(
+                    layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
                 )
-                # layer_idx += self.config.recompute_num_layers
+                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 # NOTE: Assume that this is first pipeline stage that has at least three layers.
                     #       The other stages will just pass None for visual_pos_masks and deepstack_visual_embeds.
@@ -179,7 +179,7 @@ class LanguageTransformerBlock(TransformerBlock):
                             deepstack_visual_embeds[layer_idx],
                         )
 
-                layer_idx += self.config.recompute_num_layers
+                layer_idx = chunk_end
 
         elif self.config.recompute_method == 'block':
             # Checkpoint the input activation of only a set number of individual
