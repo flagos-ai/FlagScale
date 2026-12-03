@@ -254,6 +254,9 @@ class LoggerConfig:
     log_throughput: bool = False
     """If set, calculate and log throughput per GPU."""
 
+    mfu_peak_tflops: float | None = None
+    """Per-GPU dense peak TFLOP/s for the training precision, used to log MFU."""
+
     log_throughput_to_tensorboard: bool = False
     """Enable throughput logging to tensorboard."""
 
