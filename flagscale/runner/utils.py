@@ -1158,7 +1158,13 @@ class ResourceManager:
         - If the available slots are insufficient at a particular node and address is "auto", continue searching through other nodes.
         - If an explicit address is provided, check only that node; if it doesn't exist or lacks sufficient available slots, raise an error.
         - If none of the nodes can satisfy the request, raise an error indicating insufficient resources.
+
+        Raises:
+            ValueError: If num is negative or the requested resources are unavailable.
         """
+        if num < 0:
+            raise ValueError("Number of requested cards must be non-negative")
+
         # Check the specified node if address is not "auto"
         if address != "auto":
             node_found = None
