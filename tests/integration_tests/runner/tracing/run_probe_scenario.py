@@ -26,7 +26,12 @@ import tempfile
 import uuid
 from pathlib import Path
 
-EXPECTED_FINDING = {"not_enter": "collective_missing_enter"}
+EXPECTED_FINDING = {
+    "not_enter": "collective_missing_enter",
+    "api_mismatch": "collective_signature_mismatch",
+    "parameter_mismatch": "collective_signature_mismatch",
+    "p2p_missing": "p2p_missing_counterpart",
+}
 
 
 def _stop_process_group(process: subprocess.Popen, grace_s: float = 3.0) -> None:
@@ -48,6 +53,23 @@ def _read_jsonl(path: Path) -> list[dict]:
         if line.strip():
             records.append(json.loads(line))
     return records
+
+
+def _p2p_enter_summaries(paths: list[Path]) -> list[tuple[str, int, int, int, str]]:
+    records = [record for path in paths for record in _read_jsonl(path)]
+    return sorted(
+        (
+            str(record.get("api")),
+            int(record.get("comm_rank", -1)),
+            int(record.get("peer", -1)),
+            int(record.get("p2p_op_index", -1)),
+            str(record.get("p2p_op_index_scope", "")),
+        )
+        for record in records
+        if record.get("event") == "nccl_call"
+        and record.get("phase") == "enter"
+        and record.get("api") in {"ncclSend", "ncclRecv"}
+    )
 
 
 def run_scenario(scenario: str, timeout_s: float) -> int:
@@ -78,6 +100,10 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
         "1",
         "--delayed-enter-threshold",
         "1",
+        "--p2p-timeout",
+        "1",
+        "--p2p-match-window",
+        "0.5",
         "--failure-grace-period",
         "2",
         "--scan-interval",
@@ -94,7 +120,7 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
         "-m",
         "torch.distributed.run",
         "--standalone",
-        "--nproc-per-node=2",
+        "--nproc-per-node=3" if scenario == "p2p_multi_target" else "--nproc-per-node=2",
         str(workload),
         "--scenario",
         scenario,
@@ -158,6 +184,9 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
     findings = _read_jsonl(findings_path)
     finding_types = [str(finding.get("hang_type")) for finding in findings]
     raw_files = sorted(trace_dir.glob("rank_*_pid_*.jsonl"))
+    p2p_enters = _p2p_enter_summaries(raw_files)
+    p2p_sends = sum(summary[0] == "ncclSend" for summary in p2p_enters)
+    p2p_recvs = sum(summary[0] == "ncclRecv" for summary in p2p_enters)
 
     result = {
         "scenario": scenario,
@@ -165,12 +194,29 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
         "timed_out": timed_out,
         "finding_types": finding_types,
         "raw_trace_files": len(raw_files),
+        "p2p_sends": p2p_sends,
+        "p2p_recvs": p2p_recvs,
+        "p2p_enters": p2p_enters,
         "trace_dir": str(trace_dir),
     }
     print(json.dumps(result, sort_keys=True))
 
     if scenario == "sanity":
         return 0 if return_code == 0 and not findings else 1
+    if scenario == "p2p_multi_target":
+        expected_p2p_enters = [
+            ("ncclRecv", 1, 0, 0, "peer_direction"),
+            ("ncclRecv", 2, 0, 0, "peer_direction"),
+            ("ncclSend", 0, 1, 0, "peer_direction"),
+            ("ncclSend", 0, 2, 0, "peer_direction"),
+        ]
+        valid = (
+            return_code == 0
+            and not findings
+            and len(raw_files) == 3
+            and p2p_enters == expected_p2p_enters
+        )
+        return 0 if valid else 1
 
     if scenario == "subprocess":
         # Only the two torchrun workers should own trace files. The helper spawned
@@ -190,7 +236,7 @@ def main() -> int:
     parser.add_argument(
         "--scenario",
         required=True,
-        choices=("sanity", "subprocess", *EXPECTED_FINDING),
+        choices=("sanity", "subprocess", "p2p_multi_target", *EXPECTED_FINDING),
     )
     parser.add_argument("--timeout", type=float, default=10.0)
     args = parser.parse_args()
