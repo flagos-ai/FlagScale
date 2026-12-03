@@ -79,6 +79,7 @@ class TraceLaunchConfig:
     missing_exit_timeout_s: float = 60.0
     failure_grace_period_s: float = 60.0
     scan_interval_s: float = 1.0
+    probe_sync_interval_s: float = 1.0
     monitor_nice: int = 10
     hardware_health_enabled: bool = False
     hardware_health_stale_after_s: float = 180.0
@@ -133,6 +134,7 @@ class TraceLaunchConfig:
             "  exit 1",
             "fi",
             "export FLAGSCALE_TRACE_ENABLE=1",
+            f"export FLAGSCALE_TRACE_SYNC_INTERVAL_MS={max(1, int(self.probe_sync_interval_s * 1000))}",
             f"export FLAGSCALE_TRACE_RUN_ID={shlex.quote(self.run_id)}",
             f"export FLAGSCALE_TRACE_DIR={qdir}",
             f'export LD_PRELOAD={qlib}"${{LD_PRELOAD:+:$LD_PRELOAD}}"',
@@ -521,6 +523,9 @@ def prepare_trace_launch_config(
         missing_exit_timeout_s=missing_exit_timeout_s,
         failure_grace_period_s=failure_grace_period_s,
         scan_interval_s=_positive_float(raw_dict.get("scan_interval_s", 1.0), "scan_interval_s"),
+        probe_sync_interval_s=_positive_float(
+            raw_dict.get("probe_sync_interval_s", 1.0), "probe_sync_interval_s"
+        ),
         monitor_nice=monitor_nice,
         hardware_health_enabled=bool(
             heartbeat_config is not None

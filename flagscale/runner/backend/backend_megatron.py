@@ -262,7 +262,11 @@ class MegatronBackend(BackendBase):
             f.write("#!/bin/bash\n\n")
             for line in self.heartbeat_config.stop_shell_lines(node_rank):
                 f.write(f"{line}\n")
-            for line in self.trace_config.planned_stop_lines():
+            if self.trace_config.retention_window_bytes:
+                trace_stop_lines = self.trace_config.planned_stop_lines()
+            else:
+                trace_stop_lines = self.trace_config.stop_shell_lines(node_rank)
+            for line in trace_stop_lines:
                 f.write(f"{line}\n")
             f.write("if [ -f " + host_pid_file + " ]; then\n")
             f.write("    pid=$(cat " + host_pid_file + ")\n")
@@ -271,8 +275,9 @@ class MegatronBackend(BackendBase):
             # TODO: This is a temporary fix. We need to find a better way to stop the job.
             f.write("    pkill -f 'torchrun'\n")
             f.write("fi\n")
-            for line in self.trace_config.stop_shell_lines(node_rank):
-                f.write(f"{line}\n")
+            if self.trace_config.retention_window_bytes:
+                for line in self.trace_config.stop_shell_lines(node_rank):
+                    f.write(f"{line}\n")
             if node_rank == 0 and self.diagnostics_run_id != self.rdzv_id:
                 for line in active_run_id_cleanup_lines(
                     self.active_run_id_file,
