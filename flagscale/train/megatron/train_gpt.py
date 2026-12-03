@@ -382,7 +382,9 @@ def forward_step(
                 cu_seqlens_padded = cu_seqlens_padded[0]
             # Use real (unpadded) cu_seqlens to feed the FLOPs accounting: varlen
             # attention only computes work for real tokens within each chunk.
-            update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+            # Virtual chunks on this physical stage consume the same packed microbatch.
+            if vp_stage is None or vp_stage == 0:
+                update_seqlen_stats_from_cu_seqlens(cu_seqlens)
             cu_seqlens_for_params = (
                 cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
             )  # TODO(asolergi-nv): Currently there is a bug forcing cu_seqlens to be cu_seqlens_padded
