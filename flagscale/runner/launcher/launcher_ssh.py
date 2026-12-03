@@ -149,10 +149,10 @@ def _get_runner_cmd_train(
         del runner_args["perf_max_log_files"]
     if "perf_model_type" in runner_args:
         del runner_args["perf_model_type"]
-    # Heartbeat is consumed by FlagScale and is not a torchrun option.
+    # Diagnostics are consumed by FlagScale and are not torchrun options.
     if "heartbeat" in runner_args:
         del runner_args["heartbeat"]
-    for key in ("stop_timeout_s", "stop_kill_timeout_s"):
+    for key in ("tracing", "stop_timeout_s", "stop_kill_timeout_s"):
         runner_args.pop(key, None)
     runner_args["rdzv_id"] = rdzv_id
     # runner_args["master_addr"] = master_addr
