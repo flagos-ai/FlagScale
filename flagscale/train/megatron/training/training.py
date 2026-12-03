@@ -4994,12 +4994,15 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
     dl_type = args.dataloader_type
     assert dl_type in ['single', 'cyclic', 'external']
 
-    def _get_iterator(dataloader_type, dataloader):
+    def _get_iterator(dataloader_type, dataloader, pack_order_costs=None):
         """Return dataset iterator."""
-        if dataloader_type == "single":
-            return RerunDataIterator(iter(dataloader))
-        elif dataloader_type == "cyclic":
-            return RerunDataIterator(iter(cyclic_iter(dataloader)))
+        if dataloader_type in ("single", "cyclic"):
+            stream = iter(dataloader) if dataloader_type == "single" else iter(cyclic_iter(dataloader))
+            if pack_order_costs is not None:
+                from megatron.training.datasets.streaming_sft_dataset import order_packed_microbatches
+
+                stream = order_packed_microbatches(stream, get_num_microbatches, pack_order_costs)
+            return RerunDataIterator(stream)
         elif dataloader_type == "external":
             # External dataloader is passed through. User is expected to define how to iterate.
             if isinstance(dataloader, list):
@@ -5010,7 +5013,17 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
             raise RuntimeError("unexpected dataloader type")
 
     if train_dataloader is not None:
-        train_data_iterator = _get_iterator(dl_type, train_dataloader)
+        costs = getattr(args, "sft_pack_order_costs", None)
+        if costs is not None and (not args.sft_online_packing or dl_type == "external"):
+            raise ValueError("Step-local pack ordering requires the online packed SFT data loader")
+        if costs is not None and train_dataloader.num_workers == 1 and not args.rampup_batch_size:
+            # A single worker owns the whole DP stream. Order its step before transfer
+            # to the training process, so CPU packing can overlap pipeline execution.
+            train_dataloader.dataset.step_order = (get_num_microbatches(), costs)
+            costs = None
+        # With interleaved worker shards or a changing step size, the merged loader
+        # is the first place where exact optimizer-step membership is known.
+        train_data_iterator = _get_iterator(dl_type, train_dataloader, costs)
     else:
         train_data_iterator = None
 
