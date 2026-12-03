@@ -493,7 +493,9 @@ def get_batch_text(data_iterator, vp_stage: Optional[int] = None):
         cu_seqlens = cu_seqlens[0]
         if cu_seqlens_padded is not None:
             cu_seqlens_padded = cu_seqlens_padded[0]
-        update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+        # Virtual chunks on this physical stage consume the same packed microbatch.
+        if vp_stage is None or vp_stage == 0:
+            update_seqlen_stats_from_cu_seqlens(cu_seqlens)
         cu_seqlens_for_params = cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
         # GPT omits position IDs on later pipeline stages. Qwen applies mRoPE on
         # every stage. For an unpartitioned packed sequence, each example starts at 0.
