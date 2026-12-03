@@ -12,18 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
 
 import torch
 
-from megatron.plugin.platform import get_platform
+from megatron.core.inference.contexts import BaseInferenceContext
 
 ## megatron-core
 from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.utils import deprecate_inference_params
-from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.transformer.engram import get_or_create_hash_mapping
+from megatron.core.utils import deprecate_inference_params
+from megatron.plugin.platform import get_platform
 
 from flagscale.models.megatron.engram.lazy_hash import (
     LazyHashInputIds,
@@ -65,13 +64,13 @@ class DeepSeekModel(GPTModel):
         labels: torch.Tensor = None,
         inference_context: BaseInferenceContext = None,
         packed_seq_params: PackedSeqParams = None,
-        extra_block_kwargs: dict = None,
+        extra_block_kwargs: dict | None = None,
         runtime_gather_output: bool | None = None,
         *,
         inference_params: BaseInferenceContext | None = None,
         loss_mask: torch.Tensor | None = None,
-        padding_mask: Optional[torch.Tensor] = None,
-        is_spec_decode: Optional[bool] = None,
+        padding_mask: torch.Tensor | None = None,
+        is_spec_decode: bool | None = None,
     ) -> torch.Tensor:
         assert input_ids is not None, "Input ids can not be None for EngramModel"
         inference_context = deprecate_inference_params(inference_context, inference_params)
@@ -98,22 +97,25 @@ class DeepSeekModel(GPTModel):
             padding_mask=padding_mask,
         )
 
-        (decoder_input, rotary_pos_emb, rotary_pos_cos, rotary_pos_sin, sequence_len_offset, padding_mask) = (
-            preproc_output[:6]
-        )
+        (
+            decoder_input,
+            rotary_pos_emb,
+            rotary_pos_cos,
+            rotary_pos_sin,
+            sequence_len_offset,
+            padding_mask,
+        ) = preproc_output[:6]
 
         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
 
         # Pass input_ids to decoder for hash-based MoE routing
         decoder_extra_block_kwargs = extra_block_kwargs or {}
         if self.config.moe_n_hash_layers > 0 and input_ids is not None:
-            decoder_extra_block_kwargs['input_ids'] = input_ids
+            decoder_extra_block_kwargs["input_ids"] = input_ids
         if self.config.use_engram:
-            decoder_extra_block_kwargs['engram_hash_input_ids'] = engram_hash_input_ids
-            pre_compute_first_local_engram_layer(
-                self.decoder, engram_hash_input_ids
-            )
-        
+            decoder_extra_block_kwargs["engram_hash_input_ids"] = engram_hash_input_ids
+            pre_compute_first_local_engram_layer(self.decoder, engram_hash_input_ids)
+
         # Run decoder
         decoder_output = self.decoder(
             hidden_states=decoder_input,
@@ -149,9 +151,9 @@ class DeepSeekModel(GPTModel):
             loss_mask=loss_mask,
             decoder_input=decoder_input,
             attention_mask=attention_mask,
+            padding_mask=padding_mask,
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
-            padding_mask=padding_mask,
             sequence_len_offset=sequence_len_offset,
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=extra_block_kwargs,
@@ -168,15 +170,26 @@ class DeepSeekModel(GPTModel):
         labels: torch.Tensor = None,
         inference_context: BaseInferenceContext = None,
         packed_seq_params: PackedSeqParams = None,
-        extra_block_kwargs: dict = None,
-        runtime_gather_output: Optional[bool] = None,
-        inference_params: Optional[BaseInferenceContext] = None,
-        loss_mask: Optional[torch.Tensor] = None,
-        padding_mask: Optional[torch.Tensor] = None,
+        extra_block_kwargs: dict | None = None,
+        runtime_gather_output: bool | None = None,
+        inference_params: BaseInferenceContext | None = None,
+        loss_mask: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
     ):
         """
         Adaptation of overlap_moe_expert_parallel_comm.
         """
+        ######### FlagScale Begin #########
+        if (
+            self.config.enable_hyper_connections
+            and not self.decoder.has_final_layernorm_in_this_stage()
+        ):
+            # The overlap schedule reads these handles on every pipeline chunk.
+            # Only the final chunk owns the mHC head and contracts its streams.
+            self.decoder.hc_head_fn = None
+            self.decoder.hc_head_base = None
+            self.decoder.hc_head_scale = None
+        ######### FlagScale End #########
         # Precompute the engram_hash_iput_ids, it will be used to create a TransformerChunkSchedulePlan.
         if self.config.use_engram:
             engram_hash_input_ids = LazyHashInputIds(
@@ -198,7 +211,7 @@ class DeepSeekModel(GPTModel):
             padding_mask=padding_mask,
             extra_block_kwargs=extra_block_kwargs,
         )
-    
+
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
     ):
@@ -207,4 +220,6 @@ class DeepSeekModel(GPTModel):
         if metadata is None:
             metadata = {}
         metadata["non_homogeneous_layers"] = True
-        return super().sharded_state_dict(prefix=prefix, sharded_offsets=sharded_offsets, metadata=metadata)
+        return super().sharded_state_dict(
+            prefix=prefix, sharded_offsets=sharded_offsets, metadata=metadata
+        )
