@@ -104,9 +104,8 @@ def make_batch_item(pack, capacity, pad, pad_to_multiple=None):
         labels[start:end - 1] = torch.as_tensor(targets[1:])
         boundaries.append(end)
 
-    # Account for tail padding in THD, as in SFTDataset.
-    boundaries[-1] = capacity
-    return sft_batch(tokens, labels, boundaries, pad)
+    padded_boundaries = [*boundaries[:-1], capacity]
+    return sft_batch(tokens, labels, boundaries, padded_boundaries, pad)
 
 
 class StreamingPackedSFTDataset(IterableDataset):

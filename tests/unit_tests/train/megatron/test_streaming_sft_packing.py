@@ -49,7 +49,8 @@ def test_labels_positions_and_padding():
     assert result["labels"].tolist() == [-100, 4, -100, 6, -100, -100, -100, -100]
     assert result["loss_mask"].tolist() == [0, 1, 0, 1, 0, 0, 0, 0]
     assert result["position_ids"].tolist() == [0, 1, 2, 0, 1, 2, 3, 4]
-    assert result["cu_seqlens"].tolist() == [0, 3, 8]
+    assert result["cu_seqlens"].tolist() == [0, 3, 5]
+    assert result["cu_seqlens_padded"].tolist() == [0, 3, 8]
     assert result["max_seqlen"].item() == 5
 
 
@@ -60,7 +61,8 @@ def test_variable_pack_preserves_targets_and_boundaries(size, aligned):
     packed = make_batch_item(samples, 16, 0, pad_to_multiple=4)
     for key in ("tokens", "labels", "position_ids", "loss_mask"):
         assert packed[key].equal(fixed[key][:aligned])
-    assert packed["cu_seqlens"].tolist() == [0, 2, aligned]
+    assert packed["cu_seqlens"].tolist() == [0, 2, size]
+    assert packed["cu_seqlens_padded"].tolist() == [0, 2, aligned]
     assert packed["max_seqlen"].item() == max(2, aligned - 2)
 
 
