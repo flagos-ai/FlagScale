@@ -98,6 +98,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         worker_init_fn if args.num_workers > 0 else None
     )
     # Torch dataloader.
+    ######### FlagScale Begin #########
     if hasattr(dataset, "template") and getattr(dataset, "template", None) is not None \
             and getattr(args, "sft_data_backend", "megatron") == "swift":
         # ms-swift online SFT: convert packed/encoded rows into FlagScale batch keys.
@@ -110,6 +111,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         extra_kwargs = {"collate_fn": lambda x: x,}
     else:
         extra_kwargs = {}
+    ######### FlagScale End #########
     return torch.utils.data.DataLoader(
         dataset,
         batch_sampler=batch_sampler,

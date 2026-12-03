@@ -3571,6 +3571,7 @@ def _add_sft_args(parser):
     group.add_argument('--sft-tokenizer-prompt-format', type=str, default="nemotron-h-aligned",
                        help='SFT prompt format.')
 
+    ######### FlagScale Begin #########
     # ---- ms-swift online SFT data backend (Phase 1) ----
     group.add_argument('--sft-data-backend', type=str, default='megatron',
                        choices=['megatron', 'swift'],
@@ -3629,6 +3630,7 @@ def _add_sft_args(parser):
     group.add_argument('--sft-no-cache', action='store_false', dest='sft_load_from_cache_file',
                        help='[swift backend] Disable reading and writing the shared encoded/packing cache.')
     group.set_defaults(sft_load_from_cache_file=True)
+    ######### FlagScale End #########
     return parser
 
 

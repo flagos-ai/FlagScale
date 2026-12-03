@@ -20,6 +20,7 @@ from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 
 
+######### FlagScale Begin #########
 def sft_loss_scale_is_non_binary(args):
     """Whether the configured ms-swift loss_scale emits per-token weights.
 
@@ -290,3 +291,4 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
             use_contiguous_cp=layout == "contiguous",
         )
     return cp_batch
+######### FlagScale End #########

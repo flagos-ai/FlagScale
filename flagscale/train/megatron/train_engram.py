@@ -19,7 +19,7 @@ def get_batch(data_iterator, vp_stage=None, dualpipev_stage=None):
         batch["position_ids"],
         cp_batch.get_packed_seq_params(),
         None,
-        batch["loss_scale"],
+        batch["loss_scale"],  ######### FlagScale Modify #########
     )
 
 

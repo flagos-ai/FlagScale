@@ -661,7 +661,7 @@ class TokenizerConfig:
         "SFTTokenizer",
         "AquilaTokenizerFS",
         "HFTokenizerFS",
-        "DeepSeekV4TokenizerFS",
+        "DeepSeekV4TokenizerFS",  ######### FlagScale Modify #########
         "HFTokenizersTokenizerFS",
         "Llama3TokenizerFS",
         "QwenTokenizerFS",

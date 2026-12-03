@@ -89,6 +89,7 @@ except ImportError:
 stimer = StragglerDetector()
 
 
+######### FlagScale Begin #########
 def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int | None = None):
     """Generate a batch."""
 
@@ -431,6 +432,7 @@ def forward_step(
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
     return output_tensor, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
+######### FlagScale End #########
 
 
 def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
@@ -575,6 +577,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
             for (blend, split), num_samples in zip(sources, train_val_test_num_samples)
         )
 
+    ######### FlagScale Begin #########
     # ms-swift online SFT data backend (Phase 1): bypass the BlendedMegatron
     # builder and return SwiftSFTDataset instances directly. The custom collator
     # is attached later in build_pretraining_data_loader.
@@ -607,6 +610,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
         train_ds, valid_ds = build_swift_sft_datasets(swift_config)
         print_rank_0("> finished creating ms-swift SFT datasets ...")
         return train_ds, valid_ds, None
+    ######### FlagScale End #########
 
     is_packed_sequence = False
     if args.sft:

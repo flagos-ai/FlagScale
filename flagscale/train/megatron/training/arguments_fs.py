@@ -252,6 +252,7 @@ class FSTrainArguments:
 
                 accumulated_world_size += temp_world_size
                 current_process_mesh_idx += 1
+        ######### FlagScale Begin #########
         if (
             self.args.experimental_attention_variant == "dsv4_hybrid"
             and self.args.context_parallel_size > 1
@@ -260,6 +261,7 @@ class FSTrainArguments:
             assert self.args.attention_cp_layout == "contiguous", (
                 "DeepSeek-V4 context parallelism requires contiguous attention shards."
             )
+        ######### FlagScale End #########
 
     def post_validate_args(self):
         """Post-validate the arguments after Megatron function `validate_args`."""

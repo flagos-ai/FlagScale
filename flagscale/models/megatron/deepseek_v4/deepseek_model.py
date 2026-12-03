@@ -179,6 +179,7 @@ class DeepSeekModel(GPTModel):
         """
         Adaptation of overlap_moe_expert_parallel_comm.
         """
+        ######### FlagScale Begin #########
         if (
             self.config.enable_hyper_connections
             and not self.decoder.has_final_layernorm_in_this_stage()
@@ -188,6 +189,7 @@ class DeepSeekModel(GPTModel):
             self.decoder.hc_head_fn = None
             self.decoder.hc_head_base = None
             self.decoder.hc_head_scale = None
+        ######### FlagScale End #########
         # Precompute the engram_hash_iput_ids, it will be used to create a TransformerChunkSchedulePlan.
         if self.config.use_engram:
             engram_hash_input_ids = LazyHashInputIds(
