@@ -3,12 +3,34 @@
 """Pretrain and SFT DeepSeek-V4."""
 
 from flagscale.models.megatron.deepseek_v4.deepseek_builder import deepseek_builder
+from megatron.core.context_parallel.utils import get_packed_seq_padding_mask
+from megatron.core.parallel_state import get_context_parallel_group
 from train_gpt import main
 from model_specific_batch import get_batch_for_model_with_all_stage_tokens
 
 
 def get_batch(data_iterator, vp_stage=None, dualpipev_stage=None):
-    return get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage, dualpipev_stage)
+    cp_batch = get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage, dualpipev_stage)
+    batch = cp_batch.get_batch()
+    packed_seq_params = cp_batch.get_packed_seq_params()
+    tokens, loss_mask = batch['tokens'], batch['loss_mask']
+    padding_mask = None
+    if packed_seq_params is not None and packed_seq_params.cu_seqlens_q_padded is not None:
+        cp_group = get_context_parallel_group()
+        if cp_group.size() == 1:
+            # Core uses physical offsets for CP=1. CSA also needs logical lengths.
+            logical_offsets = batch['cu_seqlens'].squeeze(0)
+            packed_seq_params.cu_seqlens_q = packed_seq_params.cu_seqlens_kv = logical_offsets
+        local_rows = tokens.size(1)
+        padding_mask = get_packed_seq_padding_mask(
+            packed_seq_params, cp_group.rank() * local_rows, local_rows
+        ).unsqueeze(0)
+        if loss_mask is not None:
+            loss_mask = loss_mask.masked_fill(padding_mask, 0)
+    return (
+        tokens, batch['labels'], loss_mask, batch['attention_mask'],
+        batch['position_ids'], packed_seq_params, padding_mask,
+    )
 
 
 if __name__ == "__main__":

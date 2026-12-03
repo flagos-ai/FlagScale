@@ -66,6 +66,7 @@ class TraceLaunchConfig:
     p2p_match_window_s: float = 30.0
     failure_grace_period_s: float = 60.0
     scan_interval_s: float = 1.0
+    probe_sync_interval_s: float = 1.0
     monitor_nice: int = 10
 
     @property
@@ -103,6 +104,7 @@ class TraceLaunchConfig:
             "  exit 1",
             "fi",
             "export FLAGSCALE_TRACE_ENABLE=1",
+            f"export FLAGSCALE_TRACE_SYNC_INTERVAL_MS={max(1, int(self.probe_sync_interval_s * 1000))}",
             f"export FLAGSCALE_TRACE_RUN_ID={shlex.quote(self.run_id)}",
             f"export FLAGSCALE_TRACE_DIR={qdir}",
             f'export LD_PRELOAD={qlib}"${{LD_PRELOAD:+:$LD_PRELOAD}}"',
@@ -302,6 +304,9 @@ def prepare_trace_launch_config(
         p2p_match_window_s=p2p_match_window_s,
         failure_grace_period_s=failure_grace_period_s,
         scan_interval_s=_positive_float(raw_dict.get("scan_interval_s", 1.0), "scan_interval_s"),
+        probe_sync_interval_s=_positive_float(
+            raw_dict.get("probe_sync_interval_s", 1.0), "probe_sync_interval_s"
+        ),
         monitor_nice=monitor_nice,
     )
 

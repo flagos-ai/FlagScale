@@ -52,8 +52,12 @@ def run(scenario: str) -> None:
         return
 
     if scenario == "subprocess":
-        # Helpers inherit RANK and LD_PRELOAD but must not create rank trace files.
-        subprocess.run([sys.executable, "-c", "import time; time.sleep(0.25)"], check=True)
+        # Rank-launched helpers inherit RANK and LD_PRELOAD. They must not activate
+        # the NCCL probe unless they are themselves a training rank.
+        subprocess.run(
+            [sys.executable, "-c", "import time; time.sleep(0.25)"],
+            check=True,
+        )
         dist.all_reduce(tensor)
         dist.destroy_process_group()
         return

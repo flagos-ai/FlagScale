@@ -203,8 +203,6 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
 
     if scenario == "sanity":
         return 0 if return_code == 0 and not findings else 1
-    if scenario == "subprocess":
-        return 0 if return_code == 0 and not findings and len(raw_files) == 2 else 1
     if scenario == "p2p_multi_target":
         expected_p2p_enters = [
             ("ncclRecv", 1, 0, 0, "peer_direction"),
@@ -219,6 +217,11 @@ def run_scenario(scenario: str, timeout_s: float) -> int:
             and p2p_enters == expected_p2p_enters
         )
         return 0 if valid else 1
+
+    if scenario == "subprocess":
+        # Only the two torchrun workers should own trace files. The helper spawned
+        # by each worker performs no NCCL work and must not create another file.
+        return 0 if return_code == 0 and not findings and len(raw_files) == 2 else 1
 
     expected = EXPECTED_FINDING[scenario]
     if expected not in finding_types:
