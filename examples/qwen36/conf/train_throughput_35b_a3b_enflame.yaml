@@ -1,0 +1,132 @@
+  defaults:
+    - train: 35b_a3b_llm_flash
+    - _self_
+
+  experiment:
+    exp_name: ${oc.env:QWEN36_EXP_NAME,qwen36_35b_a3b_enflame_throughput}
+    exp_dir: ${oc.env:QWEN36_OUTPUT_DIR,/home/xijun.gong/outputs/qwen36_35b_a3b_enflame}
+    task:
+      type: train
+      backend: megatron
+      entrypoint: ./flagscale/train/megatron/train_qwen35.py
+    runner:
+      type: ssh
+      backend: torchrun
+      nnodes: ${oc.env:QWEN36_NNODES,1}
+      nproc_per_node: ${oc.env:QWEN36_NPROC_PER_NODE,8}
+      ssh_port: ${oc.env:QWEN36_SSH_PORT,2222}
+      master_addr: ${oc.env:QWEN36_MASTER_ADDR,127.0.0.1}
+      master_port: ${oc.env:QWEN36_MASTER_PORT,28950}
+      no_shared_fs: false
+      rdzv_backend: static
+      hostfile: ${oc.env:QWEN36_HOSTFILE,/home/xijun.gong/hostfile.txt}
+    envs:
+      HYDRA_FULL_ERROR: 1
+      FS_PLATFORM: enflame
+      MG_FL_PREFER: enflame
+      TOPS_VISIBLE_DEVICES: ${oc.env:QWEN36_VISIBLE_DEVICES,"0,1,2,3,4,5,6,7"}
+      TORCH_DEVICE_BACKEND_AUTOLOAD: 0
+      TORCHDYNAMO_DISABLE: 1
+      TORCH_COMPILE_DISABLE: 1
+      TOKENIZERS_PARALLELISM: "false"
+      PYTHONDONTWRITEBYTECODE: 1
+      PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+      DISTRIBUTED_BACKEND: eccl
+      CUDA_DEVICE_MAX_CONNECTIONS: 1
+      NCCL_ALGO: Ring
+      CUBLAS_WORKSPACE_CONFIG: ":4096:8"
+      CUDNN_BENCHMARK: "false"
+      CUDNN_DETERMINISTIC: "true"
+      TE_FL_SKIP_CUDA: 1
+      TE_FL_PREFER: ${oc.env:TE_FL_PREFER,reference}
+      ENFLAME_FORCE_MEGATRON_PLATFORM: 1
+      ENABLE_DIAGNOSTICS: 0
+      NVTE_FRAMEWORK: pytorch
+      NVTE_APPLY_QK_LAYER_SCALING: 0
+      NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+      NVTE_FLASH_ATTN: 0
+      NVTE_FUSED_ATTN: 0
+      NVTE_UNFUSED_ATTN: 1
+      NVTE_UnfusedDPA_Emulate_FP8: 1
+      NVTE_TORCH_COMPILE: 0
+      NVTE_WITH_NCCL_EP: 0
+      MCORE_FP8_MODE: "off"
+      OMP_NUM_THREADS: ${oc.env:OMP_NUM_THREADS,4}
+    cmds:
+      before_start: ""
+
+  action: run
+
+  hydra:
+    run:
+      dir: ${experiment.exp_dir}/hydra
+
+  train:
+    train_samples: ${oc.env:QWEN36_TRAIN_SAMPLES}
+    system:
+      distributed_backend: nccl
+      tensor_model_parallel_size: ${oc.env:QWEN36_TP,4}
+      pipeline_model_parallel_size: ${oc.env:QWEN36_PP,1}
+      context_parallel_size: ${oc.env:QWEN36_CP,1}
+      expert_model_parallel_size: ${oc.env:QWEN36_EP,2}
+      num_workers: 4
+      calculate_per_token_loss: true
+      use_flash_attn: false
+      use_distributed_optimizer: true
+      sequence_parallel: true
+      accumulate_allreduce_grads_in_fp32: true
+      no_persist_layer_norm: true
+      tp_comm_overlap: false
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+      use_mcore_models: true
+      transformer_impl: transformer_engine
+      use_te: true
+      dataloader_save: ${experiment.exp_dir}/dataloader
+      precision:
+        bf16: true
+        attention_softmax_in_fp32: true
+      logging:
+        log_interval: 1
+        log_throughput: true
+      checkpoint:
+        load: ${oc.env:QWEN36_LOAD,}
+        save: ${experiment.exp_dir}/checkpoints
+        save_interval: 10000
+        ckpt_format: torch
+        no_load_optim: true
+        no_load_rng: true
+        no_save_optim: true
+        no_save_rng: true
+    model:
+      seq_length: ${oc.env:QWEN36_SEQ_LENGTH,2048}
+      max_padding_length: ${oc.env:QWEN36_SEQ_LENGTH,2048}
+      enable_variable_seq_lengths: false
+      micro_batch_size: ${oc.env:QWEN36_MICRO_BATCH_SIZE,1}
+      global_batch_size: ${oc.env:QWEN36_GLOBAL_BATCH_SIZE,64}
+      attention_backend: unfused
+      te_fl_prefer: ${oc.env:TE_FL_PREFER,reference}
+      te_fl_per_op: 'layernorm_fwd=reference|flagos|vendor;layernorm_bwd=reference|flagos|vendor'
+      no_masked_softmax_fusion: true
+      no_rope_fusion: true
+      no_gradient_accumulation_fusion: true
+      no_check_for_nan_in_loss_and_grad: true
+      cross_entropy_loss_fusion: false
+      no_enable_vision: true
+      chunked_cross_entropy: true
+      cross_entropy_chunk_size: 2048
+      freeze_LM: false
+      recompute:
+        recompute_granularity: full
+        recompute_method: uniform
+        recompute_num_layers: 1
+    data:
+      data_path: ${oc.env:QWEN36_DATA_PATH,}
+      split: 1
+      no_mmap_bin_files: true
+      tokenizer:
+        tokenizer_type: HFTokenizerFS
+        tokenizer_path: ${oc.env:QWEN36_HF_PATH}
+        vocab_size: 248320
+        padded_vocab_size: 248320
+        make_vocab_size_divisible_by: 64
