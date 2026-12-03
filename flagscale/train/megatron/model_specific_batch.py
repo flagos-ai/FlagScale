@@ -5,12 +5,19 @@
 import torch
 
 from megatron.core import mpu
-from megatron.core.parallel_state import get_context_parallel_group, get_hybrid_data_context_parallel_groups
-from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank as mtp_on_this_rank_func
-from megatron.core.utils import get_batch_on_this_cp_rank
+from megatron.core.context_parallel.utils import get_batches_on_this_cp_rank
+from megatron.core.parallel_state import (
+    get_context_parallel_group,
+    get_hybrid_data_context_parallel_groups,
+)
+from megatron.core.transformer.multi_token_prediction import (
+    mtp_on_this_rank as mtp_on_this_rank_func,
+)
+from megatron.core.utils import flatten_batch_for_packed_sequences
+from megatron.plugin.platform import get_platform
 from megatron.training import get_args
 from megatron.training.arguments import core_transformer_config_from_args
-from megatron.plugin.platform import get_platform
+from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 
 
 def sft_loss_scale_is_non_binary(args):
@@ -41,7 +48,19 @@ def sft_loss_scale_is_non_binary(args):
 # (None for every binary loss_scale strategy, which is the common case). It
 # weights the loss *numerator* only -- 'loss_mask' remains the binary token
 # count used as the denominator, and is what MTP reduces over internally.
-BATCH_KEYS = ["attention_mask", "cu_seqlens", "cu_seqlens_padded", "hybrid_cp_group", "labels", "local_cp_size", "loss_mask", "loss_scale", "max_seqlen", "position_ids", "tokens"]
+BATCH_KEYS = [
+    "attention_mask",
+    "cu_seqlens",
+    "cu_seqlens_padded",
+    "hybrid_cp_group",
+    "labels",
+    "local_cp_size",
+    "loss_mask",
+    "loss_scale",
+    "max_seqlen",
+    "position_ids",
+    "tokens",
+]
 cur_platform = get_platform()
 
 
@@ -75,9 +94,7 @@ def broadcast_loss_scale_on_tp_rank(batch, args, tp_rank, src_rank, group, seq_l
     return batch
 
 
-def slice_loss_scale_on_cp_rank(
-    batch, cp_group, is_hybrid_cp=False, use_contiguous_cp=False
-):
+def slice_loss_scale_on_cp_rank(batch, cp_group, is_hybrid_cp=False, use_contiguous_cp=False):
     """Partition 'loss_scale' across CP ranks, in lockstep with 'loss_mask'.
 
     ``get_sft_batch_on_this_cp_rank`` only index-selects a hardcoded
@@ -112,8 +129,11 @@ def slice_loss_scale_on_cp_rank(
         )
     import transformer_engine_torch as tex
 
-    cu_seqlens = batch["cu_seqlens_padded"] if batch.get("cu_seqlens_padded") is not None \
+    cu_seqlens = (
+        batch["cu_seqlens_padded"]
+        if batch.get("cu_seqlens_padded") is not None
         else batch["cu_seqlens"]
+    )
     index = tex.thd_get_partitioned_indices(
         cu_seqlens[0],
         loss_scale.size(1),
@@ -128,19 +148,34 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
     args = get_args()
     config = core_transformer_config_from_args(args)
     tp_rank = mpu.get_tensor_model_parallel_rank()
-    mtp_on_this_rank = mtp_on_this_rank_func(layout=config.pipeline_model_parallel_layout, mtp_num_layers=config.mtp_num_layers, ignore_virtual=False, vp_stage=vp_stage, ignore_dualpipev=False, dualpipev_stage=dualpipev_stage)
+    mtp_on_this_rank = mtp_on_this_rank_func(
+        layout=config.pipeline_model_parallel_layout,
+        mtp_num_layers=config.mtp_num_layers,
+        ignore_virtual=False,
+        vp_stage=vp_stage,
+        ignore_dualpipev=False,
+        dualpipev_stage=dualpipev_stage,
+    )
     is_first_stage = mpu.is_pipeline_first_stage()
     is_last_stage = mpu.is_pipeline_last_stage()
     is_dualpipev = mpu.get_dualpipev_pipeline_model_parallel_world_size() is not None
 
     def _broadcast(item):
         if item is not None:
-            torch.distributed.broadcast(item, mpu.get_tensor_model_parallel_src_rank(), group=mpu.get_tensor_model_parallel_group())
+            torch.distributed.broadcast(
+                item,
+                mpu.get_tensor_model_parallel_src_rank(),
+                group=mpu.get_tensor_model_parallel_group(),
+            )
 
     if tp_rank == 0:
-        batch = next(data_iterator)
+        batch = dict(next(data_iterator))
         for key in BATCH_KEYS:
-            batch[key] = batch[key].to(cur_platform.device(), non_blocking=True) if key in batch and batch[key] is not None else None
+            batch[key] = (
+                batch[key].to(cur_platform.device(), non_blocking=True)
+                if key in batch and batch[key] is not None
+                else None
+            )
 
     # Unlike the generic MCore broadcaster, this model-specific path keeps token
     # ids on every PP stage for DSv4 Engram/hash routing. It must still negotiate
@@ -167,7 +202,9 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         # one; otherwise the collective counts would not match. Every rank can
         # decide this from args alone, without having built the dataset.
         if sft_loss_scale_is_non_binary(args):
-            batch["loss_scale"] = torch.empty(shape, dtype=torch.float32, device=cur_platform.device())
+            batch["loss_scale"] = torch.empty(
+                shape, dtype=torch.float32, device=cur_platform.device()
+            )
         if args.create_attention_mask_in_dataloader:
             batch["attention_mask"] = torch.empty(
                 (args.micro_batch_size, 1, sequence_length, sequence_length),
@@ -194,13 +231,9 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
     if args.sft:
         batch["cu_seqlens"] = _broadcast_cu_seqlens(batch.get("cu_seqlens"))
         if tp_rank != 0:
-            batch["max_seqlen"] = torch.empty(
-                1, dtype=torch.int32, device=cur_platform.device()
-            )
+            batch["max_seqlen"] = torch.empty(1, dtype=torch.int32, device=cur_platform.device())
         _broadcast(batch["max_seqlen"])
-        batch["cu_seqlens_padded"] = _broadcast_cu_seqlens(
-            batch.get("cu_seqlens_padded")
-        )
+        batch["cu_seqlens_padded"] = _broadcast_cu_seqlens(batch.get("cu_seqlens_padded"))
 
     _broadcast(batch["tokens"])
     # 'loss_scale' is only consumed where the loss is computed, so it travels with
@@ -235,19 +268,25 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         batch["position_ids"] = None
         batch["attention_mask"] = None
 
-    is_hybrid_cp = args.hybrid_context_parallel
+    if batch.get("loss_scale") is not None and batch["loss_scale"].shape[0] > 1:
+        batch["loss_scale"] = batch["loss_scale"].reshape(1, -1)
+    batch = flatten_batch_for_packed_sequences(batch)
+    if batch["cu_seqlens"] is not None:
+        update_seqlen_stats_from_cu_seqlens(batch["cu_seqlens"].squeeze(0))
+
     cp_group = get_context_parallel_group()
-    batch = get_batch_on_this_cp_rank(
+    cp_batch = get_batches_on_this_cp_rank(
         batch,
-        is_hybrid_cp=is_hybrid_cp,
+        boundary_layout=config.attention_cp_layout,
+        is_hybrid_cp=args.hybrid_context_parallel,
         cp_group=cp_group,
         hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
-        use_contiguous_cp=args.experimental_attention_variant == "dsv4_hybrid",
     )
-    batch = slice_loss_scale_on_cp_rank(
-        batch,
-        cp_group,
-        is_hybrid_cp=is_hybrid_cp,
-        use_contiguous_cp=args.experimental_attention_variant == "dsv4_hybrid",
-    )
-    return [batch[key] for key in BATCH_KEYS]
+    for layout, layout_batch in cp_batch.batches_by_layout.items():
+        slice_loss_scale_on_cp_rank(
+            layout_batch,
+            cp_group,
+            is_hybrid_cp=args.hybrid_context_parallel,
+            use_contiguous_cp=layout == "contiguous",
+        )
+    return cp_batch

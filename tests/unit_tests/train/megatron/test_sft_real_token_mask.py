@@ -66,25 +66,3 @@ def test_swift_collator_emits_real_and_physical_cu_seqlens():
     # Prompt rows remain absent from CE supervision; their validity for MoE/DSA
     # is represented by the real segment length, not by loss_mask.
     assert not bool(out["loss_mask"][0, 0])
-
-
-def test_dsv4_padding_mask_uses_contiguous_cp_shard(monkeypatch):
-    import train_gpt
-
-    cp_group = object()
-    monkeypatch.setattr(train_gpt, "get_context_parallel_group", lambda: cp_group)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 1)
-
-    mask = train_gpt._padding_mask_from_cu_seqlens(
-        torch.tensor([0, 3, 8, 8], dtype=torch.int32),
-        torch.tensor([0, 4, 12, 16], dtype=torch.int32),
-        local_seq_length=8,
-        micro_batch_size=1,
-        use_contiguous_cp=True,
-    )
-
-    assert torch.equal(
-        mask,
-        torch.tensor([[False, True, True, True, True, True, True, True]]),
-    )

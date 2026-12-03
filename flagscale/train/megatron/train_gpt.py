@@ -27,7 +27,6 @@ import torch
 ######### FlagScale Begin #########
 # Use FlagScale's tokenizer shim which handles FlagScale-specific tokenizer
 # types (QwenTokenizerFS, etc.) and delegates standard types to upstream.
-from data.packed_seq_utils import padding_mask_from_cu_seqlens
 from gpt_builders import gpt_builder
 from model_provider import model_provider
 from model_specific_batch import (
@@ -330,37 +329,6 @@ def loss_func(
     return loss, num_tokens, report
 
 
-def _padding_mask_from_cu_seqlens(
-    cu_seqlens: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor | None,
-    local_seq_length: int,
-    micro_batch_size: int,
-    use_contiguous_cp: bool,
-) -> torch.Tensor | None:
-    """Recover the local MoE padding mask from real and physical THD boundaries."""
-    padding_mask = padding_mask_from_cu_seqlens(cu_seqlens, cu_seqlens_padded)
-    if padding_mask is None:
-        return None
-    total_length = padding_mask.numel()
-
-    if local_seq_length != total_length:
-        cp_group = get_context_parallel_group()
-        cp_size = torch.distributed.get_world_size(cp_group)
-        if total_length != local_seq_length * cp_size:
-            raise ValueError(
-                "physical packed length must equal local length times CP size: "
-                f"{total_length} != {local_seq_length} * {cp_size}"
-            )
-        if not use_contiguous_cp:
-            raise NotImplementedError(
-                "dual-cu-seqlens MoE masking with CP requires contiguous layout"
-            )
-        cp_rank = torch.distributed.get_rank(cp_group)
-        padding_mask = padding_mask.narrow(0, cp_rank * local_seq_length, local_seq_length)
-
-    return padding_mask.unsqueeze(0).expand(micro_batch_size, -1)
-
-
 def forward_step(
     data_iterator, model: GPTModel, return_schedule_plan: bool = False, get_batch_func=get_batch
 ):
@@ -380,6 +348,18 @@ def forward_step(
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
         dualpipev_stage = get_attr_wrapped_model(model, "dualpipev_stage")
+        batch = get_batch_func(data_iterator, vp_stage, dualpipev_stage)
+
+    padding_mask = packed_seq_params = loss_scale = None
+    if len(batch) in (7, 8):
+        # The provider already prepared the model inputs and packed metadata.
+        tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params, padding_mask = (
+            batch[:7]
+        )
+        if len(batch) == 8:
+            loss_scale = batch[7]
+    else:
+        # The raw batch contains ten fields, including the optional packed offsets.
         (
             attention_mask,
             cu_seqlens,
@@ -392,62 +372,35 @@ def forward_step(
             max_seqlen,
             position_ids,
             tokens,
-        ) = get_batch_func(data_iterator, vp_stage, dualpipev_stage)
+        ) = batch
 
-    packed_seq_params = None
-    padding_mask = None
-    if cu_seqlens is not None:
-        # cu_seqlens / cu_seqlens_padded carry the dataloader's batch dim (1, n).
-        # PackedSeqParams (and TE attention) expect 1-D, so squeeze before use.
-        cu_seqlens = cu_seqlens[0]
-        if cu_seqlens_padded is not None:
-            cu_seqlens_padded = cu_seqlens_padded[0]
-        physical_length = int(
-            (cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens)[-1].item()
-        )
-        local_seq_length = (
-            tokens.shape[-1]
-            if tokens is not None
-            else physical_length // max(1, args.context_parallel_size)
-        )
-        padding_mask = _padding_mask_from_cu_seqlens(
-            cu_seqlens,
-            cu_seqlens_padded,
-            local_seq_length,
-            args.micro_batch_size,
-            use_contiguous_cp=(args.experimental_attention_variant == "dsv4_hybrid"),
-        )
-        # Use real (unpadded) cu_seqlens to feed the FLOPs accounting: varlen
-        # attention only computes work for real tokens within each chunk.
-        # DSv4 consumes the same batch on every virtual pipeline chunk. Count
-        # it once per physical rank; consume_seqlen_stats_in_iteration already
-        # removes TP/CP/PP replication, but not virtual chunks.
-        if getattr(args, "experimental_attention_variant", None) != "dsv4_hybrid" or vp_stage in (
-            None,
-            0,
-        ):
+        if cu_seqlens is not None:
+            # cu_seqlens / cu_seqlens_padded carry the dataloader's batch dim (1, n).
+            # PackedSeqParams (and TE attention) expect 1-D, so squeeze before use.
+            cu_seqlens = cu_seqlens[0]
+            if cu_seqlens_padded is not None:
+                cu_seqlens_padded = cu_seqlens_padded[0]
+            # Use real (unpadded) cu_seqlens to feed the FLOPs accounting: varlen
+            # attention only computes work for real tokens within each chunk.
             update_seqlen_stats_from_cu_seqlens(cu_seqlens)
-        cu_seqlens_for_params = (
-            cu_seqlens
-            if getattr(args, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else cu_seqlens_padded
-            if cu_seqlens_padded is not None
-            else cu_seqlens
-        )
-        packed_seq_params = PackedSeqParams(
-            qkv_format="thd",
-            cu_seqlens_q=cu_seqlens_for_params,
-            cu_seqlens_kv=cu_seqlens_for_params,
-            cu_seqlens_q_padded=cu_seqlens_padded,
-            cu_seqlens_kv_padded=cu_seqlens_padded,
-            max_seqlen_q=int(max_seqlen.item()),
-            max_seqlen_kv=int(max_seqlen.item()),
-            local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
-            cp_group=hybrid_cp_group,
-        )
+            cu_seqlens_for_params = (
+                cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
+            )  # TODO(asolergi-nv): Currently there is a bug forcing cu_seqlens to be cu_seqlens_padded
+            packed_seq_params = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=cu_seqlens_for_params,
+                cu_seqlens_kv=cu_seqlens_for_params,
+                cu_seqlens_q_padded=cu_seqlens_padded,
+                cu_seqlens_kv_padded=cu_seqlens_padded,
+                max_seqlen_q=int(max_seqlen.item()),
+                max_seqlen_kv=int(max_seqlen.item()),
+                local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
+                cp_group=hybrid_cp_group,
+            )
 
     timers("batch-generator").stop()
 
+    padding_kwargs = {"padding_mask": padding_mask} if padding_mask is not None else {}
     with stimer:
         if return_schedule_plan:
             assert args.overlap_moe_expert_parallel_comm, (
@@ -460,7 +413,7 @@ def forward_step(
                 labels=labels,
                 loss_mask=loss_mask,
                 packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
+                **padding_kwargs,
             )
             return schedule_plan, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
         else:
@@ -471,7 +424,7 @@ def forward_step(
                 labels=labels,
                 loss_mask=loss_mask,
                 packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
+                **padding_kwargs,
             )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses

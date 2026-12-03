@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from packaging.version import Version as PkgVersion
 
+from megatron.core import utils as mcore_utils
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
@@ -1622,12 +1623,14 @@ def validate_args(args, defaults={}):
         assert args.fim_spm_rate, "--fim-spm-rate should be specified."
         assert all(token is not None for token in extra_tokens), "FIM extra tokens should be specified."
 
-    assert not (
-            args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'te'
-    ), (
-        "Transformer Engine cross entropy loss fusion is disabled due to stability issues. "
-        "Use --cross-entropy-fusion-impl native, or omit --cross-entropy-loss-fusion."
-    )
+    if args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'te':
+        # Older Megatron-Core builds lack the fused CE support check.
+        is_supported = getattr(mcore_utils, "is_te_cross_entropy_supported", None)
+        assert is_supported is not None and is_supported(), (
+            "TE fused cross entropy requires a Megatron-Core build with fused CE support "
+            "and TE >= 2.19.0 or a TE backport of #3193 and #3273 exposing overwrite_input. "
+            "Use --cross-entropy-fusion-impl native, or omit --cross-entropy-loss-fusion."
+        )
 
     # Deterministic mode
     if args.deterministic_mode:
