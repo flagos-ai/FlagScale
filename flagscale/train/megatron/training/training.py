@@ -2889,6 +2889,7 @@ def training_log(
     is_first_iteration=False,
     seqlen_squared_sum_in_batch: float | None = None,
     total_real_tokens_in_batch: float | None = None,
+    interval_model_flops: float | None = None,
 ):
     """Log training information such as losses, timing, ...."""
     args = get_args()
@@ -3163,14 +3164,14 @@ def training_log(
         elapsed_time = timers('interval-time').elapsed(barrier=True, reset=should_reset)
         elapsed_time_per_iteration = elapsed_time / total_iterations
 
-        throughput = num_floating_point_operations(
-            args,
-            batch_size,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-        ) / (
-            elapsed_time_per_iteration * 10**12 * args.world_size
-        )
+        if interval_model_flops is None:
+            interval_model_flops = total_iterations * num_floating_point_operations(
+                args,
+                batch_size,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+            )
+        throughput = interval_model_flops / (elapsed_time * 10**12 * args.world_size)
 
         one_logger_utils.track_e2e_metrics(args.log_throughput, throughput)
 
@@ -3194,6 +3195,8 @@ def training_log(
         )
         if args.log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
+            if args.mfu_peak_tflops is not None:
+                log_string += f' MFU (%): {100 * throughput / args.mfu_peak_tflops:.4f} |'
             if args.log_timers_to_tensorboard:
                 if writer:
                     writer.add_scalar('throughput', throughput, iteration)
@@ -3836,6 +3839,7 @@ def train(
     should_exit = False
     exit_code = 0
     is_first_iteration = True
+    interval_model_flops = 0.0
     perf_callback = initialize_perf_monitor(args)  # FlagScale Modify
 
     if args.manual_gc:
@@ -4277,6 +4281,7 @@ def train(
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
         )
+        interval_model_flops += num_floating_point_operations_in_batch
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
 
@@ -4309,7 +4314,10 @@ def train(
             is_first_iteration=is_first_iteration,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
+            interval_model_flops=interval_model_flops,
         )
+        if iteration % args.log_interval == 0 and not is_first_iteration:
+            interval_model_flops = 0.0
         is_first_iteration = False
 
         ########## FlagScale Begin ##########
