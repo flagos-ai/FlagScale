@@ -52,6 +52,6 @@ def test_python_311_metadata_override_is_explicit_and_conditional():
     installer = (ROOT / "tools/install/ascend/install_train.sh").read_text()
     dockerfile = (ROOT / "docker/ascend/Dockerfile.train").read_text()
 
-    assert 'FLAGSCALE_ALLOW_PYTHON311:-false' in installer
+    assert "FLAGSCALE_ALLOW_PYTHON311:-false" in installer
     assert "--ignore-requires-python" in installer
     assert "FLAGSCALE_ALLOW_PYTHON311=true" in dockerfile
