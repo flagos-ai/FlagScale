@@ -3,7 +3,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = "harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-20261201"
+IMAGE = "harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-202612041849"
 TE_BASE = "harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-20261201"
 
 
