@@ -32,6 +32,7 @@ TE_REF="${FLAGSCALE_TE_REF:-}"
 MEGATRON_REPO="${FLAGSCALE_MEGATRON_REPO:-https://github.com/flagos-ai/Megatron-LM-FL.git}"
 MEGATRON_REF="${FLAGSCALE_MEGATRON_REF:-}"
 REQ_FILE="$PROJECT_ROOT/requirements/ascend/train.txt"
+CONSTRAINTS_FILE="$PROJECT_ROOT/requirements/ascend/constraints.txt"
 
 SRC_DEPS_LIST="transformer-engine megatron-lm"
 
@@ -39,24 +40,68 @@ while [[ $# -gt 0 ]]; do
     case $1 in --debug) DEBUG=true; shift ;; *) shift ;; esac
 done
 
-checkout_pinned_ref() {
+# Keep runtime-provided profiler and FlagGems packages on the Ascend-specific
+# compatibility set while allowing callers to add their own constraints.
+if [ -f "$CONSTRAINTS_FILE" ]; then
+    export PIP_CONSTRAINT="$CONSTRAINTS_FILE${PIP_CONSTRAINT:+ $PIP_CONSTRAINT}"
+fi
+
+download_github_source() {
     local repo=$1
     local ref=$2
     local target=$3
+    local allow_submodules=${4:-false}
+    local repository_path="${repo#https://github.com/}"
+    repository_path="${repository_path%.git}"
 
-    [ -z "$ref" ] && { log_error "A pinned git ref is required"; return 1; }
-    retry -d "$DEBUG" "$RETRY_COUNT" "rm -rf '$target' && \
-        git init -q '$target' && \
-        git -C '$target' remote add origin '$repo' && \
-        git -c http.version=HTTP/1.1 -C '$target' fetch --depth 1 origin '$ref' && \
-        git -C '$target' checkout -q --detach FETCH_HEAD"
+    [ "$repository_path" != "$repo" ] || {
+        log_error "Ascend source archives require a GitHub HTTPS repository: $repo"
+        return 1
+    }
+    ref="${ref:-main}"
+
+    local archive_path
+    archive_path=$(mktemp) || return 1
+    local branch_url="https://codeload.github.com/$repository_path/tar.gz/refs/heads/$ref"
+    local ref_url="https://codeload.github.com/$repository_path/tar.gz/$ref"
+    set_step "Downloading $(basename "$repository_path") source archive at $ref"
+    retry -d "$DEBUG" "$RETRY_COUNT" "rm -rf '$target' && mkdir -p '$target' && \
+        (curl --fail --location --retry 2 '$branch_url' -o '$archive_path' || \
+         curl --fail --location --retry 2 '$ref_url' -o '$archive_path') && \
+        tar -xzf '$archive_path' --strip-components=1 -C '$target'" || {
+        rm -f "$archive_path"
+        return 1
+    }
+    rm -f "$archive_path"
+    if [ -f "$target/.gitmodules" ] && [ "$allow_submodules" != true ]; then
+        log_error "Source archive $repo@$ref declares submodules; archive installation cannot omit them"
+        rm -rf "$target"
+        return 1
+    fi
 }
 
 install_pip() {
     if is_phase_enabled task; then
         [ ! -f "$REQ_FILE" ] && { log_info "train.txt not found"; return 0; }
         set_step "Installing Ascend train requirements"
-        retry_pip_install -d "$DEBUG" "$REQ_FILE" "$RETRY_COUNT" || return 1
+        local req_file="$REQ_FILE"
+        local temp_req_root=""
+        local rc=0
+        # common.txt is shared by all platforms and currently pins PyYAML
+        # 6.0.3. FlagGems in the Ascend runtime requires exactly 6.0.1, so
+        # rewrite only a temporary requirements tree for this platform.
+        if grep -qiE '^pyyaml==6\.0\.3[[:space:]]*$' \
+            "$PROJECT_ROOT/requirements/common.txt"; then
+            temp_req_root=$(mktemp -d)
+            cp -a "$PROJECT_ROOT/requirements/." "$temp_req_root/"
+            sed -E 's/^pyyaml==6\.0\.3[[:space:]]*$/pyyaml==6.0.1/' \
+                "$temp_req_root/common.txt" > "$temp_req_root/common.txt.ascend" || return 1
+            mv "$temp_req_root/common.txt.ascend" "$temp_req_root/common.txt"
+            req_file="$temp_req_root/ascend/train.txt"
+        fi
+        retry_pip_install -d "$DEBUG" "$req_file" "$RETRY_COUNT" || rc=$?
+        [ -n "$temp_req_root" ] && rm -rf "$temp_req_root"
+        [ "$rc" -eq 0 ] || return "$rc"
         log_success "Ascend train requirements installed"
     else
         local pkgs
@@ -67,6 +112,22 @@ install_pip() {
             --root-user-action=ignore $pkgs || return 1
         log_success "Ascend train pip packages installed"
     fi
+}
+
+remove_incompatible_optional_otel_packages() {
+    local pip_cmd
+    pip_cmd=$(get_pip_cmd)
+    local incompatible=()
+    for package in opentelemetry-exporter-otlp-common opentelemetry-exporter-http-transport; do
+        $pip_cmd show "$package" &>/dev/null && incompatible+=("$package")
+    done
+    [ "${#incompatible[@]}" -eq 0 ] && return 0
+
+    # These split-out packages require the newer SDK 1.45 line, while CANN's
+    # ms-service-profiler pins the 1.33 exporter pair. The 1.33 exporters do
+    # not depend on either package.
+    set_step "Removing incompatible optional OpenTelemetry transport packages"
+    run_cmd -d "$DEBUG" "$pip_cmd" uninstall -y "${incompatible[@]}"
 }
 
 ensure_python_config() {
@@ -108,7 +169,8 @@ from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, fp8_autocast
 }
 
 megatron_lm_ready() {
-    TE_FL_SKIP_CUDA=1 python -c '
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+        TE_FL_SKIP_CUDA=1 python -c '
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.models.gpt import GPTModel
@@ -128,16 +190,8 @@ install_transformer_engine() {
 
     set_step "Installing TransformerEngine-FL for Ascend"
     mkdir -p "$FLAGSCALE_DEPS"
-    if [ -n "$TE_REF" ]; then
-        checkout_pinned_ref "$TE_REPO" "$TE_REF" \
-            "$FLAGSCALE_DEPS/TransformerEngine-FL" || return 1
-    else
-        retry_git_clone -d "$DEBUG" --depth 1 "$TE_REPO" \
-            "$FLAGSCALE_DEPS/TransformerEngine-FL" "$RETRY_COUNT" || return 1
-    fi
-    retry -d "$DEBUG" "$RETRY_COUNT" \
-        "git -c http.version=HTTP/1.1 -C '$FLAGSCALE_DEPS/TransformerEngine-FL' \
-        submodule update --init --recursive --depth 1 --recommend-shallow --jobs 1" || return 1
+    download_github_source "$TE_REPO" "$TE_REF" \
+        "$FLAGSCALE_DEPS/TransformerEngine-FL" true || return 1
 
     local npu_init="$FLAGSCALE_DEPS/TransformerEngine-FL/transformer_engine/plugin/core/backends/vendor/npu/__init__.py"
     if [ "$DEBUG" != true ] && [ ! -f "$npu_init" ]; then
@@ -148,6 +202,7 @@ install_transformer_engine() {
     pip_cmd=$(get_pip_cmd)
     run_cmd -d "$DEBUG" bash -c "cd '$FLAGSCALE_DEPS/TransformerEngine-FL' && \
         TORCH_DEVICE_BACKEND_AUTOLOAD=0 TE_FL_SKIP_CUDA=1 \
+        NVTE_SKIP_SUBMODULE_CHECKS_DURING_BUILD=1 \
         $pip_cmd install --root-user-action=ignore \
         --no-build-isolation ." || return 1
     log_success "TransformerEngine-FL ready"
@@ -164,18 +219,22 @@ install_megatron_lm() {
 
     set_step "Installing Megatron-LM-FL for Ascend"
     mkdir -p "$FLAGSCALE_DEPS"
-    if [ -n "$MEGATRON_REF" ]; then
-        checkout_pinned_ref "$MEGATRON_REPO" "$MEGATRON_REF" \
-            "$FLAGSCALE_DEPS/Megatron-LM-FL" || return 1
-    else
-        retry_git_clone -d "$DEBUG" --depth 1 "$MEGATRON_REPO" \
-            "$FLAGSCALE_DEPS/Megatron-LM-FL" "$RETRY_COUNT" || return 1
-    fi
+    download_github_source "$MEGATRON_REPO" "$MEGATRON_REF" \
+        "$FLAGSCALE_DEPS/Megatron-LM-FL" || return 1
     local pip_cmd
     pip_cmd=$(get_pip_cmd)
+    local -a python_compat_args=()
+    if [ "${FLAGSCALE_ALLOW_PYTHON311:-false}" = true ] && \
+        python -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 11) else 1)'; then
+        # The TE Ascend validation image is Python 3.11 while current
+        # Megatron-LM-FL metadata declares >=3.12. This keeps the experiment
+        # reproducible without changing the upstream package metadata.
+        python_compat_args+=(--ignore-requires-python)
+    fi
     run_cmd -d "$DEBUG" bash -c "cd '$FLAGSCALE_DEPS/Megatron-LM-FL' && \
         TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
-        $pip_cmd install --root-user-action=ignore --no-build-isolation . -v" || return 1
+        $pip_cmd install --root-user-action=ignore --no-build-isolation \
+        ${python_compat_args[*]} . -v" || return 1
     log_success "Megatron-LM-FL ready"
 }
 
@@ -201,7 +260,8 @@ validate_training_stack() {
         return 0
     fi
 
-    TE_FL_SKIP_CUDA=1 python -c '
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+        TE_FL_SKIP_CUDA=1 python -c '
 import transformer_engine
 from transformer_engine.pytorch import DotProductAttention, LayerNormLinear
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -215,6 +275,8 @@ assert TESpecProvider is not None, "TransformerEngine spec provider is unavailab
 
 main() {
     install_pip || die "Ascend train pip failed"
+    remove_incompatible_optional_otel_packages || \
+        die "Incompatible OpenTelemetry package cleanup failed"
     ensure_python_config || die "python3-config setup failed"
     install_src
     validate_training_stack || die "Ascend training stack validation failed"

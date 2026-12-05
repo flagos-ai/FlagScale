@@ -38,6 +38,8 @@ def startup_hook_guard(tmp_path):
 
 
 def run_common_helper(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    env = env.copy()
+    env.pop("BASH_ENV", None)
     return subprocess.run(
         ["bash", "-c", f'source "$1"\n{script}', "bash", str(COMMON_SCRIPT)],
         env=env,
@@ -78,7 +80,6 @@ def test_sanitize_training_pythonpath_removes_foreign_shadowing_paths(tmp_path):
             ]
         ),
     )
-
     result = run_common_helper(
         'CI_PROJECT_ROOT="$PROJECT_ROOT_OVERRIDE"\n'
         "ci_sanitize_training_pythonpath\n"
