@@ -267,7 +267,19 @@ class FSTrainArguments:
         """Post-validate the arguments after Megatron function `validate_args`."""
         args = self.args
 
-        if args.hetero_process_meshes is not None:
+        if args.hetero_process_meshes is not None or any(
+            (
+                args.recompute_granularity_per_stage_micro_batch,
+                args.recompute_method_per_stage_micro_batch,
+                args.recompute_num_layers_per_stage_micro_batch,
+            )
+        ):
+            pp_size = (
+                args.all_pipeline_model_parallel_size
+                if args.hetero_process_meshes is not None
+                else args.pipeline_model_parallel_size
+            )
+
             # Validate the refined-recompute configuration
             def _parse_recompute_refined_config(recom_config, recom_config_name):
                 """Parse refined recompute configuration."""
@@ -302,15 +314,11 @@ class FSTrainArguments:
                             )
                         parsed_pp_chunk_config.append(cur_pp_stage_per_mc)
                 if args.virtual_pipeline_model_parallel_size is not None:
-                    assert (
-                        parsed_pp_size
-                        == args.all_pipeline_model_parallel_size
-                        * args.virtual_pipeline_model_parallel_size
-                    ), (
+                    assert parsed_pp_size == pp_size * args.virtual_pipeline_model_parallel_size, (
                         "for refined recompute configuration, the sum of axis 0 should be equal to pipeline-model-parallel-size * args.virtual_pipeline_model_parallel_size."
                     )
                 else:
-                    assert parsed_pp_size == args.all_pipeline_model_parallel_size, (
+                    assert parsed_pp_size == pp_size, (
                         "for refined recompute configuration, the sum of axis 0 should be equal to pipeline-model-parallel-size."
                     )
                 return parsed_pp_chunk_config

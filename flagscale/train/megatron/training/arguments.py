@@ -3563,6 +3563,10 @@ def _add_sft_args(parser):
     group.add_argument('--sft', action="store_true", help='Megatron SFT training')
     group.add_argument('--sft-online-packing', action='store_true',
                        help='Pack local JSONL conversations online without a packing cache.')
+    group.add_argument('--sft-pack-order-costs', type=float, nargs=3, default=None,
+                       metavar=('TOKEN', 'ATTENTION', 'HEAD'),
+                       help='Reorder online SFT microbatches within each optimizer step. Weights '
+                            'apply to unpadded token count, squared sequence lengths and supervised tokens.')
     group.add_argument('--sft-packing-window-size', type=int, default=8,
                        help='Online packing token budget in multiples of sequence length.')
     group.add_argument('--sft-message-loss-mask', action='store_true',
