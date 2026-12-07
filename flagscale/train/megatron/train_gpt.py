@@ -89,12 +89,9 @@ except ImportError:
 stimer = StragglerDetector()
 
 
-######### FlagScale Begin #########
 def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int | None = None):
     """Generate a batch."""
 
-    # See model_specific_batch.BATCH_KEYS for why 'loss_scale' is carried
-    # separately from 'loss_mask'.
     BATCH_KEYS = [
         "attention_mask",
         "cu_seqlens",
@@ -103,7 +100,6 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         "labels",
         "local_cp_size",
         "loss_mask",
-        "loss_scale",
         "max_seqlen",
         "position_ids",
         "tokens",
@@ -115,6 +111,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
     cp_size = args.context_parallel_size
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = args.sft
+    ######### FlagScale Modify #########
     is_swift_sft = is_sft and getattr(args, "sft_data_backend", "megatron") == "swift"
     create_attention_mask_in_dataloader = args.create_attention_mask_in_dataloader
     mtp_on_this_rank = mtp_on_this_rank_func(
@@ -137,12 +134,15 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
-        for key in BATCH_KEYS:
+        ######### FlagScale Begin #########
+        batch_keys = (*BATCH_KEYS, "loss_scale") if is_swift_sft else BATCH_KEYS
+        for key in batch_keys:
             batch[key] = (
                 batch[key].to(cur_platform.device(), non_blocking=True)
                 if key in batch and batch[key] is not None
                 else None
             )
+        ######### FlagScale End #########
 
     seq_length = args.seq_length
     if getattr(args, "sft_online_packing", False) and args.variable_seq_lengths:
@@ -157,6 +157,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
             )
             seq_length = int(length.item())
 
+    ######### FlagScale Begin #########
     if tp_rank == 0 and is_swift_sft:
         # SFT packed sequences are variable-length (total <= seq_length); the TP
         # broadcast path allocates fixed (mbs, seq_length) receive buffers, so pad
@@ -181,6 +182,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
             ).unsqueeze(0)
             physical_lengths = batch["cu_seqlens_padded"][0].diff()
             batch["max_seqlen"] = physical_lengths.max().reshape_as(batch["max_seqlen"])
+    ######### FlagScale End #########
 
     batch = get_batch_on_this_tp_rank(
         batch,
@@ -200,15 +202,18 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         is_dualpipev=mpu.get_dualpipev_pipeline_model_parallel_world_size() is not None,
     )
 
-    # Upstream's broadcast covers a fixed key set; 'loss_scale' is carried here.
-    batch = broadcast_loss_scale_on_tp_rank(
-        batch,
-        args,
-        tp_rank,
-        mpu.get_tensor_model_parallel_src_rank(),
-        mpu.get_tensor_model_parallel_group(),
-        seq_length,
-    )
+    ######### FlagScale Begin #########
+    if is_swift_sft:
+        # Upstream's broadcast covers a fixed key set.
+        batch = broadcast_loss_scale_on_tp_rank(
+            batch,
+            args,
+            tp_rank,
+            mpu.get_tensor_model_parallel_src_rank(),
+            mpu.get_tensor_model_parallel_group(),
+            seq_length,
+        )
+    ######### FlagScale End #########
 
     if not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage) and not mtp_on_this_rank:
         assert is_sft
@@ -220,25 +225,22 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
             None,
             None,
             None,
-            None,
             batch["max_seqlen"],
             None,
             None,
         )
 
+    ######### FlagScale Begin #########
     cp_group = get_context_parallel_group()
+    use_contiguous_cp = is_swift_sft and args.experimental_attention_variant == "dsv4_hybrid"
+    cp_layout_kwargs = {"use_contiguous_cp": True} if use_contiguous_cp else {}
+    ######### FlagScale End #########
     batch = get_batch_on_this_cp_rank(
         batch,
         is_hybrid_cp=is_hybrid_cp,
         cp_group=cp_group,
         hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
-        use_contiguous_cp=args.experimental_attention_variant == "dsv4_hybrid",
-    )
-    batch = slice_loss_scale_on_cp_rank(
-        batch,
-        cp_group,
-        is_hybrid_cp=is_hybrid_cp,
-        use_contiguous_cp=args.experimental_attention_variant == "dsv4_hybrid",
+        **cp_layout_kwargs,  ######### FlagScale Modify #########
     )
 
     # Return values in BATCH_KEYS order so callers can unpack into the fixed
@@ -247,7 +249,19 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
     # BATCH_KEYS entry on tp_rank 0; other tp_ranks receive a fresh dict from
     # get_batch_on_this_tp_rank. BATCH_KEYS is already alphabetical, matching
     # the historical sorted(batch.keys()) order.
-    return [batch[key] for key in BATCH_KEYS]
+    ######### FlagScale Begin #########
+    values = [batch[key] for key in BATCH_KEYS]
+    if is_swift_sft and batch.get("loss_scale") is not None:
+        batch = slice_loss_scale_on_cp_rank(
+            batch,
+            cp_group,
+            is_hybrid_cp=is_hybrid_cp,
+            use_contiguous_cp=use_contiguous_cp,
+        )
+        # Preserve the ten-field return for batches without per-token weights.
+        values.insert(7, batch["loss_scale"])
+    return values
+    ######### FlagScale End #########
 
 
 # define spiky loss as a loss that's 10x the max loss observed
@@ -257,19 +271,22 @@ SPIKY_LOSS_FACTOR = 10
 def loss_func(
     loss_mask: torch.Tensor,
     output_tensor: torch.Tensor,
-    loss_scale: torch.Tensor | None = None,
     model: GPTModel | None = None,
+    ######### FlagScale Begin #########
+    *,
+    loss_scale: torch.Tensor | None = None,
+    ######### FlagScale End #########
 ):
     """Loss function.
 
     Args:
         loss_mask (torch.Tensor): Used to mask out some portions of the loss
         output_tensor (torch.Tensor): The tensor with the losses
+        model (GPTModel, optional): The model (can be wrapped)
         loss_scale (torch.Tensor, optional): Per-token loss weights from the
             ms-swift SFT backend. Weights the numerator only; the denominator
             stays the token count from ``loss_mask``. ``None`` for every binary
             loss_scale strategy, which is the common case.
-        model (GPTModel, optional): The model (can be wrapped)
 
     Returns:
         the loss scalar for this micro-batch
@@ -280,17 +297,20 @@ def loss_func(
     args = get_args()
 
     if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):  # [ModelOpt]
+        ######### FlagScale Modify #########
         assert loss_scale is None, "a non-binary loss_scale is not supported with ModelOpt"
         loss, num_tokens, report = loss_func_modelopt(loss_mask, output_tensor, model=model)
     else:
         losses = output_tensor.view(-1).float()
         loss_mask = loss_mask.view(-1).float()
+        ######### FlagScale Begin #########
         if loss_scale is not None:
             # Matches ms-swift (swift/megatron/trainers/trainer.py): the weights
             # scale the summed loss, while num_tokens below keeps counting
             # tokens. Folding them into loss_mask instead would divide by the
             # sum of the weights and silently diverge.
             losses = losses * loss_scale.view(-1).float()
+        ######### FlagScale End #########
         loss = torch.sum(losses * loss_mask)
 
         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
@@ -351,6 +371,7 @@ def forward_step(
         dualpipev_stage = get_attr_wrapped_model(model, "dualpipev_stage")
         batch = get_batch_func(data_iterator, vp_stage, dualpipev_stage)
 
+    ######### FlagScale Begin #########
     padding_mask = packed_seq_params = loss_scale = None
     if len(batch) in (7, 8):
         # The provider already prepared the model inputs and packed metadata.
@@ -359,8 +380,14 @@ def forward_step(
         )
         if len(batch) == 8:
             loss_scale = batch[7]
+    ######### FlagScale End #########
     else:
-        # The raw batch contains ten fields, including the optional packed offsets.
+        ######### FlagScale Begin #########
+        # Weighted raw batches insert loss_scale after the legacy loss_mask field.
+        if len(batch) == 11:
+            loss_scale = batch[7]
+            batch = (*batch[:7], *batch[8:])
+        ######### FlagScale End #########
         (
             attention_mask,
             cu_seqlens,
@@ -369,7 +396,6 @@ def forward_step(
             labels,
             local_cp_size,
             loss_mask,
-            loss_scale,
             max_seqlen,
             position_ids,
             tokens,
@@ -418,6 +444,7 @@ def forward_step(
                 packed_seq_params=packed_seq_params,
                 **padding_kwargs,
             )
+            ######### FlagScale Modify #########
             return schedule_plan, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
         else:
             output_tensor = model(
@@ -431,8 +458,8 @@ def forward_step(
             )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
+    ######### FlagScale Modify #########
     return output_tensor, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
-######### FlagScale End #########
 
 
 def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):

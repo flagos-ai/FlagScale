@@ -145,6 +145,9 @@ def slice_loss_scale_on_cp_rank(batch, cp_group, is_hybrid_cp=False, use_contigu
     return batch
 
 
+######### FlagScale End #########
+
+
 def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dualpipev_stage=None):
     args = get_args()
     config = core_transformer_config_from_args(args)
@@ -178,6 +181,7 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
                 else None
             )
 
+    ######### FlagScale Begin #########
     # Unlike the generic MCore broadcaster, this model-specific path keeps token
     # ids on every PP stage for DSv4 Engram/hash routing. It must still negotiate
     # the actual packed length before non-zero TP ranks allocate receive buffers.
@@ -235,8 +239,10 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
             batch["max_seqlen"] = torch.empty(1, dtype=torch.int32, device=cur_platform.device())
         _broadcast(batch["max_seqlen"])
         batch["cu_seqlens_padded"] = _broadcast_cu_seqlens(batch.get("cu_seqlens_padded"))
+    ######### FlagScale End #########
 
     _broadcast(batch["tokens"])
+    ######### FlagScale Begin #########
     # 'loss_scale' is only consumed where the loss is computed, so it travels with
     # 'loss_mask' on every branch below and is dropped wherever that is dropped.
     if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
@@ -271,10 +277,12 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
 
     if batch.get("loss_scale") is not None and batch["loss_scale"].shape[0] > 1:
         batch["loss_scale"] = batch["loss_scale"].reshape(1, -1)
+    ######### FlagScale End #########
     batch = flatten_batch_for_packed_sequences(batch)
     if batch["cu_seqlens"] is not None:
         update_seqlen_stats_from_cu_seqlens(batch["cu_seqlens"].squeeze(0))
 
+    ######### FlagScale Begin #########
     cp_group = get_context_parallel_group()
     cp_batch = get_batches_on_this_cp_rank(
         batch,
@@ -291,4 +299,4 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
             use_contiguous_cp=layout == "contiguous",
         )
     return cp_batch
-######### FlagScale End #########
+    ######### FlagScale End #########

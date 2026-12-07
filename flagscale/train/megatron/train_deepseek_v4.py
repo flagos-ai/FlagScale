@@ -29,6 +29,7 @@ def get_batch(data_iterator, vp_stage=None, dualpipev_stage=None):
         ).unsqueeze(0)
         if loss_mask is not None:
             loss_mask = loss_mask.masked_fill(padding_mask, 0)
+    loss_scale = batch.get("loss_scale")  ######### FlagScale Modify #########
     return (
         tokens,
         batch["labels"],
@@ -37,7 +38,7 @@ def get_batch(data_iterator, vp_stage=None, dualpipev_stage=None):
         batch["position_ids"],
         packed_seq_params,
         padding_mask,
-        batch["loss_scale"],  ######### FlagScale Modify #########
+        *((loss_scale,) if loss_scale is not None else ()),  ######### FlagScale Modify #########
     )
 
 
