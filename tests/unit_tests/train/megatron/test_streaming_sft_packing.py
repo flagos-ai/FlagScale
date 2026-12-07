@@ -4,6 +4,7 @@ from itertools import islice
 
 import numpy as np
 import pytest
+import torch
 from torch.utils.data import DataLoader
 
 from megatron.training.arguments import _add_sft_args
@@ -11,6 +12,7 @@ from megatron.training.datasets.streaming_sft_dataset import (
     StreamingPackedSFTDataset,
     _rows,
     make_batch_item,
+    order_packed_microbatches,
     window_packs,
 )
 
@@ -92,3 +94,50 @@ def test_sharding_and_resume(tmp_path, workers):
     for rank in (0, 1):
         baseline = read(rank, 0, 27)
         assert baseline[5:] == read(rank, 10, 22)
+
+
+def test_online_order_reads_only_the_current_step():
+    consumed = []
+
+    def loader():
+        for i in range(10):
+            consumed.append(i)
+            yield {
+                "id": i,
+                "cu_seqlens": torch.tensor([[0, i + 1]]),
+                "loss_mask": torch.ones(1, i + 1),
+            }
+
+    sizes = iter([4, 2, 4, 1])
+    stream = order_packed_microbatches(loader(), sizes.__next__, (1, 2, 3))
+    assert consumed == []
+    assert next(stream)["id"] == 1
+    assert consumed == list(range(4))
+    assert [batch["id"] for batch in islice(stream, 3)] == [3, 2, 0]
+    assert consumed == list(range(4))
+    assert [batch["id"] for batch in islice(stream, 2)] == [5, 4]
+    assert consumed == list(range(6))
+    assert [batch["id"] for batch in stream] == [7, 9, 8, 6]
+
+
+def test_worker_step_order_and_partial_resume(tmp_path):
+    path = tmp_path / "samples.jsonl"
+    with path.open("w") as stream:
+        for i in range(1, 25):
+            stream.write(
+                json.dumps({"messages": [{"role": "assistant", "content": [i] * (5 + i % 5)}]})
+                + "\n"
+            )
+
+    def dataset():
+        return StreamingPackedSFTDataset(([path], [1]), ToyTokenizer(), 9, 1, 42, 0, 1)
+
+    costs = (1, 2, 3)
+    expected = order_packed_microbatches(iter(dataset()), lambda: 4, costs)
+    tokens = [batch["tokens"].tolist() for batch in islice(expected, 12)]
+    for consumed in (0, 5):
+        ds = dataset()
+        ds.step_order = (4, costs)
+        ds.consumed_samples = consumed
+        loader = DataLoader(ds, num_workers=1, batch_size=None)
+        assert [b["tokens"].tolist() for b in islice(loader, 12 - consumed)] == tokens[consumed:]
