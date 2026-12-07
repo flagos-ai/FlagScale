@@ -698,7 +698,8 @@ def find_latest_stdout_log(start_path):
 
         start_path/host_0_*/timestamp/run_id/attempt_N/rank/stdout.log
 
-    Returns the path to stdout.log, or None if not found.
+    Compare run timestamps across hosts before selecting the latest numeric
+    attempt. Returns the path to stdout.log, or None if it is not ready.
     """
     if not os.path.exists(start_path):
         return None
@@ -708,13 +709,16 @@ def find_latest_stdout_log(start_path):
         for name in dirs:
             match = re.fullmatch(r"attempt_([0-9]+)", name)
             if match:
-                attempts.append((root, int(match[1]), name))
+                timestamp = os.path.basename(os.path.dirname(root))
+                if not re.fullmatch(r"[0-9]{8}_[0-9]{6}(?:\.[0-9]{6})?", timestamp):
+                    timestamp = ""
+                attempts.append((timestamp, root, int(match[1]), name))
 
     if not attempts:
         return None
 
-    # The run path includes its timestamp. Within a run, compare attempt numbers.
-    latest_folder, _, attempt_name = max(attempts)
+    # Use the full run path to break timestamp ties and order older layouts.
+    _, latest_folder, _, attempt_name = max(attempts)
     latest_attempt = os.path.join(latest_folder, attempt_name)
 
     try:

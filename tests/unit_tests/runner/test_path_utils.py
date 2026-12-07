@@ -70,6 +70,18 @@ def test_find_stdout_waits_for_latest_attempt(tmp_path):
     assert find_latest_stdout_log(tmp_path) == expected
 
 
+def test_find_stdout_orders_runs_by_timestamp_across_hosts(tmp_path):
+    old_run = tmp_path / "host_1_worker" / "20261202_010000.000000" / "train_old"
+    new_run = tmp_path / "host_0_master" / "20261202_020000.000000" / "train_new"
+    _write_stdout(old_run, "attempt_12/99/stdout.log")
+    (new_run / "attempt_0" / "0").mkdir(parents=True)
+
+    assert find_latest_stdout_log(tmp_path) is None
+
+    expected = _write_stdout(new_run, "attempt_0/0/stdout.log")
+    assert find_latest_stdout_log(tmp_path) == expected
+
+
 # ---------------------------------------------------------------------------
 # resolve_path
 # ---------------------------------------------------------------------------
