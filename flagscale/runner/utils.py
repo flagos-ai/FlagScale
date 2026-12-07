@@ -1150,14 +1150,17 @@ class ResourceManager:
 
     def get_available_card_ids(self, resource_type="gpu", address="auto", num=1):
         """
-        Allocate 'num' resource cards from a node and return a list of card indices.
+        Allocate 'num' resource cards from one node.
 
         For the default case (address="auto"), traverse nodes in order: master node first, then worker nodes.
         - If a node's available slots (slots - used) are >= num, allocate num consecutive indices (based on the current used value)
-          and update the node's used count, returning the allocated indices (0-indexed) as a list.
+          and update the node's used count.
         - If the available slots are insufficient at a particular node and address is "auto", continue searching through other nodes.
         - If an explicit address is provided, check only that node; if it doesn't exist or lacks sufficient available slots, raise an error.
         - If none of the nodes can satisfy the request, raise an error indicating insufficient resources.
+
+        Returns:
+            A pair of the allocated zero-based card indices and the selected node address.
 
         Raises:
             ValueError: If num is negative or the requested resources are unavailable.
