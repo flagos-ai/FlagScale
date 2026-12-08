@@ -27,9 +27,7 @@ def _load_distributed_backends():
         Path(__file__).resolve().parents[4]
         / "flagscale/train/megatron/training/distributed_backends.py"
     )
-    spec = importlib.util.spec_from_file_location(
-        "distributed_backends_under_test", source
-    )
+    spec = importlib.util.spec_from_file_location("distributed_backends_under_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -52,9 +50,7 @@ def test_non_flagcx_backend_is_unchanged():
 def test_flagcx_backend_uses_registered_capabilities(monkeypatch, devices, expected):
     module = _load_distributed_backends()
     monkeypatch.setitem(sys.modules, "flagcx", types.ModuleType("flagcx"))
-    monkeypatch.setitem(
-        torch.distributed.Backend.backend_capability, "flagcx", devices
-    )
+    monkeypatch.setitem(torch.distributed.Backend.backend_capability, "flagcx", devices)
 
     assert module.resolve_distributed_backend("flagcx") == expected
 
@@ -63,9 +59,7 @@ def test_flagcx_backend_uses_registered_capabilities(monkeypatch, devices, expec
 def test_flagcx_backend_requires_accelerator(monkeypatch, devices):
     module = _load_distributed_backends()
     monkeypatch.setitem(sys.modules, "flagcx", types.ModuleType("flagcx"))
-    monkeypatch.setitem(
-        torch.distributed.Backend.backend_capability, "flagcx", devices
-    )
+    monkeypatch.setitem(torch.distributed.Backend.backend_capability, "flagcx", devices)
 
     with pytest.raises(RuntimeError, match="did not register an accelerator device"):
         module.resolve_distributed_backend("flagcx")
@@ -73,10 +67,7 @@ def test_flagcx_backend_requires_accelerator(monkeypatch, devices):
 
 @pytest.mark.parametrize("filename", ["arguments_fs.py", "initialize.py"])
 def test_training_initializers_use_shared_backend_resolver(filename):
-    training_dir = (
-        Path(__file__).resolve().parents[4]
-        / "flagscale/train/megatron/training"
-    )
+    training_dir = Path(__file__).resolve().parents[4] / "flagscale/train/megatron/training"
     tree = ast.parse((training_dir / filename).read_text())
 
     resolver_calls = [
