@@ -265,15 +265,26 @@ class FSTrainArguments:
 
                 accumulated_world_size += temp_world_size
                 current_process_mesh_idx += 1
-        # DeepSeek-V4 Temporary
-        if self.args.experimental_attention_variant == "dsv4_hybrid":
-            assert self.args.context_parallel_size == 1, "Context parallelism is not supported with dsv4_hybrid attention variant yet!"
+        if (
+            self.args.experimental_attention_variant == "dsv4_hybrid"
+            and self.args.context_parallel_size > 1
+        ):
+            assert self.args.sft, "DeepSeek-V4 context parallelism requires packed SFT input."
+            assert self.args.attention_cp_layout == "contiguous", (
+                "DeepSeek-V4 context parallelism requires contiguous attention shards."
+            )
 
     def post_validate_args(self):
         """Post-validate the arguments after Megatron function `validate_args`."""
         args = self.args
 
-        if args.hetero_process_meshes is not None:
+        if args.hetero_process_meshes is not None or any((
+            args.recompute_granularity_per_stage_micro_batch,
+            args.recompute_method_per_stage_micro_batch,
+            args.recompute_num_layers_per_stage_micro_batch,
+        )):
+            pp_size = (args.all_pipeline_model_parallel_size if args.hetero_process_meshes is not None
+                       else args.pipeline_model_parallel_size)
             # Validate the refined-recompute configuration
             def _parse_recompute_refined_config(recom_config, recom_config_name):
                 """Parse refined recompute configuration."""
@@ -313,12 +324,12 @@ class FSTrainArguments:
                 if args.virtual_pipeline_model_parallel_size != None:
                     assert (
                         parsed_pp_size
-                        == args.all_pipeline_model_parallel_size
+                        == pp_size
                         * args.virtual_pipeline_model_parallel_size
                     ), "for refined recompute configuration, the sum of axis 0 should be equal to pipeline-model-parallel-size * args.virtual_pipeline_model_parallel_size."
                 else:
                     assert (
-                        parsed_pp_size == args.all_pipeline_model_parallel_size
+                        parsed_pp_size == pp_size
                     ), "for refined recompute configuration, the sum of axis 0 should be equal to pipeline-model-parallel-size."
                 return parsed_pp_chunk_config
 

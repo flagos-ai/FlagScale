@@ -125,6 +125,7 @@ class DeepSeekModel(GPTModel):
             rotary_pos_cos_sin=rotary_pos_cos_sin,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
+            padding_mask=padding_mask,
             **decoder_extra_block_kwargs,
         )
         # torch.cuda.nvtx.range_pop()
@@ -150,6 +151,7 @@ class DeepSeekModel(GPTModel):
             attention_mask=attention_mask,
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
             sequence_len_offset=sequence_len_offset,
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=extra_block_kwargs,
@@ -170,6 +172,7 @@ class DeepSeekModel(GPTModel):
         runtime_gather_output: Optional[bool] = None,
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[torch.Tensor] = None,
+        padding_mask: Optional[torch.Tensor] = None,
     ):
         """
         Adaptation of overlap_moe_expert_parallel_comm.
@@ -190,7 +193,9 @@ class DeepSeekModel(GPTModel):
             attention_mask,
             decoder_input,
             labels=labels,
+            packed_seq_params=packed_seq_params,
             loss_mask=loss_mask,
+            padding_mask=padding_mask,
             extra_block_kwargs=extra_block_kwargs,
         )
     
