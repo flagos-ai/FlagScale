@@ -49,9 +49,10 @@ image_build:
       dockerfile: docker/ascend/Dockerfile.train
       image: flagos-dev/flagscale
       test_roles: [train]
-      base_image: harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-20261201
+      base_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
       build_args:
         PKG_MGR: pip
+        FLAGSCALE_ALLOW_PYTHON311: "true"
       source_refs:
         FLAGSCALE_TE_REF: transformer_engine_fl
         FLAGSCALE_MEGATRON_REF: megatron_lm_fl

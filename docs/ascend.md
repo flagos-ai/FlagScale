@@ -16,6 +16,28 @@
 
 # Ascend Guide
 
+## Training image software stack
+
+| Component | Ascend 910C training candidate |
+| --- | --- |
+| Runtime | FlagOS Runtime 2.3.0 with CANN 9.0.0 |
+| Python and PyTorch | Use the Runtime interpreter, Torch, and torch_npu |
+| Transformer Engine | TransformerEngine-FL from Git with recursive submodules, plus the published `transformer-engine-npu` 2.13.0 wheel |
+| Megatron | Megatron-LM-FL from the Git ref resolved by the image build workflow |
+| Build targets | `base` for shared training dependencies, `dev` for CI tools, and `test` for the minimal training stack |
+
+Package installation includes `/opt/triton` on `PYTHONPATH`. Runtime
+validation targets the image's default FlagTree compiler. Switching to
+Triton Ascend 3.2.1 requires reconciling its `psutil==6.0.0` requirement
+with `multi-storage-client` 0.42.0, which requires `psutil>=7,<8`.
+
+The CANN 9.0.0 Runtime ships Python 3.11. The current Megatron-LM-FL
+`main` declares Python 3.12 or newer. Ascend candidate builds can opt in
+with `--build-arg FLAGSCALE_ALLOW_PYTHON311=true` to test the unchanged
+Megatron source on Python 3.11. The flag only applies to Megatron's pip
+install and leaves the upstream Python support declaration intact.
+The existing CI image reference stays in use during candidate validation.
+
 ## Quick Start
 ### Serve with vllm
 #### 1. Launch Container

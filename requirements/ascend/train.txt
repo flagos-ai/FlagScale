@@ -16,12 +16,24 @@
 
 -r ./base.txt
 
-# Keep the preinstalled Ascend profiler and FlagGems dependency graph
-# consistent with the CANN 9.0 runtime used by the TE validation image.
-# These pins are scoped to Ascend; they must not affect other platforms.
-PyYAML==6.0.1
-protobuf==5.29.6
+# Missing dependencies of the CANN libraries in the runtime's default
+# FlagTree environment.
+attrs
+decorator
+psutil
+absl-py
+cloudpickle
+ml-dtypes
+tornado
+
+# CANN 9.0's ms-service-profiler 26.0.0 pins this exporter pair.
+opentelemetry-exporter-otlp-proto-grpc==1.33.1
+opentelemetry-exporter-otlp-proto-http==1.33.1
+
+# Additional FlagScale training dependencies.
+# The newer PyArrow wheel requires NumPy 2 at import time on aarch64.
 pyarrow==21.0.0
+# ONNX 1.22 resolves with the profiler's OpenTelemetry 1.33 protobuf range.
 onnx==1.22.0
 onnxscript==0.7.2
 tensorboard==2.20.0
@@ -29,13 +41,6 @@ plotly==7.2.0
 loguru==0.8.0
 msguard==0.0.8
 openpyxl==3.1.5
-opentelemetry-api==1.33.1
-opentelemetry-exporter-otlp-proto-common==1.33.1
-opentelemetry-exporter-otlp-proto-grpc==1.33.1
-opentelemetry-exporter-otlp-proto-http==1.33.1
-opentelemetry-proto==1.33.1
-opentelemetry-sdk==1.33.1
-opentelemetry-semantic-conventions==0.54b1
 megatron-energon[av_decode]==7.4.1
 
 sentencepiece==0.2.1
