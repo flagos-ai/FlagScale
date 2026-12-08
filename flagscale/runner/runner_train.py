@@ -30,6 +30,7 @@ from flagscale.runner.heartbeat.config import (
 from flagscale.runner.runner_base_legacy import JobStatus, RunnerBase
 from flagscale.runner.tracing.config import TraceLaunchConfig, prepare_trace_launch_config
 from flagscale.runner.utils import (
+    FLAGSCALE_ONLY_RUNNER_KEYS,
     find_latest_stdout_log,
     flatten_dict_to_args,
     get_free_port,
@@ -196,26 +197,9 @@ def _get_runner_cmd_train(
     backend = runner_config.get("backend", "torchrun")
 
     runner_args = OmegaConf.to_container(runner_config, resolve=True)
-    if "type" in runner_args:
-        del runner_args["type"]
-    if "backend" in runner_args:
-        del runner_args["backend"]
-    if "per_node_task" in runner_args:
-        del runner_args["per_node_task"]
-    if "hostfile" in runner_args:
-        del runner_args["hostfile"]
-    if "ssh_port" in runner_args:
-        del runner_args["ssh_port"]
-    if "master_addr" in runner_args:
-        del runner_args["master_addr"]
-    if "master_port" in runner_args:
-        del runner_args["master_port"]
-    if "enable_monitoring" in runner_args:
-        del runner_args["enable_monitoring"]
-    if "heartbeat" in runner_args:
-        del runner_args["heartbeat"]
-    if "tracing" in runner_args:
-        del runner_args["tracing"]
+    # Drop FlagScale-only runner options; torchrun rejects unknown arguments.
+    for key in FLAGSCALE_ONLY_RUNNER_KEYS:
+        runner_args.pop(key, None)
     runner_args["rdzv_id"] = rdzv_id
     # runner_args["master_addr"] = master_addr
     # runner_args["master_port"] = master_port
