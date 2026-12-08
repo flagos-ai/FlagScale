@@ -21,7 +21,7 @@ display_name: "Ascend NPU Tests"
 
 # Docker image for this hardware
 ci_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
-ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-202612041849
+ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-202612081229
 ci_inference_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
 
 # Runner labels for this hardware
