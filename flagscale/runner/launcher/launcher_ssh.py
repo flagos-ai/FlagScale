@@ -26,6 +26,7 @@ from omegaconf import DictConfig, OmegaConf
 from flagscale.runner.elastic.monitor_service import MonitorService
 from flagscale.runner.launcher.launcher_base import LauncherBase
 from flagscale.runner.utils import (
+    FLAGSCALE_ONLY_RUNNER_KEYS,
     JobStatus,
     add_decive_extra_config,
     benchmark,
@@ -105,54 +106,9 @@ def _get_runner_cmd_train(
     tee = runner_config.get("tee", "3")
 
     runner_args = OmegaConf.to_container(runner_config, resolve=True)
-    if "type" in runner_args:
-        del runner_args["type"]
-    if "backend" in runner_args:
-        del runner_args["backend"]
-    if "per_node_task" in runner_args:
-        del runner_args["per_node_task"]
-    if "hostfile" in runner_args:
-        del runner_args["hostfile"]
-    if "ssh_port" in runner_args:
-        del runner_args["ssh_port"]
-    if "master_addr" in runner_args:
-        del runner_args["master_addr"]
-    if "master_port" in runner_args:
-        del runner_args["master_port"]
-    if "enable_monitoring" in runner_args:
-        del runner_args["enable_monitoring"]
-    if "enable_gpu_health_check" in runner_args:
-        del runner_args["enable_gpu_health_check"]
-    # Profiling options are consumed by launcher; torchrun doesn't accept them.
-    if "nsys_bin_path" in runner_args:
-        del runner_args["nsys_bin_path"]
-    if "nsys_rep_file_path" in runner_args:
-        del runner_args["nsys_rep_file_path"]
-    if "deploy" in runner_args:
-        del runner_args["deploy"]
-    if "enable_perf_monitor" in runner_args:
-        del runner_args["enable_perf_monitor"]
-    if "perf_log_interval" in runner_args:
-        del runner_args["perf_log_interval"]
-    if "perf_log_dir" in runner_args:
-        del runner_args["perf_log_dir"]
-    if "perf_console_output" in runner_args:
-        del runner_args["perf_console_output"]
-    if "perf_log_format" in runner_args:
-        del runner_args["perf_log_format"]
-    if "perf_memory_tracking" in runner_args:
-        del runner_args["perf_memory_tracking"]
-    if "perf_breakdown" in runner_args:
-        del runner_args["perf_breakdown"]
-    if "perf_max_log_files" in runner_args:
-        del runner_args["perf_max_log_files"]
-    if "perf_model_type" in runner_args:
-        del runner_args["perf_model_type"]
-    # Diagnostics are consumed by FlagScale and are not torchrun options.
-    if "heartbeat" in runner_args:
-        del runner_args["heartbeat"]
-    if "tracing" in runner_args:
-        del runner_args["tracing"]
+    # Drop FlagScale-only runner options; torchrun rejects unknown arguments.
+    for key in FLAGSCALE_ONLY_RUNNER_KEYS:
+        runner_args.pop(key, None)
     runner_args["rdzv_id"] = rdzv_id
     # runner_args["master_addr"] = master_addr
     # runner_args["master_port"] = master_port
