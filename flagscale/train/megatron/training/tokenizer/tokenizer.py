@@ -45,7 +45,16 @@ def build_tokenizer(args, **kwargs):
     """
     from megatron.training.utils import print_rank_0
 
-    if args.tokenizer_type in _TOKENIZER_FACTORY_REGISTRY:
+    if getattr(args, "sft_message_loss_mask", False):
+        if not args.sft or args.tokenizer_type not in ("HFTokenizerFS", "SFTTokenizer"):
+            raise ValueError("--sft-message-loss-mask requires --sft and HFTokenizerFS or SFTTokenizer")
+        from .qwen_message_tokenizer import QwenMessageLossTokenizer
+
+        path = args.tokenizer_path if args.tokenizer_type == "HFTokenizerFS" else args.tokenizer_model
+        if not path:
+            raise ValueError("Set the checkpoint tokenizer path for message-level SFT masking")
+        tokenizer = QwenMessageLossTokenizer(path)
+    elif args.tokenizer_type in _TOKENIZER_FACTORY_REGISTRY:
         print_rank_0(f"> building {args.tokenizer_type} tokenizer ...")
         tokenizer = _TOKENIZER_FACTORY_REGISTRY[args.tokenizer_type](args, **kwargs)
     else:
@@ -184,6 +193,19 @@ class _HFTokenizerFS(_FlagScaleTokenizerBase):
     @property
     def pad(self):
         return self.pad_id
+
+
+######### FlagScale Begin #########
+class _DeepSeekV4TokenizerFS(_HFTokenizerFS):
+    """DeepSeek-V4 tokenizer whose model vocabulary includes added tokens."""
+
+    @property
+    def vocab_size(self):
+        # DeepSeek-V4's released tokenizer exposes part of its model vocabulary
+        # as added tokens. The embedding/output size must cover every emitted id,
+        # while PreTrainedTokenizer.vocab_size reports only the base vocabulary.
+        return len(self.tokenizer)
+######### FlagScale End #########
 
 
 class _Llama3TokenizerFS(_HFTokenizerFS):
@@ -439,6 +461,13 @@ def _build_hf(args, **kwargs):
     return _HFTokenizerFS(args.tokenizer_path)
 
 
+######### FlagScale Begin #########
+def _build_deepseek_v4(args, **kwargs):
+    assert args.tokenizer_path
+    return _DeepSeekV4TokenizerFS(args.tokenizer_path)
+######### FlagScale End #########
+
+
 def _build_llama3(args, **kwargs):
     assert args.tokenizer_path
     return _Llama3TokenizerFS(args.tokenizer_path)
@@ -479,6 +508,7 @@ def _build_rwkv(args, **kwargs):
 
 register_tokenizer_factory("AquilaTokenizerFS", _build_aquila)
 register_tokenizer_factory("HFTokenizerFS", _build_hf)
+register_tokenizer_factory("DeepSeekV4TokenizerFS", _build_deepseek_v4)  ######### FlagScale Modify #########
 register_tokenizer_factory("Llama3TokenizerFS", _build_llama3)
 register_tokenizer_factory("QwenTokenizerFS", _build_qwen)
 register_tokenizer_factory("HFTokenizersTokenizerFS", _build_hftokenizers)
