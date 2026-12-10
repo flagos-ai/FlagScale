@@ -18,12 +18,69 @@ import pytest
 from omegaconf import OmegaConf
 
 from flagscale.runner.utils import (
+    find_latest_stdout_log,
     get_cwd_dir,
     get_pkg_dir,
     resolve_path,
     setup_exp_dir,
     setup_logging_dirs,
 )
+
+
+def _write_stdout(root, relative):
+    log = root / relative
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("worker output\n")
+    return str(log)
+
+
+@pytest.mark.parametrize(
+    "extra_file,extra_dir",
+    [
+        ("attempt_11", None),
+        ("attempt_11_backup/0/stdout.log", None),
+        ("attempt_10/backup/stdout.log", None),
+        (None, "attempt_10/11/stdout.log"),
+        ("attempt_10/²/stdout.log", None),
+    ],
+)
+def test_find_stdout_ignores_unrelated_entries(tmp_path, extra_file, extra_dir):
+    run = tmp_path / "20261202_010000.000000" / "train_abc"
+    _write_stdout(run, "attempt_2/99/stdout.log")
+    _write_stdout(run, "attempt_10/2/stdout.log")
+    expected = _write_stdout(run, "attempt_10/10/stdout.log")
+    if extra_file is not None:
+        _write_stdout(run, extra_file)
+    if extra_dir is not None:
+        (run / extra_dir).mkdir(parents=True)
+
+    assert find_latest_stdout_log(tmp_path) == expected
+
+
+def test_find_stdout_waits_for_latest_attempt(tmp_path):
+    old_run = tmp_path / "20261202_010000.000000" / "train_abc"
+    new_run = tmp_path / "20261202_020000.000000" / "train_xyz"
+    _write_stdout(old_run, "attempt_12/99/stdout.log")
+    _write_stdout(new_run, "attempt_0/0/stdout.log")
+    (new_run / "attempt_1" / "1").mkdir(parents=True)
+
+    assert find_latest_stdout_log(tmp_path) is None
+
+    expected = _write_stdout(new_run, "attempt_1/0/stdout.log")
+    assert find_latest_stdout_log(tmp_path) == expected
+
+
+def test_find_stdout_orders_runs_by_timestamp_across_hosts(tmp_path):
+    old_run = tmp_path / "host_1_worker" / "20261202_010000.000000" / "train_old"
+    new_run = tmp_path / "host_0_master" / "20261202_020000.000000" / "train_new"
+    _write_stdout(old_run, "attempt_12/99/stdout.log")
+    (new_run / "attempt_0" / "0").mkdir(parents=True)
+
+    assert find_latest_stdout_log(tmp_path) is None
+
+    expected = _write_stdout(new_run, "attempt_0/0/stdout.log")
+    assert find_latest_stdout_log(tmp_path) == expected
+
 
 # ---------------------------------------------------------------------------
 # resolve_path
