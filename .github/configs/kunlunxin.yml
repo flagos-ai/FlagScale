@@ -79,8 +79,8 @@ test_matrix:
 dependencies:
   megatron_lm_fl:
     enabled: true
-    repository: flagos-ai/Megatron-LM-FL
-    ref: main
+    repository: lxd-cumt/Megatron-LM-FL
+    ref: recursive-merge-main
     runtime:
       install_mode: pythonpath
       environment: {}
