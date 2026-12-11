@@ -524,6 +524,27 @@ def get_nnodes(nnodes_from_hostfile=None, nnodes_from_args=None):
         return int(nnodes_from_args)
 
 
+def get_num_visible_devices(envs):
+    """Return how many devices the first ``*_VISIBLE_DEVICES`` entry in ``envs`` exposes.
+
+    Handles the forms the value can take after YAML parsing: a comma-separated
+    string (``"0,1,2,3"``), a single integer (``CUDA_VISIBLE_DEVICES: 0``) or a
+    list. Returns ``None`` when no such variable is set or it is empty, so the
+    caller falls back to the hostfile slots / ``nproc_per_node``.
+    """
+    if not envs:
+        return None
+    value = next((v for k, v in envs.items() if str(k).endswith("_VISIBLE_DEVICES")), None)
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple, ListConfig)):
+        devices = [str(d).strip() for d in value]
+    else:
+        devices = [d.strip() for d in str(value).split(",")]
+    devices = [d for d in devices if d]
+    return len(devices) or None
+
+
 def get_nproc_per_node(nproc_from_hostfile=None, nproc_from_args=None, num_visible_devices=None):
     if nproc_from_hostfile is not None and nproc_from_args is not None:
         nproc = min(nproc_from_hostfile, int(nproc_from_args))

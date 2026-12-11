@@ -36,6 +36,7 @@ from flagscale.runner.utils import (
     get_host_name_or_ip,
     get_nnodes,
     get_nproc_per_node,
+    get_num_visible_devices,
     get_pkg_dir,
     logger,
     parse_hostfile,
@@ -398,11 +399,7 @@ def run_node(
 ):
     cur_envs = update_nodes_envs(user_envs, host, resource_info)
     # Get the number of visible devices from the environment variable, e.g. CUDA_VISIBLE_DEVICES, MLU_VISIBLE_DEVICES
-    # visible_devices = cur_envs.get("CUDA_VISIBLE_DEVICES", None)
-    visible_devices = next((v for k, v in cur_envs.items() if k.endswith("_VISIBLE_DEVICES")), None)
-    if visible_devices is not None and isinstance(visible_devices, str):
-        visible_devices = visible_devices.split(",")
-        num_visible_devices = len(visible_devices)
+    num_visible_devices = get_num_visible_devices(cur_envs)
     nproc_from_hostfile = resource_info["slots"]
     nproc_from_args = runner_config.get("nproc_per_node", None)
     nproc_per_node = get_nproc_per_node(nproc_from_hostfile, nproc_from_args, num_visible_devices)
@@ -586,10 +583,7 @@ class SSHTrainRunner(RunnerBase):
                     pool.starmap(run_node, tasks)
             else:
                 # If hostfile is not provided, run the job on localhost
-                visible_devices = self.user_envs.get("CUDA_VISIBLE_DEVICES", None)
-                if visible_devices is not None and isinstance(visible_devices, str):
-                    visible_devices = visible_devices.split(",")
-                    num_visible_devices = len(visible_devices)
+                num_visible_devices = get_num_visible_devices(self.user_envs)
                 nproc_from_args = runner_config.get("nproc_per_node", None)
                 nproc_per_node = get_nproc_per_node(None, nproc_from_args, num_visible_devices)
                 available_addr = runner_config.get("master_addr", "localhost")
@@ -953,11 +947,7 @@ class CloudTrainRunner(RunnerBase):
             logger.info("Dryrun mode is not supported in CloudRunner.")
             return
 
-        num_visible_devices = None
-        visible_devices = self.user_envs.get("CUDA_VISIBLE_DEVICES", None)
-        if visible_devices:
-            visible_devices = visible_devices.split(",")
-            num_visible_devices = len(visible_devices)
+        num_visible_devices = get_num_visible_devices(self.user_envs)
 
         runner_config = self.config.experiment.runner
         nnodes_from_args = runner_config.get("nnodes", None)
