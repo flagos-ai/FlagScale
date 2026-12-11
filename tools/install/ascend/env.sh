@@ -74,7 +74,34 @@ export VIRTUAL_ENV="$UV_PROJECT_ENVIRONMENT"
 # -----------------------------------------------------------------------------
 # PATH Configuration
 # -----------------------------------------------------------------------------
+if [ "${flagscale_inherited_path+x}" ]; then
+    flagscale_merge_search_path() {
+        local name=$1 incoming=$2 entry merged=""
+        local -a entries
+        IFS=: read -r -a entries <<< "$incoming:${!name-}"
+        for entry in "${entries[@]}"; do
+            [ -n "$entry" ] || continue
+            case ":$merged:" in
+                *":$entry:"*) ;;
+                *) merged="${merged:+$merged:}$entry" ;;
+            esac
+        done
+        export "$name=$merged"
+    }
+    flagscale_merge_search_path PATH "$flagscale_inherited_path"
+    flagscale_merge_search_path PYTHONPATH "$flagscale_inherited_pythonpath"
+    unset flagscale_inherited_path flagscale_inherited_pythonpath
+    unset -f flagscale_merge_search_path
+fi
 export PATH="$UV_PROJECT_ENVIRONMENT/bin:$FLAGSCALE_CONDA/bin:$HOME/.local/bin:$MPI_HOME/bin:$ASCEND_TOOLKIT_HOME/bin:$PATH"
+# The Runtime venv exposes Python, while its build tools live in the base prefix.
+if ! command -v python3-config >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
+    flagscale_python_prefix=$(python -S -c 'import sys; print(sys.base_prefix)')
+    if [ -x "$flagscale_python_prefix/bin/python3-config" ]; then
+        export PATH="$PATH:$flagscale_python_prefix/bin"
+    fi
+    unset flagscale_python_prefix
+fi
 nnal_library_paths=""
 for library_path in \
     "$ASCEND_HOME"/nnal/atb/*/atb/cxx_abi_*/lib \

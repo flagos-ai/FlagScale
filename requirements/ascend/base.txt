@@ -12,20 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Ascend platform-specific base dependencies
+# Keep the Ascend Runtime ABI and the PyYAML version required by its FlagGems.
+# New ml-dtypes releases can otherwise pull in NumPy 2.
+numpy==1.26.4
+PyYAML==6.0.1
 
--r ../common.txt
+# Common project dependencies maintained here alongside the Ascend pins.
+# Including ../common.txt would also require its conflicting PyYAML version.
+hydra-core==1.3.2
+wandb==0.19.1
+scipy==1.14.1
+pandas==2.2.3
+matplotlib==3.9.4
+tqdm==4.67.1
+requests==2.32.3
+aiohttp==3.14.4
+regex==2025.10.22
+typer>=0.9.0
 
 # torch, torch-npu and torchvision are an atomic vendor runtime supplied by
 # the pinned Ascend base image. Do not resolve or replace them here.
 
 # for robotics
+# Datasets 4.5 constrains fsspec below the version shipped in Runtime 2.3.0.
 datasets==4.5.0
 diffusers==0.36.0
 draccus==0.11.5
 einops==0.8.2
 epath==0.7
 flask_cors==6.0.2
+# This release requires filelock<4, below the version shipped in Runtime 2.3.0.
 multi-storage-client==0.42.0
 qwen_vl_utils==0.0.14
 webdataset==1.0.2
