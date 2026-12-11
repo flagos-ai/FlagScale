@@ -1,0 +1,104 @@
+# Copyright 2026 FlagOS Contributors
+# See LICENSE for license information.
+#
+# Standard FlagScale launch config for Qwen3.5-35B-A3B on 8-node x 8-GPU MetaX C550 (MACA 3.8).
+# Configure cluster paths/endpoints via environment variables before launching:
+#   FLAGOS_ROOT=/path/to/workspace \
+#   FLAGSCALE_HOSTFILE=/path/to/hostfile \
+#   MASTER_ADDR=<master_node_ip> \
+#   TE_METAX_TE_HOME=/path/to/metax_te_vendor_pkg \
+#   QWEN35_DATA_PATH=/path/to/llava-wds \
+#   QWEN35_VISION_ROOT=/path/to/LLaVA-Pretrain \
+#   QWEN35_TOKENIZER_PATH=/path/to/qwen3.5-35b-a3b-tokenizer \
+#   flagscale run -p examples/qwen35/conf -n train_35b_a3b_c550_8node -a run
+
+defaults:
+  - train: 35b_a3b_c550_8node
+  - _self_
+
+experiment:
+  exp_name: ${oc.env:QWEN35_EXP_NAME,qwen35_35b_a3b_c550_8node}
+  exp_dir: ${oc.env:FLAGSCALE_OUTPUT_DIR,./outputs}/${experiment.exp_name}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_qwen35.py
+  cmds:
+    before_start: |
+      set +u
+      _ctr="$FLAGSCALE_CONTAINER"
+      [ -n "$_ctr" ] || _ctr="flagscale_train_maca38_rdma"
+      if [ ! -f /.dockerenv ]; then
+        docker exec "$_ctr" bash "$0" "$@" || exit $?
+        pidfile="$(dirname "$0")/../pids/$(basename "$0" _run.sh).pid"
+        container_pid=$(cat "$pidfile") || exit 1
+        for host_pid in $(docker top "$_ctr" -eo pid | tail -n +2); do
+          mapped_pid=$(awk -v cpid="$container_pid" '$1 == "NSpid:" && $NF == cpid {print $2}' "/proc/$host_pid/status" 2>/dev/null)
+          if [ -n "$mapped_pid" ]; then
+            printf '%s\n' "$mapped_pid" > "$pidfile"
+            exit 0
+          fi
+        done
+        echo "Cannot map training PID $container_pid to the host" >&2
+        exit 1
+      fi
+      # Optional: auto-select per-node MCCL topology XML when MCCL_TOPO_DIR is provided.
+      if [ -z "$MCCL_TOPO_FILE" ] && [ -n "$MCCL_TOPO_DIR" ]; then
+        _host=$(hostname -s 2>/dev/null || true)
+        if [ -n "$_host" ] && [ -r "$MCCL_TOPO_DIR/$_host.xml" ]; then
+          export MCCL_TOPO_FILE="$MCCL_TOPO_DIR/$_host.xml"
+        fi
+      fi
+    after_stop: |
+      job_pattern='(torchrun|train_qwen35[.]py).*${experiment.exp_dir}/'
+      pkill -TERM -f "$job_pattern" || true
+      for i in $(seq 1 10); do
+        pgrep -f "$job_pattern" >/dev/null || break
+        sleep 1
+      done
+      pkill -KILL -f "$job_pattern" || true
+  runner:
+    nnodes: 8
+    nproc_per_node: 8
+    hostfile: ${oc.env:FLAGSCALE_HOSTFILE,/path/to/hostfile}
+    master_addr: ${oc.env:MASTER_ADDR,127.0.0.1}
+    master_port: ${oc.env:MASTER_PORT,47711}
+    rdzv_backend: static
+    ssh_port: 22
+  envs:
+    CUDA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NVTE_APPLY_QK_LAYER_SCALING: "0"
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: "0"
+    OMP_NUM_THREADS: "4"
+    TORCHDYNAMO_DISABLE: "1"
+    TE_FL_PREFER: "flagos"
+    PYTORCH_ALLOC_CONF: "expandable_segments:True"
+    PYTHONDONTWRITEBYTECODE: "1"
+    LD_PRELOAD: ""
+    TE_METAX_TE_HOME: "${oc.env:TE_METAX_TE_HOME,/path/to/metax_te_vendor_pkg}"
+    PYTHONPATH: "${oc.env:FLAGOS_ROOT,/path/to/workspace}/FlagScale:${oc.env:FLAGOS_ROOT,/path/to/workspace}/FlagScale/flagscale/train:${oc.env:FLAGOS_ROOT,/path/to/workspace}/Megatron-LM-FL:${oc.env:FLAGOS_ROOT,/path/to/workspace}/TransformerEngine-FL:${oc.env:FLAGOS_ROOT,/path/to/workspace}/FlagGems/src"
+    # Optimization toggles (in-tree implementations)
+    TE_METAX_FUSED_GROUPED_GEMM: "${oc.env:TE_METAX_FUSED_GROUPED_GEMM,1}"
+    MEGATRON_SPLIT_VOCAB_CE: "${oc.env:MEGATRON_SPLIT_VOCAB_CE,1}"
+    MEGATRON_MOE_AG_KEEP_COMBINE_DTYPE: "${oc.env:MEGATRON_MOE_AG_KEEP_COMBINE_DTYPE,1}"
+    MEGATRON_MOE_ASYNC_TPE_D2H: "${oc.env:MEGATRON_MOE_ASYNC_TPE_D2H,1}"
+    MEGATRON_MOE_ASYNC_GLOBAL_AUX_LOSS: "${oc.env:MEGATRON_MOE_ASYNC_GLOBAL_AUX_LOSS,1}"
+    # 4x400G RoCEv2 RDMA networking (adjust interface/HCA/GID for your cluster)
+    GLOO_SOCKET_IFNAME: "${oc.env:GLOO_SOCKET_IFNAME,inbond1}"
+    MCCL_SOCKET_IFNAME: "${oc.env:MCCL_SOCKET_IFNAME,inbond1}"
+    MCCL_SOCKET_FAMILY: "AF_INET"
+    MCCL_DEBUG: "INFO"
+    MCCL_DEBUG_SUBSYS: "INIT,NET"
+    LD_LIBRARY_PATH: "/opt/rdma/lib:/opt/maca/lib:/opt/maca/mxshmem/lib:/opt/maca/ompi/lib:/opt/maca/ucx/lib:/opt/mxdriver/lib:"
+    RDMAV_DRIVERS: "/opt/rdma/lib/libbnxt_re"
+    MCCL_NET: "IB"
+    MCCL_IB_DISABLE: "0"
+    MCCL_IB_HCA: "${oc.env:MCCL_IB_HCA,bnxt_roce0:1,bnxt_roce1:1,bnxt_roce2:1,bnxt_roce3:1}"
+    MCCL_IB_GID_INDEX: "${oc.env:MCCL_IB_GID_INDEX,3}"
+    MCCL_NET_GDR_LEVEL: "0"
+
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra

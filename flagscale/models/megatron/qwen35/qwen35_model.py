@@ -27,6 +27,7 @@ import logging
 import torch
 
 from megatron.core import InferenceParams
+from megatron.core.models.common.embeddings.rope_utils import get_pos_emb_on_this_cp_rank
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -216,6 +217,10 @@ class Qwen35Model(MegatronModule):
         if use_inference_kv_cache:
             raise NotImplementedError()
 
+        # Multimodal batches retain full tokens until image insertion. Text-only
+        # GPT batches are already CP-local and must not be sliced a second time.
+        embedding_cp_group = self.language_model.pg_collection.cp if self.enable_vision else None
+        visual_pos_masks = None
         if self.pre_process:
             vision_embeds = None
             deepstack_feature_lists = None
@@ -235,6 +240,7 @@ class Qwen35Model(MegatronModule):
                 language_embeddings = self.language_model.embedding(
                     input_ids=input_ids,
                     position_ids=None,
+                    cp_group=embedding_cp_group,
                 )
                 combined_embeddings = language_embeddings
             elif vision_embeds is not None:
@@ -264,6 +270,7 @@ class Qwen35Model(MegatronModule):
                 combined_embeddings = self.language_model.embedding(
                     input_ids=input_ids,
                     position_ids=None,
+                    cp_group=embedding_cp_group,
                     image_input_mask=image_input_mask,
                     video_input_mask=video_input_mask,
                     image_embeds=image_embeds,
@@ -273,6 +280,7 @@ class Qwen35Model(MegatronModule):
                 combined_embeddings = self.language_model.embedding(
                     input_ids=input_ids,
                     position_ids=None,
+                    cp_group=embedding_cp_group,
                 )
                 visual_pos_masks = None
                 deepstack_feature_lists = None
@@ -280,6 +288,18 @@ class Qwen35Model(MegatronModule):
             combined_embeddings = None
             visual_pos_masks = None
             deepstack_feature_lists = None
+
+        if embedding_cp_group is not None and embedding_cp_group.size() > 1:
+            input_ids = get_pos_emb_on_this_cp_rank(input_ids, 1, embedding_cp_group)
+            if visual_pos_masks is not None:
+                # Feature rows follow the flattened full visual mask. Select
+                # precisely the rows belonging to this rank's two sequence chunks.
+                feature_indices = visual_pos_masks.long().flatten().cumsum(0).reshape_as(visual_pos_masks) - 1
+                feature_indices = get_pos_emb_on_this_cp_rank(feature_indices, 0, embedding_cp_group)
+                visual_pos_masks = get_pos_emb_on_this_cp_rank(visual_pos_masks.contiguous(), 0, embedding_cp_group)
+                if deepstack_feature_lists is not None:
+                    indices = feature_indices[visual_pos_masks]
+                    deepstack_feature_lists = [x.index_select(0, indices) for x in deepstack_feature_lists]
 
         output = self.language_model(
             input_ids=input_ids,
