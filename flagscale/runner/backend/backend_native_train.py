@@ -171,6 +171,8 @@ class NativeTrainBackend(BackendBase):
             after_stop = ""
         with open(host_stop_script_file, "w") as f:
             f.write("#!/bin/bash\n\n")
+            for line in self.trace_config.planned_stop_lines():
+                f.write(f"{line}\n")
             f.write("if [ -f " + host_pid_file + " ]; then\n")
             f.write("    pid=$(cat " + host_pid_file + ")\n")
             f.write("    pkill -P $pid\n")
@@ -178,9 +180,9 @@ class NativeTrainBackend(BackendBase):
             # TODO: This is a temporary fix. We need to find a better way to stop the job.
             f.write("    pkill -f 'torchrun'\n")
             f.write("fi\n")
-            for line in self.heartbeat_config.stop_shell_lines(node_rank):
-                f.write(f"{line}\n")
             for line in self.trace_config.stop_shell_lines(node_rank):
+                f.write(f"{line}\n")
+            for line in self.heartbeat_config.stop_shell_lines(node_rank):
                 f.write(f"{line}\n")
             f.write(f"{after_stop}\n")
             f.flush()
