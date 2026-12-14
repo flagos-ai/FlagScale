@@ -60,6 +60,10 @@ def _get_args_megatron(config: DictConfig):
 
     # Convert the DictConfig to a regular dictionary
     config_dict = OmegaConf.to_container(config, resolve=True)
+    if config.experiment.get("disable_checkpoint_io", False):
+        config_dict["train"]["system"].pop("checkpoint", None)
+    elif config.experiment.get("disable_checkpoint_save", False):
+        config_dict["train"]["system"].get("checkpoint", {}).pop("save", None)
     config_dict = config_dict["train"]
 
     new_config_dict = {}

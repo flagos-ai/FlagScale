@@ -2,6 +2,17 @@
 
 """Pretrain and SFT DeepSeek-V4."""
 
+######## FlagScale Begin ########
+import os
+
+import torch._dynamo
+
+# torch does not read this from the environment. The packed CSA helpers are compiled
+# with fullgraph=True and specialize per layer kind, which exceeds the default of 8.
+if "TORCHDYNAMO_CACHE_SIZE_LIMIT" in os.environ:
+    torch._dynamo.config.recompile_limit = int(os.environ["TORCHDYNAMO_CACHE_SIZE_LIMIT"])
+######## FlagScale End ########
+
 from model_specific_batch import get_batch_for_model_with_all_stage_tokens
 from train_gpt import main
 
