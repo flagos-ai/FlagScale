@@ -12,6 +12,8 @@
 # Official-checkpoint validation measured 44.5 s/step on the small data subset.
 # 1900 steps target approximately 24h including startup and four model saves.
 system:
+  # Explicitly preserve the Megatron seed used by the original SFT experiment.
+  seed: 1234
   attention_backend: flash
   # Required by DSv4 packed context parallelism; default zigzag is invalid.
   attention_cp_layout: contiguous
