@@ -171,6 +171,11 @@ def _cache_manifest(config: SwiftSFTConfig, dataset_paths: List[str], *, is_trai
         "truncation_strategy": config.truncation_strategy,
         "loss_scale": config.loss_scale,
         "add_non_thinking_prefix": config.add_non_thinking_prefix,
+        # FlagScale: the DeepSeek-V4 template can move the opening <think> into
+        # the prompt (THINK_IN_PROMPT). The env var is read at template init, so
+        # it is not covered by the other fields and a flip would otherwise reuse
+        # the previous cache.
+        "think_in_prompt": os.environ.get("THINK_IN_PROMPT", ""),
         "context_parallel_size": config.context_parallel_size,
         "split_dataset_ratio": config.split_dataset_ratio if is_train else 0.0,
         "data_seed": config.data_seed,

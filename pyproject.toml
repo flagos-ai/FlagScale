@@ -135,6 +135,7 @@ extend-ignore-identifiers-re = [
     ".*thw",
     "nd_*",
     "\\d+[Bb][-]?[Aa]\\d+(\\.\\d+)?[Bb]", # protect 30BA3B
+    "ue\\d+m\\d+", # FP8 scale format ue8m0
 ]
 
 [tool.typos.default.extend-words]

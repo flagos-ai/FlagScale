@@ -146,6 +146,12 @@ class Template(ProcessorMixin):
         if enable_thinking is None:
             enable_thinking = template_meta.is_thinking and not template_meta.non_thinking_prefix
         self.response_prefix = response_prefix
+        # FlagScale (DeepSeek-V4 think-in-prompt): when enabled, a leading
+        # `<think>` in the assistant content is moved into the context so the
+        # prompt ends where the official encoding ends (`<think>`)
+        # and supervision starts at the first reasoning token. Off by default;
+        # DeepseekV4Template opts in through THINK_IN_PROMPT.
+        self.think_in_prompt = False
         self.template_meta: 'TemplateMeta' = template_meta
         self.use_chat_template = use_chat_template
         self.enable_thinking = enable_thinking
@@ -216,6 +222,16 @@ class Template(ProcessorMixin):
             return self.template_meta.thinking_prefix
         else:
             return self.template_meta.non_thinking_prefix
+
+    def _split_think_prefix(self, inputs, response):
+        """Split off any assistant-content prefix that belongs to the prompt.
+
+        Returns ``(response, prompt_prefix)``. The default keeps everything in
+        the response, which is upstream ms-swift behaviour. FlagScale's
+        DeepseekV4Template overrides this to move the opening ``<think>`` into
+        the prompt when ``THINK_IN_PROMPT`` is enabled.
+        """
+        return response, None
 
     @property
     def loss_scale(self):
@@ -1402,6 +1418,16 @@ class Template(ProcessorMixin):
                 prompt = template_meta.prompt
 
             context_list = prompt.copy()
+            # FlagScale: a prefix that belongs to the prompt (DeepSeek-V4
+            # `<think>`) joins the context here, so it is masked and the
+            # response keeps only what the model must generate.
+            response, think_prompt = self._split_think_prefix(inputs, response)
+            if think_prompt:
+                context_list.append(think_prompt)
+                # loss_scale re-reads messages[2*i+1]['content'] for every
+                # RESPONSE segment and asserts it equals the rendered text, so
+                # the message has to move with the marker.
+                response_message['content'] = response
             extra_context_list = []
             extra_context_type = None
             response_prefix = self._get_response_prefix(inputs)
