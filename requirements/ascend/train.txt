@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Ascend train-specific dependencies
+# Ascend train-specific dependencies. Keep these pins aligned with model and
+# training API compatibility checks because they are not provided by the base.
 
 -r ./base.txt
 

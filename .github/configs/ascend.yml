@@ -21,7 +21,7 @@ display_name: "Ascend NPU Tests"
 
 # Docker image for this hardware
 ci_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
-ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-train
+ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-202612151530
 ci_inference_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
 
 # Runner labels for this hardware
@@ -49,9 +49,11 @@ image_build:
       dockerfile: docker/ascend/Dockerfile.train
       image: flagos-dev/flagscale-train
       test_roles: [train]
-      base_image: harbor.baai.ac.cn/flagos-dev/megatron-lm-fl:manual-20260717-ascend-dev
+      base_image: harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-202612101150@sha256:2fde9aa1103a82b427c4844789d6dbce4bf8c84cf0c2065baccd31cfd568c983
       build_args:
         PKG_MGR: pip
+        # The pinned TE-FL base has Python 3.11. Gate this experimental Megatron install.
+        FLAGSCALE_ALLOW_PYTHON311: "true"
       source_refs:
         FLAGSCALE_TE_REF: transformer_engine_fl
         FLAGSCALE_MEGATRON_REF: megatron_lm_fl
@@ -141,6 +143,8 @@ dependencies:
       install_pip_args: []
       pip_packages:
         - "megatron-energon[av_decode]~=7.0"
+        # Resolve Energon's s3fs with the fsspec range supported by datasets 4.5.
+        - "fsspec>=2023.1.0,<=2025.10.0"
 
 # Platform-owned paths. Shared/unrecognized code still runs every platform.
 paths_watch:

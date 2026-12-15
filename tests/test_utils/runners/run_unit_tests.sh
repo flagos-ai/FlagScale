@@ -133,7 +133,8 @@ omit = */_remote_module_non_scriptable
 [report]
 ignore_errors = true
 EOF
-        elif [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
+        elif [ "$PLATFORM" = "ascend" ] || [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
+            # PyTorch generates this RPC module without an on-disk source file.
             cat >> "$COVERAGERC" <<EOF
 omit = */_remote_module_non_scriptable
 EOF

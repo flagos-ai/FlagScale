@@ -38,6 +38,8 @@ def startup_hook_guard(tmp_path):
 
 
 def run_common_helper(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    env = env.copy()
+    env.pop("BASH_ENV", None)
     return subprocess.run(
         ["bash", "-c", f'source "$1"\n{script}', "bash", str(COMMON_SCRIPT)],
         env=env,
