@@ -6,15 +6,10 @@ from pathlib import Path
 
 import yaml
 
-
 ROOT = Path(__file__).resolve().parents[2]
-BASE_IMAGE = (
-    "harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:"
-    "v2.17.0-ascend-ci-202612101150"
-)
+BASE_IMAGE = "harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-202612101150"
 BASE_IMAGE_REF = (
-    f"{BASE_IMAGE}@sha256:"
-    "2fde9aa1103a82b427c4844789d6dbce4bf8c84cf0c2065baccd31cfd568c983"
+    f"{BASE_IMAGE}@sha256:2fde9aa1103a82b427c4844789d6dbce4bf8c84cf0c2065baccd31cfd568c983"
 )
 
 
@@ -49,17 +44,20 @@ def test_ascend_profile_prefers_caller_torchrun_and_runtime_python(tmp_path):
         [
             "bash",
             "-ec",
-            '''
+            """
             source ./capture_shell_paths.sh
             # Simulate CANN replacing PATH between the two profile scripts.
             PATH=/usr/bin:/bin
             source ./env.sh
             command -v torchrun
             command -v python
-            ''',
+            """,
         ],
         cwd=ROOT / "tools/install/ascend",
-        env={"PATH": f"{caller}:/usr/bin:/bin", "UV_PROJECT_ENVIRONMENT": str(runtime)},
+        env={
+            "PATH": f"{caller}:{runtime / 'bin'}:/usr/bin:/bin",
+            "UV_PROJECT_ENVIRONMENT": str(runtime),
+        },
         capture_output=True,
         text=True,
         check=True,
