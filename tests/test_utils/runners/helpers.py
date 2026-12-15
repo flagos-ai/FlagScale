@@ -25,32 +25,29 @@ import sys
 
 def extract_test_patterns(json_str: str) -> tuple[str, str, str]:
     """
-    Extract include and exclude patterns from unit test configuration JSON.
+    Extract include and ignore_test patterns from unit test configuration JSON.
 
     Args:
-        json_str: JSON string containing 'include' and 'exclude' keys
+        json_str: JSON string containing 'include' and 'ignore_test' keys
 
     Returns:
-        Tuple of (include_pattern, exclude_args_string, nproc_per_node)
+        Tuple of (include_pattern, ignore_test_args_string, nproc_per_node)
     """
     try:
         data = json.loads(json_str)
         include_value = data.get("include", "*")
         include = " ".join(include_value) if isinstance(include_value, list) else include_value
-        exclude_list = data.get("exclude", [])
+        ignore_test = data.get("ignore_test", data.get("exclude")) or []
 
-        # Paths are ignored before collection; nodeids are deselected after collection.
-        # This allows configs to exclude either whole files/directories or individual tests.
-        exclude_args = (
-            " ".join(f"--deselect={e}" if "::" in e else f"--ignore={e}" for e in exclude_list)
-            if exclude_list
-            else ""
+        # Ignore paths before collection and deselect node IDs after collection.
+        ignore_test_args = " ".join(
+            f"--deselect={entry}" if "::" in entry else f"--ignore={entry}" for entry in ignore_test
         )
 
         nproc_per_node = data.get("nproc_per_node")
         nproc_per_node = "" if nproc_per_node is None else str(nproc_per_node)
 
-        return include, exclude_args, nproc_per_node
+        return include, ignore_test_args, nproc_per_node
     except (json.JSONDecodeError, KeyError) as e:
         sys.stderr.write(f"Error parsing test patterns: {e}\n")
         return "*", "", ""
@@ -109,7 +106,7 @@ def main():
         print("Usage: helpers.py <command> [args]", file=sys.stderr)
         print("\nCommands:", file=sys.stderr)
         print(
-            "  extract-patterns    - Extract include/exclude patterns from JSON stdin",
+            "  extract-patterns    - Extract include/ignore_test patterns from JSON stdin",
             file=sys.stderr,
         )
         print("  parse-test-cases    - Parse test cases from JSON stdin", file=sys.stderr)
@@ -120,9 +117,9 @@ def main():
     json_input = sys.stdin.read().strip()
 
     if command == "extract-patterns":
-        include, exclude, nproc_per_node = extract_test_patterns(json_input)
+        include, ignore_test_args, nproc_per_node = extract_test_patterns(json_input)
         print(f"INCLUDE={include}")
-        print(f"EXCLUDE={exclude}")
+        print(f"IGNORE_TEST={ignore_test_args}")
         print(f"NPROC_PER_NODE={nproc_per_node}")
 
     elif command == "parse-test-cases":

@@ -31,7 +31,7 @@ bw1000:
     unit:
       nproc_per_node: 2
       include: "*"
-      exclude:
+      ignore_test:
         # This test defines an eight-rank heterogeneous mesh; it is not a single-rank unit test.
         - tests/unit_tests/test_parallel_context.py::test_parallel_config
         # This distributed-only case requires world_size to be divisible by two.

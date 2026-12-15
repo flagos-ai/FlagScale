@@ -108,10 +108,10 @@ run_unit_tests_for_device() {
         return 1
     }
 
-    # Extract include and exclude patterns using helper
+    # Extract include and ignore_test from the unit configuration.
     PATTERN_OUTPUT=$(echo "$PATTERNS" | run_config_python "$PLATFORM" "$SCRIPT_DIR/helpers.py" extract-patterns)
     INCLUDE=$(echo "$PATTERN_OUTPUT" | grep "^INCLUDE=" | cut -d= -f2-)
-    EXCLUDE=$(echo "$PATTERN_OUTPUT" | grep "^EXCLUDE=" | cut -d= -f2-)
+    IGNORE_TEST=$(echo "$PATTERN_OUTPUT" | grep "^IGNORE_TEST=" | cut -d= -f2-)
     CONFIGURED_NPROC=$(echo "$PATTERN_OUTPUT" | grep "^NPROC_PER_NODE=" | cut -d= -f2-)
 
     # Build coverage config if COVERAGE_DIR is set
@@ -191,10 +191,10 @@ EOF
 
     PYTEST_CMD=(torchrun "--nproc_per_node=$NPROC" "${RUNNER_CMD[@]}" "${TEST_TARGET_ARGS[@]}" -v --tb=short --durations=20 --durations-min=1)
     wait_for_gpu || return 1
-    # Apply exclude patterns if any
-    if [ -n "$EXCLUDE" ]; then
-        read -r -a EXCLUDE_ARGS <<< "$EXCLUDE"
-        PYTEST_CMD=(torchrun "--nproc_per_node=$NPROC" "${RUNNER_CMD[@]}" "${EXCLUDE_ARGS[@]}" "${TEST_TARGET_ARGS[@]}" -v --tb=short --durations=20 --durations-min=1)
+    # Apply configured pytest ignore and deselect arguments.
+    if [ -n "$IGNORE_TEST" ]; then
+        read -r -a IGNORE_TEST_ARGS <<< "$IGNORE_TEST"
+        PYTEST_CMD=(torchrun "--nproc_per_node=$NPROC" "${RUNNER_CMD[@]}" "${IGNORE_TEST_ARGS[@]}" "${TEST_TARGET_ARGS[@]}" -v --tb=short --durations=20 --durations-min=1)
     fi
 
     printf -v printable_cmd '%q ' "${PYTEST_CMD[@]}"

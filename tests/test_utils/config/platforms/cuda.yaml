@@ -19,9 +19,9 @@
 # Users can modify the following:
 # - functional: Add/remove test case names in the support lists
 #   Example: aquila: ["tp2_pp2", "tp4_pp2"] -> add or remove items
-# - unit: Add/remove paths in include and exclude lists
+# - unit: Add/remove paths in include and ignore_test lists
 #   Example: include: "*" or ["test_basic.py", "runner/*"]
-#            exclude: [] or ["test_spiky_loss_detector.py"]
+#            ignore_test: [] or ["test_spiky_loss_detector.py"]
 
 # Define device types available for this platform
 device_types:
@@ -50,5 +50,5 @@ a100:
       nproc_per_node: 8
       # Include patterns: "*" for all, or list specific paths
       include: "*"
-      # Exclude patterns: empty list or list paths to exclude
-      exclude: []
+      # Use [] to run all included tests, or list paths and pytest node IDs.
+      ignore_test: []
