@@ -102,9 +102,15 @@ class DeepSeekV4AgentTemplate(BaseAgentTemplate):
         return '\n\n'.join(f'<tool_result>{tool_message["content"]}</tool_result>' for tool_message in tool_messages)
 
     def _add_tool_call_prefix(self, tool_content: str, pre_message=None) -> str:
-        # The official encoding always renders the tool_calls block as `\n\n` + block,
-        # right after the assistant's (possibly empty) textual content.
-        return '\n\n' + tool_content
+       # The official encoding always renders the tool_calls block as `\n\n` + block,
+       # right after the assistant's (possibly empty) textual content. That content
+       # carries no trailing whitespace there (reasoning is a separate field), but
+       # datasets that inline `<think>...</think>\n` into content would otherwise
+       # render `</think>\n\n\n` instead of `</think>\n\n`. Strip it in place.
+       if pre_message is not None and pre_message.get('role') == 'assistant' and isinstance(
+               pre_message.get('content'), str):
+           pre_message['content'] = pre_message['content'].rstrip()
+       return '\n\n' + tool_content
 
     def _format_tool_responses(
         self,

@@ -1,0 +1,23 @@
+# Explicit LOSSY opt-out for a base-model-only checkpoint. This is not the
+# default mapping and does not preserve the official MTP/DSpark architecture.
+# Usage: --mapping tools/checkpoint/deepseek_v4/mapping.yaml \
+#        --mapping-override tools/checkpoint/deepseek_v4/no_mtp.yaml
+# Drop the WHOLE namespace, including quantization scales and all shared MTP
+# transformer weights, rather than only the five unmatched DSpark parameters.
+schema_version: 2
+ignore:
+  hf: ['mtp.*']
+  mcore: ['mtp.layers.*']
+scopes:
+  layer:
+  - hf: layers.{layer}.
+    mcore: decoder.layers.{layer}.
+  mtp: []
+mcore_args:
+  mtp_num_layers: 0
+hf_config:
+  num_nextn_predict_layers: 0
+  dspark_block_size: 0
+  dspark_noise_token_id: 0
+  dspark_target_layer_ids: []
+  dspark_markov_rank: 0

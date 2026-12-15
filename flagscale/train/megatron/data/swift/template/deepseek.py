@@ -84,6 +84,24 @@ class DeepseekV4Template(DeepseekV3_1Template):
             self.reasoning_effort = self.default_reasoning_effort if self.enable_thinking else None
         self.enable_thinking = self.reasoning_effort in self.reasoning_effort_prompts
         self.chat_template_kwargs['reasoning_effort'] = self.reasoning_effort
+        self.think_in_prompt = get_env_args('think_in_prompt', bool, False)
+
+    def _split_think_prefix(self, inputs, response):
+        """Move the opening ``<think>`` into the prompt, matching official serving.
+
+        ``encode_messages`` renders ``...<think>`` as the prompt, so a
+        model behind the official template never generates ``<think>`` itself.
+        With ``THINK_IN_PROMPT=1`` training uses the same boundary: the marker is
+        masked as context and supervision starts at the first reasoning token.
+        """
+        if not self.think_in_prompt or not isinstance(response, str):
+            return response, None
+        if not self._get_enable_thinking(inputs):
+            return response, None
+        prefix = self.template_meta.thinking_prefix
+        if prefix and response.startswith(prefix):
+            return response[len(prefix):], prefix
+        return response, None
 
     def _check_reasoning_effort(self, reasoning_effort):
         """Drop an unknown level so that it falls back to the default instead of disabling thinking.
