@@ -32,7 +32,9 @@ cur_platform = get_platform()
 
 def is_dataset_built_on_rank():
     return (
-        mpu.is_pipeline_first_stage() or mpu.is_pipeline_last_stage()
+        get_args().dataloader_inter_document_masking
+        or mpu.is_pipeline_first_stage()
+        or mpu.is_pipeline_last_stage()
     ) and mpu.get_tensor_model_parallel_rank() == 0
 
 
@@ -55,6 +57,7 @@ def core_gpt_dataset_config_from_args(args, data_path):
         reset_attention_mask=args.reset_attention_mask,
         eod_mask_loss=args.eod_mask_loss,
         create_attention_mask=args.create_attention_mask_in_dataloader,
+        inter_document_masking=args.dataloader_inter_document_masking,
         object_storage_cache_path=args.object_storage_cache_path,
         mid_level_dataset_surplus=args.mid_level_dataset_surplus,
     )
