@@ -26,7 +26,8 @@ Text-only by design: ``is_multimodal`` is hardcoded ``False``. DeepSeek-V4 carri
 no vision/audio sub-config and ``DeepseekV4ForCausalLM`` has no multimodal tower
 (see ``test_deepseek_v4_flash_is_text_only`` in ms-swift). A multimodal model would
 also need ``AutoProcessor`` and the image/video plumbing this deliberately omits,
-so :func:`build_processor` rejects one rather than silently mis-encoding it.
+so :func:`build_processor` rejects multimodal configs. An explicitly text-only
+Qwen3.5 run can select the language config of its composite checkpoint.
 """
 
 import os
@@ -100,7 +101,9 @@ def _get_torch_dtype(config) -> Optional[torch.dtype]:
     return None
 
 
-def build_processor(model_dir: str, model_type: str, template: str):
+def build_processor(
+    model_dir: str, model_type: str, template: str, *, qwen35_text_only: bool = False
+):
     """Return a tokenizer carrying the ``model_info``/``model_meta`` the template needs.
 
     Raises:
@@ -109,6 +112,17 @@ def build_processor(model_dir: str, model_type: str, template: str):
     from transformers import AutoConfig, AutoTokenizer
 
     config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+
+    if qwen35_text_only and getattr(config, "text_config", None) is not None:
+        # FlagScale: keep the tokenizer files in the original HF directory. Only
+        # the language config supplies model metadata for text-only training.
+        if (
+            model_type != "qwen3_5_moe"
+            or getattr(config, "model_type", None) != model_type
+            or template != "qwen3"
+        ):
+            raise ValueError("Expected a Qwen3.5 MoE checkpoint and the qwen3 text template")
+        config = config.text_config
 
     declared = [key for key in _MULTIMODAL_CONFIG_KEYS if getattr(config, key, None) is not None]
     if declared:

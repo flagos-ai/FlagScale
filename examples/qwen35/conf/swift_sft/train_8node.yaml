@@ -1,0 +1,47 @@
+defaults:
+- _self_
+- train: 122b_64k_sft
+experiment:
+  exp_name: qwen35_122b_64k_8node
+  # Keep native checkpoint loading enabled during the short run.
+  disable_checkpoint_save: true
+  exp_dir: ${oc.env:QWEN35_OUTPUT}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ${oc.env:FLAGSCALE_ROOT}/flagscale/train/megatron/train_qwen35.py
+  runner:
+    nnodes: 8
+    nproc_per_node: 8
+    hostfile: ${oc.env:QWEN35_HOSTFILE}
+    ssh_port: ${oc.decode:${oc.env:QWEN35_SSH_PORT,22}}
+    rdzv_backend: static
+    numa_binding: exclusive
+  envs:
+    CUDA_DEVICE_MAX_CONNECTIONS: '1'
+    NVTE_FLASH_ATTN: '0'
+    PYTORCH_ALLOC_CONF: expandable_segments:True,garbage_collection_threshold:0.8
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    GLOO_SOCKET_IFNAME: ${oc.env:QWEN35_SOCKET_IFNAME}
+    NCCL_SOCKET_IFNAME: ${oc.env:QWEN35_SOCKET_IFNAME}
+    OMP_NUM_THREADS: '16'
+    OPENBLAS_NUM_THREADS: '1'
+    PYTHONDONTWRITEBYTECODE: '1'
+    TOKENIZERS_PARALLELISM: 'false'
+    NCCL_NVLS_ENABLE: '0'
+    NCCL_IB_HCA: ${oc.env:QWEN35_IB_HCA}
+    NCCL_CROSS_NIC: '0'
+    NCCL_IB_MERGE_NICS: '0'
+    MKL_NUM_THREADS: '16'
+    NVTE_FUSED_ATTN: '1'
+    NVTE_UNFUSED_ATTN: '0'
+    NCCL_MIN_NCHANNELS: '8'
+    PATH: ${oc.env:QWEN35_RUNTIME_PATH}
+    PYTHONPATH: ${oc.env:FLAGSCALE_ROOT}:${oc.env:FLAGSCALE_ROOT}/flagscale/train:${oc.env:FLAGSCALE_ROOT}/flagscale/train/megatron:${oc.env:MEGATRON_ROOT}
+    PYTHONNOUSERSITE: '1'
+    HF_HUB_OFFLINE: '1'
+    TRANSFORMERS_OFFLINE: '1'
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
