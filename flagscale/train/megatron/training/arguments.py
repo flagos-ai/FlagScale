@@ -1296,16 +1296,17 @@ def validate_args(args, defaults={}):
     if args.rl_use_sequence_packing:
         args.consumed_train_bins = 0
 
+    if getattr(args, "sft_dataset_shuffle", False) and (
+        not args.sft or args.sft_data_backend != "swift" or args.sft_online_packing
+    ):
+        raise ValueError("--sft-dataset-shuffle requires the Swift SFT backend")
+
     # Support for variable sequence lengths across batches/microbatches.
     # set it if the dataloader supports generation of variable sequence lengths
     # across batches/microbatches. Due to additional communication overhead
     # during pipeline parallelism, it should not be set if sequence length
     # is constant during training.
-    if getattr(args, "sft_dataset_shuffle", False) and (
-        not args.sft or args.sft_data_backend != "swift" or args.sft_online_packing
-    ):
-        raise ValueError("--sft-dataset-shuffle requires the Swift SFT backend")
-    args.variable_seq_lengths = _use_variable_seq_lengths(args)
+    args.variable_seq_lengths = args.sft_online_packing and getattr(args, "enable_variable_seq_lengths", False)
 
     # Iteration-based training.
     # Skip these checks when skip_train is set: LR config is irrelevant.
@@ -3560,30 +3561,6 @@ def _add_kitchen_quantization_arguments(parser: argparse.ArgumentParser):
                  "The argument has no effect on attention layers.",
         )
     return parser
-
-
-def is_qwen35_swift_text(args):
-    """Select the Qwen3.5 MoE text path only when vision is explicitly disabled."""
-    return (
-        args.sft
-        and getattr(args, "sft_data_backend", None) == "swift"
-        and getattr(args, "enable_vision", None) is False
-        and args.sft_model_type == "qwen3_5_moe"
-        and args.sft_template == "qwen3"
-        and not args.sft_online_packing
-    )
-
-
-def _use_variable_seq_lengths(args):
-    if not getattr(args, "enable_variable_seq_lengths", False):
-        return False
-    return args.sft_online_packing or (
-        is_qwen35_swift_text(args)
-        and args.sft_packing
-        and args.context_parallel_size == 1
-        and args.micro_batch_size == 1
-        and not args.sft_pad_to_packing_length
-    )
 
 
 def _add_sft_args(parser):

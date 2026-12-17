@@ -84,7 +84,7 @@ class SwiftSFTConfig:
     strict: bool = False
     data_seed: int = 42
     dataset_shuffle: bool = False
-    qwen35_text_only: bool = False
+    use_text_config: bool = False
 
     def __post_init__(self):
         if self.packing_length is None:
@@ -183,7 +183,7 @@ def _cache_manifest(config: SwiftSFTConfig, dataset_paths: List[str], *, is_trai
         "split_dataset_ratio": config.split_dataset_ratio if is_train else 0.0,
         "data_seed": config.data_seed,
         "dataset_shuffle": is_train and config.dataset_shuffle,
-        "qwen35_text_only": config.qwen35_text_only,
+        "use_text_config": config.use_text_config,
         "strict": config.strict,
     }
 
@@ -246,7 +246,7 @@ def _build_template(config: SwiftSFTConfig):
     # Only the tokenizer plus a handful of config-derived fields are needed to
     # encode; see processor.py for why swift.model is not used here.
     processor = build_processor(
-        config.model_dir, config.model_type, config.template, qwen35_text_only=config.qwen35_text_only
+        config.model_dir, config.model_type, config.template, use_text_config=config.use_text_config
     )
     # ms-swift arg-level ``delete`` means "drop over-long samples". The template
     # itself only accepts raise/left/right/split, so (matching ms-swift
@@ -317,13 +317,13 @@ class SwiftSFTDataset:
                     strict=config.strict,
                     streaming=False,
                 )
-                if config.qwen35_text_only:
+                if config.use_text_config:
                     media = {"images", "videos", "audios", "objects"}.intersection(
                         train_dataset.column_names
                     )
                     if media:
                         raise ValueError(
-                            f"Text-only Qwen3.5 cannot load media columns: {sorted(media)}"
+                            f"Text-only Swift SFT cannot load media columns: {sorted(media)}"
                         )
                 # FlagScale: ms-swift shuffles the combined training split before
                 # encoding. The later Megatron sampler shuffles packs, not rows.
@@ -386,11 +386,9 @@ class SwiftSFTDataset:
         else:
             hf_dataset, self._raw_len = encode_rows()
 
-        # _handle_megatron_cp leaves CP=1 rows intact. Keep the historical
-        # alignment for existing recipes outside this text-only path.
-        packing_alignment = 2 * config.context_parallel_size
-        if config.qwen35_text_only and config.context_parallel_size == 1:
-            packing_alignment = 1
+        # Match _handle_megatron_cp: only CP > 1 pads individual examples.
+        cp = config.context_parallel_size
+        packing_alignment = 1 if cp == 1 else 2 * cp
 
         packing_manifest = {
             "version": _PACKING_CACHE_VERSION,

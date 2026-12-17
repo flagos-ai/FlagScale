@@ -66,11 +66,7 @@ from megatron.training import (
     set_startup_timestamps,
 )
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
-from megatron.training.arguments import (
-    core_transformer_config_from_args,
-    is_qwen35_swift_text,
-    parse_and_validate_args,
-)
+from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.datasets.fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDataset
 from megatron.training.extra_valid import extra_valid_datasets_provider
@@ -149,9 +145,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         ######### FlagScale End #########
 
     seq_length = args.seq_length
-    if (
-        getattr(args, "sft_online_packing", False) or (is_swift_sft and is_qwen35_swift_text(args))
-    ) and args.variable_seq_lengths:
+    if getattr(args, "sft_online_packing", False) and args.variable_seq_lengths:
         # The core TP broadcast allocates its receive buffers from seq_length.
         seq_length = batch["tokens"].shape[1] if tp_rank == 0 else 0
         if mpu.get_tensor_model_parallel_world_size() > 1:
@@ -165,8 +159,9 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
 
     ######### FlagScale Begin #########
     if tp_rank == 0 and is_swift_sft:
-        # Fixed-shape runs pad to the configured length. For variable batches
-        # seq_length already matches the collated pack on all TP ranks.
+        # SFT packed sequences are variable-length (total <= seq_length); the TP
+        # broadcast path allocates fixed (mbs, seq_length) receive buffers, so pad
+        # the pack up to seq_length here to keep sender/receiver shapes equal.
         cu = batch.get("cu_seqlens")
         cu_padded = batch.get("cu_seqlens_padded")
         physical_cu = cu_padded if cu_padded is not None else cu
@@ -638,7 +633,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
             cache_dir=args.sft_cache_dir,
             data_seed=args.seed,
             dataset_shuffle=getattr(args, "sft_dataset_shuffle", False),
-            qwen35_text_only=is_qwen35_swift_text(args),
+            use_text_config=getattr(args, "enable_vision", None) is False,
         )
         print_rank_0("> building ms-swift online SFT datasets ...")
         train_ds, valid_ds = build_swift_sft_datasets(swift_config)
