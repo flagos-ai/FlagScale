@@ -109,18 +109,21 @@ def get_cwd_dir(override=None):
 
 
 def setup_logging_dirs(logging_config, exp_dir, log_subdir="logs"):
-    """Set up standard logging directory layout under exp_dir.
+    """Resolve logging paths and update the logging configuration.
 
-    Creates the directory tree and writes paths back into *logging_config*::
+    A non-empty ``log_dir`` is resolved relative to the current working
+    directory if needed. Otherwise, the log root is ``<exp_dir>/<log_subdir>``.
+    This helper sets ``log_dir``, ``scripts_dir``, and ``pids_dir`` in
+    *logging_config*. Callers are responsible for creating the directories::
 
-        <exp_dir>/<log_subdir>/
+        <log_dir>/
         ├── scripts/
         └── pids/
 
     Args:
         logging_config: The OmegaConf logging section to update in-place.
         exp_dir: Absolute path to the experiment directory.
-        log_subdir: Name of the logging subdirectory under exp_dir.
+        log_subdir: Default logging subdirectory under exp_dir.
 
     Returns:
         The absolute log_dir path.
