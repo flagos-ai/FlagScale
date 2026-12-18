@@ -52,7 +52,7 @@ model:
   attention_backend: unfused
   te_fl_prefer: reference
   te_fl_per_op: "rmsnorm_fwd=reference"
-  te_fl_allow_vendors: "npu"
+  te_fl_allow_vendors: "NPU"
   te_fl_deny_vendors: "cuda"
   enable_flag_gems: false
   no_persist_layer_norm: true
