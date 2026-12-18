@@ -62,6 +62,44 @@ def source(api, repository, number, sha):
     return {"repository": repo, "sha": sha}
 
 
+def write_step_summary(message):
+    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary_path, "a") as summary:
+            summary.write(f"{message}\n")
+
+
+def report(api, repository, number, sha, platform, conclusion, run_url):
+    if not re.fullmatch(r"[1-9][0-9]*", number) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise ValueError("Expected a PR number and a full commit SHA")
+    if conclusion not in ("success", "failure", "cancelled"):
+        raise ValueError("Expected a completed CI conclusion")
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", platform):
+        raise ValueError("Invalid requested platform")
+    if not re.fullmatch(r"https://[^\s)]+", run_url):
+        raise ValueError("Expected an HTTPS workflow run URL")
+
+    status = {"success": "passed", "failure": "failed", "cancelled": "was cancelled"}[conclusion]
+    body = (
+        f"Supplemental CI **{status}** for **{platform}**, commit `{sha[:7]}`. "
+        f"[View workflow run]({run_url}). This requested run is associated with this PR "
+        "but does not replace the required CI merge gate."
+    )
+    api.post(f"/repos/{repository}/issues/{number}/comments", {"body": body})
+    return f"Published supplemental CI {conclusion} result on PR #{number}"
+
+
+def publish_report(api, repository, number, sha, platform, conclusion, run_url):
+    try:
+        return report(api, repository, number, sha, platform, conclusion, run_url)
+    except (APIError, RuntimeError) as error:
+        message = f"Could not publish supplemental CI result on PR #{number}: {error}"
+        write_step_summary(
+            "The supplemental CI result could not be posted to the PR: "
+            f"{error}. The workflow run remains the source of truth: {run_url}"
+        )
+        return message
+
+
 def comment(api, event):
     request = parse_request(event["comment"]["body"])
     if request is None:
@@ -189,20 +227,29 @@ def comment(api, event):
             "inputs": {"pr_number": str(number), "head_sha": pr["head"]["sha"], "platform": target},
         },
     )
-    api.post(
-        f"{root}/issues/{number}/comments",
-        {
-            "body": f"CI request accepted: **{target}**, commit `{pr['head']['sha']}`. "
-            f"[View requested runs]({event['repository']['html_url']}/actions/workflows/ci-request.yml). "
-            "This supplemental run does not replace the CI Complete merge gate."
-        },
-    )
-    return "Requested CI dispatched"
+    message = "Requested CI dispatched"
+    try:
+        api.post(
+            f"{root}/issues/{number}/comments",
+            {
+                "body": f"CI request accepted: **{target}**, commit `{pr['head']['sha']}`. "
+                f"[View requested runs]({event['repository']['html_url']}/actions/workflows/ci-request.yml). "
+                "The completed result will be posted here. This supplemental run does not "
+                "replace the CI Complete merge gate."
+            },
+        )
+    except (APIError, RuntimeError) as error:
+        message += f"; confirmation comment could not be posted ({error})"
+        write_step_summary(
+            "The supplemental workflow was dispatched successfully, but the confirmation "
+            f"comment could not be posted: {error}. Check the Requested CI workflow in Actions."
+        )
+    return message
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("comment", "source"))
+    parser.add_argument("command", choices=("comment", "source", "report"))
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -213,6 +260,17 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for key, value in result.items():
                 output.write(f"{key}={value}\n")
+    elif args.command == "report":
+        result = publish_report(
+            api,
+            repository,
+            os.environ["PR_NUMBER"],
+            os.environ["HEAD_SHA"],
+            os.environ["REQUESTED_PLATFORM"],
+            os.environ["CI_CONCLUSION"],
+            os.environ["RUN_URL"],
+        )
+        print(result)
     else:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         if event["repository"]["full_name"] != repository or not event["issue"].get("pull_request"):
