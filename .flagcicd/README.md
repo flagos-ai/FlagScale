@@ -2,8 +2,8 @@
 
 `.flagcicd/project.yaml` is the only manually edited repository test-policy file.
 Platform images, runner labels, runtime installation, devices, process counts,
-include/exclude rules and model parameters remain in their existing platform
-and case YAML. Runtime JSON/XML files are generated evidence, not policy.
+`include`, `ignore_test` and model parameters remain in their existing
+platform and case YAML. Runtime JSON/XML files are generated evidence, not policy.
 
 ## Profiles
 

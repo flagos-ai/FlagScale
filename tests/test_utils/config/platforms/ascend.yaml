@@ -19,8 +19,8 @@
 # Users can modify the following:
 # - functional: Add/remove test case names in the support lists
 #   Example: qwen3: ["4b_tp2_ascend"] -> add or remove items
-# - unit: Add/remove paths in include and exclude lists
-#   Example: exclude: [] or ["tests/unit_tests/test_spiky_loss_detector.py"]
+# - unit: Add/remove paths in include and ignore_test lists
+#   Example: ignore_test: [] or ["tests/unit_tests/test_spiky_loss_detector.py"]
 
 # Define device types available for this platform
 device_types:
@@ -45,8 +45,8 @@ unit-910c:
       nproc_per_node: 2
       # Include patterns: "*" for all, or list specific paths
       include: "*"
-      # Exclude paths use pytest --ignore.
-      exclude:
+      # Paths use pytest --ignore and node IDs use --deselect.
+      ignore_test:
         # Keep only exclusions with known runtime-specific failures.
         - tests/unit_tests/test_spiky_loss_detector.py
         - tests/unit_tests/test_parallel_context.py
