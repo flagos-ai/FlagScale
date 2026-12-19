@@ -122,6 +122,8 @@ def get_vision_model_config(args, config):
 
     config.tp_comm_overlap = False
     config.sequence_parallel = False
+    # Vision tokens are replicated across language CP ranks; split only after fusion.
+    config.context_parallel_size = 1
     config.temporal_patch_size = 2
     config.patch_size = 16
     config.in_channels = 3

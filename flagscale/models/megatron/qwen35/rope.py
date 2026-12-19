@@ -23,7 +23,6 @@ from torch import Tensor
 
 from megatron.core.models.common.embeddings.rope_utils import (
     _apply_rotary_pos_emb_bshd,
-    get_pos_emb_on_this_cp_rank,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 
@@ -31,7 +30,7 @@ from flagscale.models.megatron.qwen3_vl.language_model import Qwen3VLLanguageRot
 
 
 class Qwen35LanguageRotaryEmbedding(Qwen3VLLanguageRotaryEmbedding):
-    """Qwen3.5 mRoPE - inherits Qwen3 VL, overrides defaults and CP slicing for THD."""
+    """Qwen3.5 mRoPE for CP-local position IDs; packed sequences are unsupported."""
 
     def __init__(
         self,
@@ -66,16 +65,14 @@ class Qwen35LanguageRotaryEmbedding(Qwen3VLLanguageRotaryEmbedding):
         if position_ids.ndim == 2:
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
 
-        # Temporarily disable cp_group so parent skips CP slicing
+        # position_ids already contains this CP rank's zigzag token positions.
+        # Slicing the resulting embeddings again would shorten them by another CP factor.
         cp_group_backup = self.cp_group
         self.cp_group = None
-        emb = super().forward(position_ids, mrope_section or self.mrope_section)
-        self.cp_group = cp_group_backup
-
-        # CP slicing with THD check
-        if self.cp_group.size() > 1 and not self.is_thd_format:
-            emb = get_pos_emb_on_this_cp_rank(emb, 0, self.cp_group)
-        return emb
+        try:
+            return super().forward(position_ids, mrope_section or self.mrope_section)
+        finally:
+            self.cp_group = cp_group_backup
 
 
 def get_rope_index(

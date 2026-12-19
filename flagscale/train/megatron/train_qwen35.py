@@ -27,6 +27,7 @@ import torch._dynamo
 from argparse import Namespace
 
 from megatron.core import parallel_state
+from megatron.core.models.common.embeddings.rope_utils import get_pos_emb_on_this_cp_rank
 from megatron.training.checkpointing import get_checkpoint_name
 from megatron.training.datasets.sft_dataset import packed_position_ids
 from megatron.core.enums import ModelType
@@ -324,6 +325,18 @@ def get_batch(
     )
     cur_platform.range_pop()
 
+    cp_group = parallel_state.get_context_parallel_group()
+    if cp_group.size() > 1:
+        if tokens.shape[1] % (2 * cp_group.size()):
+            raise ValueError("Qwen3.5 CP requires sequence length divisible by 2 * CP")
+        # Vision fusion needs the full token/image masks. Embeddings are split
+        # inside Qwen35Model, after image insertion and before TP sequence parallel.
+        labels = get_pos_emb_on_this_cp_rank(labels, 1, cp_group)
+        loss_mask = get_pos_emb_on_this_cp_rank(loss_mask, 1, cp_group)
+        position_ids = get_pos_emb_on_this_cp_rank(position_ids.contiguous(), 2, cp_group)
+        if not enable_vision:
+            tokens = get_pos_emb_on_this_cp_rank(tokens, 1, cp_group)
+
     return (
         tokens,
         labels,
@@ -488,6 +501,15 @@ def get_batch_text(data_iterator, vp_stage: Optional[int] = None):
         tokens,
     ) = get_batch_gpt(data_iterator, vp_stage)
 
+    cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if hybrid_cp_group is not None or (
+        cu_seqlens is not None
+        and (cp_size > 1 or (local_cp_size is not None and int(local_cp_size.item()) > 1))
+    ):
+        raise NotImplementedError(
+            "Qwen3.5 CP currently supports dense batches, not packed/hybrid CP"
+        )
     packed_seq_params = None
     if cu_seqlens is not None:
         cu_seqlens = cu_seqlens[0]
@@ -512,6 +534,17 @@ def get_batch_text(data_iterator, vp_stage: Optional[int] = None):
             local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
             cp_group=hybrid_cp_group,
         )
+
+    # Middle pipeline stages also need mRoPE positions, even when GPT skips data loading.
+    if cu_seqlens is None and position_ids is None:
+        args = get_args()
+        if args.reset_position_ids:
+            raise NotImplementedError("Qwen3.5 middle PP stages require non-reset position IDs")
+        position_ids = torch.arange(args.seq_length, device=cur_platform.device())
+        position_ids = position_ids.unsqueeze(0).expand(args.micro_batch_size, -1).contiguous()
+        cp_group = parallel_state.get_context_parallel_group()
+        if cp_group.size() > 1:
+            position_ids = get_pos_emb_on_this_cp_rank(position_ids, 1, cp_group)
 
     # Expand position_ids from [B, S] to [3, B, S] for mRoPE (text-only: all 3 dims identical)
     if position_ids is not None:

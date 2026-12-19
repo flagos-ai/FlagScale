@@ -1,0 +1,175 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Qwen3.5-35B-A3B optimized training recipe for 8-node x 8-GPU MetaX C550 (MACA 3.8).
+# Parallelism: TP=1, PP=2 (20/20), CP=4 (a2a), EP=8, ETP=1; seq_length=32768, MBS=1, GBS=256.
+
+system:
+  vision_ration: 0.1
+  num_workers: 1
+  calculate_per_token_loss: True
+  tensor_model_parallel_size: 1
+  expert_tensor_parallel_size: 1
+  pipeline_model_parallel_size: 2
+  context_parallel_size: 4
+  cp_comm_type: a2a
+  # Keep CP=4 ([0..3], [4..7]) and EP=8 ([0..7]) inside each 8-GPU node.
+  use_tp_pp_dp_mapping: False
+  expert_model_parallel_size: 8
+  use_flash_attn: True
+  use_distributed_optimizer: True
+  sequence_parallel: False
+  tp_comm_overlap: False
+  overlap_grad_reduce: True
+  overlap_param_gather: True
+  use_mcore_models: True
+  transformer_impl: transformer_engine
+  use_te: True
+  auto_tune: True
+  te_fl_prefer: flagos
+  te_fl_per_op: "generic_gemm=impl:vendor.metax|flagos;te_general_grouped_gemm=impl:vendor.metax|flagos;rmsnorm_fwd=impl:vendor.metax|flagos;rmsnorm_bwd=impl:vendor.metax|flagos"
+  profile: False
+  use_pytorch_profiler: False
+  profile_step_start: 3
+  profile_step_end: 4
+  profile_ranks: [0, 32]
+  precision:
+    bf16: True
+    attention_softmax_in_fp32: True
+  logging:
+    log_interval: 1
+    log_throughput: True
+  checkpoint:
+    save_interval: 10000
+    ckpt_format: torch
+    load: ${experiment.exp_dir}/checkpoints_fresh
+    save: null
+  dataloader_save: ${experiment.exp_dir}/dataloader
+
+model:
+  # Qwen3.5-35B-A3B (MoE + GDN hybrid) architecture parameters
+  kv_channels: 256
+  qk_layernorm: True
+  attention_backend: flash
+  disable_bias_linear: True
+  num_layers: 40
+  hidden_size: 2048
+  num_attention_heads: 16
+  num_query_groups: 2
+  seq_length: 32768
+  max_padding_length: 32768
+  enable_variable_seq_lengths: False
+  max_position_embeddings: 262144
+  swiglu: True
+  normalization: RMSNorm
+  norm_epsilon: 1e-6
+  init_method_std: 0.02
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  clip_grad: 1.0
+  train_iters: ${oc.env:QWEN35_TRAIN_ITERS,10}
+  eval_iters: 0
+  eval_interval: 1000
+  micro_batch_size: 1
+  global_batch_size: 256
+  allow_missing_vision_projection_checkpoint: False
+  apply_layernorm_1p: False
+  group_query_attention: True
+  no_masked_softmax_fusion: True
+  untie_embeddings_and_output_weights: True
+
+  # Position embedding: Qwen3.5 mRoPE with partial rotary
+  position_embedding_type: mrope
+  rotary_percent: 0.25
+  rotary_base: 10000000
+  rotary_seq_len_interpolation_factor: 1
+  no_rope_fusion: False
+  mrope_section: [11, 11, 10]
+  eod_mask_loss: False
+
+  # Vision encoder
+  patch_size: 16
+  freeze_LM: False
+  freeze_ViT: False
+  disable_vision_class_token: True
+  vision_num_layers: 27
+  vision_hidden_size: 1152
+  vision_ffn_hidden_size: 4304
+  vision_num_attention_heads: 16
+
+  # Multi-Token Prediction (MTP)
+  mtp_num_layers: 1
+
+  # Activation recomputation
+  vision_recompute_activations: True
+  recompute:
+    recompute_granularity: 'full'
+    recompute_method: 'uniform'
+    recompute_num_layers: 1
+
+  seed: 42
+
+  # Gated DeltaNet (GDN) linear attention layers (30 of 40 layers)
+  experimental_attention_variant: gated_delta_net
+  linear_attention_freq: 4
+  linear_conv_kernel_dim: 4
+  linear_key_head_dim: 128
+  linear_value_head_dim: 128
+  linear_num_key_heads: 16
+  linear_num_value_heads: 32
+  layernorm_zero_centered_gamma: True
+  attention_output_gate: True
+
+  # MoE parameters (allgather dispatcher for intra-node MetaXLink FC8 path)
+  num_experts: 256
+  moe_router_topk: 8
+  moe_ffn_hidden_size: 512
+  moe_shared_expert_gate: True
+  moe_shared_expert_intermediate_size: 512
+  moe_shared_expert_overlap: False
+  moe_router_dtype: fp32
+  moe_router_load_balancing_type: global_aux_loss
+  moe_router_pre_softmax: False
+  moe_grouped_gemm: True
+  moe_token_dispatcher_type: allgather
+  moe_permute_fusion: True
+  moe_aux_loss_coeff: 1.0e-3
+
+  # Chunked CE entry (dispatches to TP=1 BF16 split-vocab Triton CE by default)
+  chunked_cross_entropy: True
+  cross_entropy_chunk_size: 1024
+  cross_entropy_loss_fusion: False
+
+  optimizer:
+    weight_decay: 0.1
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    lr_scheduler:
+      lr: 1.0e-5
+      min_lr: 1.0e-6
+      lr_warmup_fraction: 0.03
+      lr_decay_style: cosine
+
+data:
+  no_use_system_prompt: True
+  vocab_size: 248320
+  data_path: ${oc.env:QWEN35_DATA_PATH,/path/to/llava-wds}
+  vision_root: ${oc.env:QWEN35_VISION_ROOT,/path/to/LLaVA-Pretrain}
+  dataloader_type: external
+  split: 100,0,0
+  tokenizer:
+    tokenizer_type: Qwen2VLTokenizer
+    tokenizer_path: ${oc.env:QWEN35_TOKENIZER_PATH,/path/to/qwen3.5-35b-a3b-tokenizer}
+    extra_vocab_size: 0
+    make_vocab_size_divisible_by: 64
