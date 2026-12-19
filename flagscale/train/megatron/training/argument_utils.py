@@ -281,6 +281,14 @@ def core_transformer_config_from_args(args, config_class=None):
         load_quantization_recipe,
     )
 
+    if getattr(args, 'gqa_kv_only', False):
+        if getattr(args, 'ckpt_format', 'torch_dist') not in ('torch', 'torch_dist'):
+            raise ValueError('gqa_kv_only supports torch and torch_dist checkpoints.')
+        if getattr(args, 'use_torch_fsdp2', False) or getattr(args, 'use_megatron_fsdp', False):
+            raise ValueError('gqa_kv_only requires complete TP weight shards without FSDP.')
+        if 'muon' in args.optimizer and args.muon_split_qkv:
+            raise ValueError('gqa_kv_only does not support Muon QKV splitting.')
+
     # Config class.
     config_class = config_class or TransformerConfig
 
@@ -296,6 +304,16 @@ def core_transformer_config_from_args(args, config_class=None):
     if args.heterogeneous_layers_config_path is not None:
         assert not args.multi_latent_attention, "Multi latent attention with heterogeneous layers is not supported."
         config_class = HeterogeneousTransformerConfig
+
+    # Sequence-local shared experts read the TP parameters directly. Hooks on
+    # the underlying linear modules cannot fetch sharded parameters on demand.
+    if getattr(args, 'moe_shared_expert_sequence_local', False) and any(
+        getattr(args, option, False)
+        for option in ('overlap_param_gather', 'use_torch_fsdp2', 'use_megatron_fsdp')
+    ):
+        raise ValueError(
+            'moe_shared_expert_sequence_local does not support overlap_param_gather or FSDP.'
+        )
 
     # Translate args to core transformer configuration
     kw_args = {}

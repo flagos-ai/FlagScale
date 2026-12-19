@@ -163,6 +163,17 @@ class Qwen35Model(MegatronModule):
         """Expose the text decoder to the pipeline schedule's microbatch tracking."""
         return self.language_model.decoder if self.language_model is not None else None
 
+    @property
+    def mtp_process(self) -> bool:
+        """Expose the language model's MTP stage to HybridEP overflow handling."""
+        return self.language_model is not None and self.language_model.mtp_process
+
+    @property
+    def mtp(self):
+        """Expose MTP only on stages that have it, without registering its weights twice."""
+        # The pipeline schedule uses hasattr(model, "mtp") to find MTP layers.
+        return self.language_model.mtp
+
     def set_input_tensor(self, input_tensor) -> None:
         if not isinstance(input_tensor, list):
             input_tensor = [input_tensor]
