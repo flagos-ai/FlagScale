@@ -110,6 +110,72 @@ def test_missing_enter_correlates_a_stale_heartbeat_as_suspected_crash():
     assert findings[0].details["confidence"] == "suspected"
 
 
+def test_api_mismatch_is_reported_without_missing_enter_when_all_ranks_enter():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=1)
+    _ingest(analyzer, _event("nccl_call", comm_rank=0, rank=0), observed=1.0)
+    _ingest(
+        analyzer,
+        _event("nccl_call", comm_rank=1, rank=1, api="ncclBroadcast", root=0),
+        observed=1.0,
+    )
+
+    findings = analyzer.scan(now_monotonic_s=3.0, now_unix_ns=3_000_000_000)
+    assert [finding.hang_type for finding in findings] == ["collective_signature_mismatch"]
+    assert findings[0].details["mismatch_type"] == "api_mismatch"
+
+    assert analyzer.scan(now_monotonic_s=10.0, now_unix_ns=10_000_000_000) == []
+
+
+def test_api_mismatch_does_not_hide_a_rank_that_never_enters():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=1)
+    _ingest(
+        analyzer,
+        _event("nccl_call", comm_rank=0, rank=0, comm_nranks=3),
+        observed=1.0,
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            comm_rank=1,
+            rank=1,
+            comm_nranks=3,
+            api="ncclBroadcast",
+            root=0,
+        ),
+        observed=1.0,
+    )
+
+    findings = analyzer.scan(now_monotonic_s=3.0, now_unix_ns=3_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == [
+        "collective_signature_mismatch",
+        "collective_missing_enter",
+    ]
+    assert findings[1].details["entered_comm_ranks"] == [0, 1]
+    assert findings[1].details["missing_comm_ranks"] == [2]
+
+
+def test_parameter_and_root_mismatch_are_distinguished():
+    parameter_analyzer = TraceAnalyzer(run_id=RUN_ID)
+    _ingest(parameter_analyzer, _event("nccl_call", comm_rank=0, count=1024))
+    _ingest(parameter_analyzer, _event("nccl_call", comm_rank=1, count=2048))
+    parameter = parameter_analyzer.scan(now_monotonic_s=2.0, now_unix_ns=2_000_000_000)
+    assert parameter[0].details["mismatch_type"] == "parameter_mismatch"
+
+    root_analyzer = TraceAnalyzer(run_id=RUN_ID)
+    _ingest(
+        root_analyzer,
+        _event("nccl_call", comm_rank=0, api="ncclBroadcast", op=-1, root=0),
+    )
+    _ingest(
+        root_analyzer,
+        _event("nccl_call", comm_rank=1, api="ncclBroadcast", op=-1, root=1),
+    )
+    root = root_analyzer.scan(now_monotonic_s=2.0, now_unix_ns=2_000_000_000)
+    assert root[0].details["mismatch_type"] == "root_mismatch"
+
+
 def test_delayed_enter_is_reported_after_every_rank_enters():
     analyzer = TraceAnalyzer(run_id=RUN_ID, delayed_enter_threshold_s=5)
     _ingest(
@@ -228,6 +294,394 @@ def test_process_heartbeat_timeout_is_reported_as_suspected_liveness_failure():
     assert findings[0].hang_type == "rank_heartbeat_timeout"
     assert findings[0].details["timeout_type"] == "subsequent_heartbeat"
     assert findings[0].details["confidence"] == "suspected"
+
+
+def test_unique_p2p_send_recv_pair_is_resolved_without_a_finding():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event("nccl_call", api="ncclSend", comm_rank=0, peer=1, call_seq=1),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_rank=1,
+            peer=0,
+            call_seq=2,
+        ),
+    )
+
+    assert analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000) == []
+
+
+def test_p2p_calls_to_different_destination_ranks_are_matched_independently():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_nranks=3,
+            comm_rank=0,
+            peer=1,
+            call_seq=1,
+            p2p_op_index=0,
+        ),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_nranks=3,
+            comm_rank=0,
+            peer=2,
+            call_seq=2,
+            p2p_op_index=1,
+        ),
+    )
+
+    assert set(analyzer._p2p_calls) == {
+        (RUN_ID, COMM, 0, 1),
+        (RUN_ID, COMM, 0, 2),
+    }
+
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_nranks=3,
+            comm_rank=1,
+            peer=0,
+            call_seq=1,
+            p2p_op_index=0,
+        ),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=2,
+            pid=12,
+            comm_nranks=3,
+            comm_rank=2,
+            peer=0,
+            call_seq=1,
+            p2p_op_index=0,
+        ),
+    )
+
+    assert analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000) == []
+    assert analyzer._p2p_calls == {}
+
+
+def test_indexed_p2p_calls_do_not_accumulate_resolved_history():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    call_count = 200
+    last_send = None
+    for operation_index in range(call_count):
+        last_send = _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_rank=0,
+            peer=1,
+            call_seq=operation_index + 1,
+            p2p_op_index=operation_index,
+            p2p_op_index_scope="peer_direction",
+        )
+        _ingest(
+            analyzer,
+            last_send,
+        )
+
+    direction = analyzer._p2p_calls[(RUN_ID, COMM, 0, 1)]
+    assert len(direction.calls) == call_count
+    assert len(direction.by_operation) == call_count
+
+    for operation_index in reversed(range(call_count)):
+        _ingest(
+            analyzer,
+            _event(
+                "nccl_call",
+                api="ncclRecv",
+                rank=1,
+                pid=11,
+                comm_rank=1,
+                peer=0,
+                call_seq=call_count + operation_index + 1,
+                p2p_op_index=operation_index,
+                p2p_op_index_scope="peer_direction",
+            ),
+        )
+
+    assert analyzer._p2p_calls == {}
+    assert last_send is not None
+    _ingest(analyzer, last_send)
+    assert analyzer._p2p_calls == {}
+    assert analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000) == []
+
+
+def test_unique_p2p_parameter_mismatch_is_confirmed():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event("nccl_call", api="ncclSend", comm_rank=0, peer=1, call_seq=1),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_rank=1,
+            peer=0,
+            count=2048,
+            call_seq=2,
+        ),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == ["p2p_call_mismatch"]
+    assert findings[0].details["confidence"] == "confirmed"
+
+
+def test_missing_p2p_counterpart_is_only_suspected():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event("nccl_call", api="ncclSend", comm_rank=0, peer=1, call_seq=1),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == ["p2p_missing_counterpart"]
+    assert findings[0].details["confidence"] == "suspected"
+
+
+def test_missing_p2p_burst_on_same_peer_pair_is_coalesced():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    calls = [
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_seq=10,
+            comm_rank=0,
+            peer=1,
+            call_seq=10,
+            p2p_op_index=4,
+            timestamp_unix_ns=1_000_000_000,
+        ),
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            comm_seq=11,
+            comm_rank=0,
+            peer=1,
+            call_seq=11,
+            p2p_op_index=4,
+            timestamp_unix_ns=1_100_000_000,
+        ),
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_seq=12,
+            comm_rank=0,
+            peer=1,
+            call_seq=12,
+            p2p_op_index=5,
+            timestamp_unix_ns=1_200_000_000,
+        ),
+    ]
+    for event in calls:
+        _ingest(analyzer, event)
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == ["p2p_missing_counterpart"]
+    finding = findings[0]
+    assert finding.comm_seq == 10
+    assert finding.details["aggregated_missing_call_count"] == 3
+    assert finding.details["comm_seq_range"] == [10, 12]
+    assert finding.details["local_p2p_op_index_range"] == [4, 5]
+    assert finding.details["affected_directions"] == [
+        {"src_comm_rank": 0, "dst_comm_rank": 1, "observed_api": "ncclSend"},
+        {"src_comm_rank": 1, "dst_comm_rank": 0, "observed_api": "ncclRecv"},
+    ]
+
+
+def test_missing_p2p_calls_on_different_communicators_remain_separate():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_rank=0,
+            peer=1,
+            call_seq=1,
+            timestamp_unix_ns=1_000_000_000,
+        ),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_uid_hash="fedcba9876543210",
+            comm_rank=0,
+            peer=1,
+            call_seq=2,
+            timestamp_unix_ns=1_100_000_000,
+        ),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.comm_uid_hash for finding in findings] == [
+        COMM,
+        "fedcba9876543210",
+    ]
+
+
+def test_late_p2p_counterpart_is_absorbed_without_reverse_missing_report():
+    analyzer = TraceAnalyzer(
+        run_id=RUN_ID,
+        p2p_timeout_s=5,
+        p2p_match_window_s=2,
+    )
+    _ingest(
+        analyzer,
+        _event("nccl_call", api="ncclSend", comm_rank=0, peer=1, call_seq=1),
+    )
+
+    first_findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+    assert [finding.hang_type for finding in first_findings] == ["p2p_missing_counterpart"]
+
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_rank=1,
+            peer=0,
+            call_seq=2,
+        ),
+        observed=11,
+        unix_ns=11_000_000_000,
+    )
+
+    assert analyzer.scan(now_monotonic_s=20, now_unix_ns=20_000_000_000) == []
+
+
+def test_reported_missing_p2p_call_is_cleaned_after_grace_period():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    _ingest(
+        analyzer,
+        _event("nccl_call", api="ncclSend", comm_rank=0, peer=1, call_seq=1),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+    assert [finding.hang_type for finding in findings] == ["p2p_missing_counterpart"]
+    assert analyzer._p2p_calls
+
+    assert analyzer.scan(now_monotonic_s=14, now_unix_ns=14_000_000_000) == []
+    assert analyzer._p2p_calls
+
+    assert analyzer.scan(now_monotonic_s=15, now_unix_ns=15_000_000_000) == []
+    assert analyzer._p2p_calls == {}
+    assert analyzer._reported_missing_p2p_until == {}
+
+
+def test_multiple_p2p_candidates_are_reported_as_ambiguous():
+    analyzer = TraceAnalyzer(run_id=RUN_ID, p2p_timeout_s=5, p2p_match_window_s=2)
+    for call_seq in (1, 2):
+        _ingest(
+            analyzer,
+            _event(
+                "nccl_call",
+                api="ncclSend",
+                comm_rank=0,
+                peer=1,
+                call_seq=call_seq,
+            ),
+        )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_rank=1,
+            peer=0,
+            call_seq=3,
+        ),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == ["ambiguous_p2p_match"]
+    assert findings[0].details["confidence"] == "unknown"
+
+
+def test_p2p_operation_index_resolves_completed_pair_before_missing_next_call():
+    analyzer = TraceAnalyzer(
+        run_id=RUN_ID,
+        p2p_timeout_s=5,
+        p2p_match_window_s=2,
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_rank=0,
+            peer=1,
+            call_seq=1,
+            p2p_op_index=0,
+        ),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclSend",
+            comm_rank=0,
+            peer=1,
+            call_seq=2,
+            p2p_op_index=1,
+        ),
+    )
+    _ingest(
+        analyzer,
+        _event(
+            "nccl_call",
+            api="ncclRecv",
+            rank=1,
+            pid=11,
+            comm_rank=1,
+            peer=0,
+            call_seq=3,
+            p2p_op_index=0,
+        ),
+    )
+
+    findings = analyzer.scan(now_monotonic_s=10, now_unix_ns=10_000_000_000)
+
+    assert [finding.hang_type for finding in findings] == ["p2p_missing_counterpart"]
+    assert findings[0].details["local_p2p_op_index"] == 1
 
 
 def test_missing_enter_is_downgraded_when_probe_dropped_events():
