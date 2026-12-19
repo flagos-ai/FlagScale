@@ -51,6 +51,7 @@ from megatron.core.transformer.multi_token_prediction import (
 )
 from megatron.core.utils import (
     StragglerDetector,
+    flatten_batch_for_packed_sequences,
     get_attr_wrapped_model,
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
@@ -111,6 +112,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
     cp_size = args.context_parallel_size
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = args.sft
+    has_cu_seqlens = is_sft or args.dataloader_inter_document_masking
     ######### FlagScale Modify #########
     is_swift_sft = is_sft and getattr(args, "sft_data_backend", "megatron") == "swift"
     create_attention_mask_in_dataloader = args.create_attention_mask_in_dataloader
@@ -127,7 +129,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
     if (
         not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage)
         and not mtp_on_this_rank
-        and not is_sft
+        and not has_cu_seqlens
     ):
         return [None for _ in BATCH_KEYS]
 
@@ -188,7 +190,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         batch,
         broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
         broadcast_group=mpu.get_tensor_model_parallel_group(),
-        is_sft=is_sft,
+        is_sft=has_cu_seqlens,
         is_hybrid_cp=is_hybrid_cp,
         create_attention_mask_in_dataloader=create_attention_mask_in_dataloader,
         cp_size=cp_size,
@@ -215,8 +217,9 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         )
     ######### FlagScale End #########
 
+    batch = flatten_batch_for_packed_sequences(batch)
     if not is_first_or_last_pipeline_stage(vp_stage, dualpipev_stage) and not mtp_on_this_rank:
-        assert is_sft
+        assert has_cu_seqlens
         return (
             None,
             batch["cu_seqlens"],
@@ -240,6 +243,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         is_hybrid_cp=is_hybrid_cp,
         cp_group=cp_group,
         hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+        use_per_sequence_balancing=args.dataloader_inter_document_masking and not is_sft,
         **cp_layout_kwargs,  ######### FlagScale Modify #########
     )
 
@@ -518,6 +522,7 @@ def core_gpt_dataset_config_from_args(args: Any) -> GPTDatasetConfig:
         "data_parallel_size": args.data_parallel_size,
         "sequence_parallel_size": args.tensor_model_parallel_size * args.sequence_parallel,
         "hybrid_context_parallel": args.hybrid_context_parallel,
+        "inter_document_masking": args.dataloader_inter_document_masking,
     }
 
     # add FIM args to the config
@@ -639,7 +644,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
         return train_ds, valid_ds, None
     ######### FlagScale End #########
 
-    is_packed_sequence = False
+    is_packed_sequence = args.dataloader_inter_document_masking
     if args.sft:
         dataset_type = SFTDataset
         is_packed_sequence = True  # SFT always uses packed sequence
