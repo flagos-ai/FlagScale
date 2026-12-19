@@ -145,7 +145,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
         ######### FlagScale End #########
 
     seq_length = args.seq_length
-    if getattr(args, "sft_online_packing", False) and args.variable_seq_lengths:
+    if (is_swift_sft or getattr(args, "sft_online_packing", False)) and args.variable_seq_lengths:
         # The core TP broadcast allocates its receive buffers from seq_length.
         seq_length = batch["tokens"].shape[1] if tp_rank == 0 else 0
         if mpu.get_tensor_model_parallel_world_size() > 1:
@@ -159,9 +159,8 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
 
     ######### FlagScale Begin #########
     if tp_rank == 0 and is_swift_sft:
-        # SFT packed sequences are variable-length (total <= seq_length); the TP
-        # broadcast path allocates fixed (mbs, seq_length) receive buffers, so pad
-        # the pack up to seq_length here to keep sender/receiver shapes equal.
+        # Fixed-shape runs pad to the configured length. For variable batches
+        # seq_length already matches the collated pack on all TP ranks.
         cu = batch.get("cu_seqlens")
         cu_padded = batch.get("cu_seqlens_padded")
         physical_cu = cu_padded if cu_padded is not None else cu
@@ -680,6 +679,17 @@ def get_embedding_ranks(pp_ranks: list[int]):
     return embedding_ranks
 
 
+def _add_gpt_args(parser):
+    # Vision entry points already register this flag in their own argument providers.
+    parser.add_argument(
+        "--enable-variable-seq-lengths",
+        action="store_true",
+        help="Use collated sequence lengths for online packing or packed Swift text SFT "
+        "(CP=1, micro-batch size 1, no fixed padding).",
+    )
+    return add_modelopt_args(parser) if has_nvidia_modelopt else parser
+
+
 def main(
     model_builder=gpt_builder, get_batch_func=get_batch, build_dataset_on_all_pipeline_stages=False
 ):
@@ -700,7 +710,7 @@ def main(
     pretrain_func, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
     args = parse_and_validate_args(
-        extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
+        extra_args_provider=_add_gpt_args,
         args_defaults={"tokenizer_type": "GPT2BPETokenizer"},
     )
     args.build_dataset_on_all_pipeline_stages = build_dataset_on_all_pipeline_stages

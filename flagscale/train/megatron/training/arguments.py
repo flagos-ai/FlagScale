@@ -1301,7 +1301,7 @@ def validate_args(args, defaults={}):
     # across batches/microbatches. Due to additional communication overhead
     # during pipeline parallelism, it should not be set if sequence length
     # is constant during training.
-    args.variable_seq_lengths = args.sft_online_packing and getattr(args, "enable_variable_seq_lengths", False)
+    args.variable_seq_lengths = _use_variable_seq_lengths(args)
 
     # Iteration-based training.
     # Skip these checks when skip_train is set: LR config is irrelevant.
@@ -3556,6 +3556,21 @@ def _add_kitchen_quantization_arguments(parser: argparse.ArgumentParser):
                  "The argument has no effect on attention layers.",
         )
     return parser
+
+
+def _use_variable_seq_lengths(args):
+    """Allow packed Swift text batches to use their collated length on all TP ranks."""
+    if not getattr(args, "enable_variable_seq_lengths", False):
+        return False
+    return args.sft_online_packing or (
+        args.sft
+        and getattr(args, "sft_data_backend", None) == "swift"
+        and not getattr(args, "enable_vision", False)
+        and args.sft_packing
+        and args.context_parallel_size == 1
+        and args.micro_batch_size == 1
+        and not args.sft_pad_to_packing_length
+    )
 
 
 def _add_sft_args(parser):
