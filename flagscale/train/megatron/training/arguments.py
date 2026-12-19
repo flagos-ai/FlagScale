@@ -1296,6 +1296,11 @@ def validate_args(args, defaults={}):
     if args.rl_use_sequence_packing:
         args.consumed_train_bins = 0
 
+    if getattr(args, "sft_dataset_shuffle", False) and (
+        not args.sft or args.sft_data_backend != "swift" or args.sft_online_packing
+    ):
+        raise ValueError("--sft-dataset-shuffle requires the Swift SFT backend")
+
     # Support for variable sequence lengths across batches/microbatches.
     # set it if the dataloader supports generation of variable sequence lengths
     # across batches/microbatches. Due to additional communication overhead
@@ -3593,6 +3598,9 @@ def _add_sft_args(parser):
     group.add_argument('--sft-dataset', type=str, nargs='+', default=None,
                        help='[swift backend] One or more training dataset paths/ids. Each entry '
                             'may carry ms-swift "#N" sampling syntax, e.g. "data.jsonl#512".')
+    group.add_argument('--sft-dataset-shuffle', action='store_true',
+                       help='[swift backend] Shuffle the combined training rows using --seed '
+                            'before encoding and packing. Does not shuffle validation rows.')
     group.add_argument('--sft-val-dataset', type=str, nargs='+', default=None,
                        help='[swift backend] Optional validation dataset paths/ids.')
     group.add_argument('--sft-split-dataset-ratio', type=float, default=0.0,
