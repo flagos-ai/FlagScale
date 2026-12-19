@@ -30,6 +30,7 @@ _COLLECTIVE_APIS = {
     "ncclBroadcast",
     "ncclReduce",
 }
+_NCCL_IN_PROGRESS_RESULT = 7
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,31 @@ class _CollectiveRound:
     expected_nranks: int
     first_seen_monotonic_s: float
     enters: dict[int, dict[str, Any]] = field(default_factory=dict)
+    exits: dict[int, dict[str, Any]] = field(default_factory=dict)
     detection_phase: str = "unknown"
 
 
+@dataclass
+class _CallState:
+    enter: dict[str, Any]
+    effective_seen_monotonic_s: float
+
+
+@dataclass
+class _P2PCall:
+    event: dict[str, Any]
+    effective_seen_monotonic_s: float
+
+
+@dataclass
+class _P2PDirection:
+    calls: dict[tuple[Any, ...], _P2PCall] = field(default_factory=dict)
+    by_operation: dict[tuple[str, int], set[tuple[Any, ...]]] = field(default_factory=dict)
+    by_time_bucket: dict[tuple[str, int], set[tuple[Any, ...]]] = field(default_factory=dict)
+
+
 class TraceAnalyzer:
-    """Detect Not-Entered-Hang facts."""
+    """Detect H1, H2, and CPU-observable H3 NCCL communication facts."""
 
     def __init__(
         self,
@@ -82,6 +103,9 @@ class TraceAnalyzer:
         collective_timeout_s: float = 60.0,
         delayed_enter_threshold_s: float = 30.0,
         checkpoint_timeout_s: float = 1800.0,
+        p2p_timeout_s: float = 60.0,
+        p2p_match_window_s: float = 30.0,
+        missing_exit_timeout_s: float = 60.0,
         detect_heartbeat_timeouts: bool = False,
     ) -> None:
         self.run_id = run_id
@@ -94,6 +118,9 @@ class TraceAnalyzer:
         self.collective_timeout_s = float(collective_timeout_s)
         self.delayed_enter_threshold_s = float(delayed_enter_threshold_s)
         self.checkpoint_timeout_s = float(checkpoint_timeout_s)
+        self.p2p_timeout_s = float(p2p_timeout_s)
+        self.p2p_match_window_s = float(p2p_match_window_s)
+        self.missing_exit_timeout_s = float(missing_exit_timeout_s)
         self.detect_heartbeat_timeouts = detect_heartbeat_timeouts
 
         self._processes: dict[int, _ProcessStart] = {}
@@ -101,7 +128,45 @@ class TraceAnalyzer:
         self._probe_status: dict[int, dict[str, Any]] = {}
         self._comm_members: dict[tuple[str, str], dict[int, int]] = {}
         self._rounds: dict[tuple[str, str, int], _CollectiveRound] = {}
+        self._open_calls: dict[tuple[int, int, int], _CallState] = {}
+        self._error_exits: dict[tuple[int, int, int], dict[str, Any]] = {}
+        self._p2p_calls: dict[tuple[str, str, int, int], _P2PDirection] = {}
+        self._seen_p2p_ids: set[tuple[Any, ...]] = set()
+        self._resolved_p2p_ids: set[tuple[Any, ...]] = set()
+        self._reported_missing_p2p_until: dict[tuple[Any, ...], float] = {}
+        self._h2_suppressed_calls: set[tuple[int, int, int]] = set()
         self._reported: set[tuple[Any, ...]] = set()
+
+    def incident_ranks(self, finding):
+        """Translate communicator-local ranks to the global ranks used by recorders."""
+        members = self._comm_members.get((self.run_id, finding.comm_uid_hash), {})
+        detail = finding.details
+        ends = [detail.get(k) for k in ("src_comm_rank", "dst_comm_rank")]
+        if all(i in members for i in ends):
+            return {members[i] for i in ends}
+        ranks = set(members.values())
+        ranks.update(
+            r for r in (detail.get("rank"), detail.get("root_rank")) if type(r) is int and r >= 0
+        )
+        return ranks
+
+    def related_ranks(self, rank):
+        """Peers in outstanding communication when a heartbeat or stream goes missing."""
+        ranks = {rank}
+        for run, comm in {(r, c) for r, c, _ in self._rounds}:
+            group = self._comm_members.get((run, comm), {}).values()
+            if rank in group:
+                ranks.update(group)
+        for run, comm, src, dst in self._p2p_calls:
+            members = self._comm_members.get((run, comm), {})
+            peers = {members[key] for key in (src, dst) if key in members}
+            if rank in peers:
+                ranks.update(peers if len(peers) == 2 else members.values())
+        return ranks
+
+    def last_heartbeat_ns(self, rank):
+        sample = self._heartbeats.get(rank)
+        return sample.event.get("timestamp_unix_ns") if sample else None
 
     def ingest(
         self,
@@ -168,10 +233,33 @@ class TraceAnalyzer:
                 self._comm_members.setdefault((self.run_id, comm_hash), {})[comm_rank] = global_rank
             return True
 
-        if event_type != "nccl_call" or event.get("phase") != "enter":
-            return event_type in {"process_start", "comm_destroy", "nccl_call"}
+        if event_type != "nccl_call":
+            return event_type in {"process_start", "comm_destroy"}
+
+        phase = str(event.get("phase", ""))
+        if phase == "exit":
+            return self._ingest_exit(event)
+        if phase != "enter":
+            return False
+
+        call_key = _call_key(event)
+        self._open_calls.setdefault(
+            call_key,
+            _CallState(
+                enter=event,
+                # Missing-exit age uses the monitor's receipt clock. It must not
+                # depend on wall-clock synchronization between hosts.
+                effective_seen_monotonic_s=observed_monotonic_s,
+            ),
+        )
 
         api = str(event.get("api", ""))
+        if api in {"ncclSend", "ncclRecv"}:
+            return self._ingest_p2p(
+                event,
+                observed_monotonic_s=observed_monotonic_s,
+                observed_unix_ns=observed_unix_ns,
+            )
         if api not in _COLLECTIVE_APIS:
             return True
 
@@ -204,11 +292,35 @@ class TraceAnalyzer:
             self._comm_members.setdefault((self.run_id, comm_hash), {})[comm_rank] = global_rank
         return True
 
+    def _ingest_exit(self, event: dict[str, Any]) -> bool:
+        call_key = _call_key(event)
+        self._open_calls.pop(call_key, None)
+        self._h2_suppressed_calls.discard(call_key)
+
+        result = _as_int(event.get("result"), default=0)
+        if result != 0 and not _is_nccl_in_progress(event):
+            self._error_exits.setdefault(call_key, event)
+
+        api = str(event.get("api", ""))
+        if api not in _COLLECTIVE_APIS:
+            return True
+        comm_hash = str(event.get("comm_uid_hash", ""))
+        comm_seq = _as_int(event.get("comm_seq"), default=-1)
+        comm_rank = _as_int(event.get("comm_rank"), default=-1)
+        if not comm_hash or comm_seq < 0 or comm_rank < 0:
+            return True
+        collective = self._rounds.get((self.run_id, comm_hash, comm_seq))
+        if collective is not None:
+            collective.exits.setdefault(comm_rank, event)
+        return True
+
     def scan(
         self,
         *,
         now_monotonic_s: float,
         now_unix_ns: int,
+        hardware_health: Any | None = None,
+        inspector: Any | None = None,
         trace_source_issues: dict[tuple[int, int], tuple[str, ...]] | None = None,
     ) -> list[Finding]:
         findings: list[Finding] = []
@@ -218,10 +330,28 @@ class TraceAnalyzer:
                 now_unix_ns=now_unix_ns,
                 output=findings,
             )
+        self._scan_error_exits(
+            now_unix_ns=now_unix_ns,
+            hardware_health=hardware_health,
+            inspector=inspector,
+            output=findings,
+        )
         completed_rounds: list[tuple[str, str, int]] = []
         for key, collective in list(self._rounds.items()):
             detection_phase = self._collective_detection_phase(collective)
             checkpointing = detection_phase == "checkpointing"
+            mismatch = self._detect_signature_mismatch(collective, now_unix_ns)
+            if mismatch is not None:
+                self._emit_once(("collective_signature_mismatch", *key), mismatch, findings)
+                if len(collective.enters) >= collective.expected_nranks:
+                    # Every rank entered, so the signature mismatch fully explains
+                    # this round and there is no missing-enter condition to report.
+                    self._discard_round_open_calls(collective)
+                    completed_rounds.append(key)
+                    continue
+                # A mismatch among the observed ranks does not explain ranks that
+                # never entered. Keep evaluating the incomplete round for H1.
+
             if len(collective.enters) >= collective.expected_nranks:
                 delayed = self._detect_delayed_enter(
                     collective,
@@ -229,7 +359,25 @@ class TraceAnalyzer:
                     detection_phase=detection_phase,
                 )
                 self._emit_once(("delayed_collective_enter", *key), delayed, findings)
-                completed_rounds.append(key)
+                missing_exit = self._detect_collective_missing_exit(
+                    collective,
+                    now_monotonic_s=now_monotonic_s,
+                    now_unix_ns=now_unix_ns,
+                    hardware_health=hardware_health,
+                    inspector=inspector,
+                )
+                emitted = self._emit_once(
+                    (
+                        missing_exit.hang_type if missing_exit is not None else "",
+                        *key,
+                    ),
+                    missing_exit,
+                    findings,
+                )
+                if emitted and missing_exit is not None:
+                    self._emit_hardware_hypothesis(missing_exit, findings)
+                if len(collective.exits) >= collective.expected_nranks:
+                    completed_rounds.append(key)
                 continue
 
             elapsed_s = now_monotonic_s - collective.first_seen_monotonic_s
@@ -250,7 +398,771 @@ class TraceAnalyzer:
         for key in completed_rounds:
             self._rounds.pop(key, None)
 
+        p2p_findings: list[Finding] = []
+        self._scan_p2p(
+            now_monotonic_s=now_monotonic_s,
+            now_unix_ns=now_unix_ns,
+            output=p2p_findings,
+        )
+        findings.extend(self._coalesce_missing_p2p_findings(p2p_findings))
+        self._scan_single_missing_exits(
+            now_monotonic_s=now_monotonic_s,
+            now_unix_ns=now_unix_ns,
+            hardware_health=hardware_health,
+            inspector=inspector,
+            output=findings,
+        )
         return findings
+
+    def _scan_error_exits(
+        self,
+        *,
+        now_unix_ns: int,
+        hardware_health: Any | None,
+        inspector: Any | None,
+        output: list[Finding],
+    ) -> None:
+        for call_key, event in list(self._error_exits.items()):
+            result = _as_int(event.get("result"), default=-1)
+            result_name = _result_name(event)
+            hardware = self._hardware_for_event(hardware_health, event)
+            inspector_evidence = self._inspector_for_event(inspector, event)
+            finding = Finding(
+                hang_type="nccl_error_exit",
+                run_id=self.run_id,
+                comm_uid_hash=str(event.get("comm_uid_hash", "")),
+                comm_seq=_as_int(event.get("comm_seq"), default=-1),
+                detected_at_unix_ns=now_unix_ns,
+                details={
+                    "rank": _as_int(event.get("rank"), default=-1),
+                    "pid": _as_int(event.get("pid"), default=-1),
+                    "api": event.get("api"),
+                    "call_seq": _as_int(event.get("call_seq"), default=-1),
+                    "result": result,
+                    "result_name": result_name,
+                    "error_category": _categorize_nccl_error(result, result_name),
+                    "reason": "nccl_api_returned_error",
+                    "confidence": "observed",
+                    **hardware,
+                    **inspector_evidence,
+                },
+            )
+            emitted = self._emit_once(("nccl_error_exit", *call_key), finding, output)
+            if emitted:
+                self._emit_hardware_hypothesis(finding, output)
+            self._error_exits.pop(call_key, None)
+
+    def _detect_collective_missing_exit(
+        self,
+        collective: _CollectiveRound,
+        *,
+        now_monotonic_s: float,
+        now_unix_ns: int,
+        hardware_health: Any | None,
+        inspector: Any | None,
+    ) -> Finding | None:
+        missing_ranks = sorted(set(collective.enters) - set(collective.exits))
+        if not missing_ranks:
+            return None
+
+        ages: dict[int, float] = {}
+        for comm_rank in missing_ranks:
+            event = collective.enters[comm_rank]
+            call = self._open_calls.get(_call_key(event))
+            seen_s = (
+                call.effective_seen_monotonic_s
+                if call is not None
+                else collective.first_seen_monotonic_s
+            )
+            ages[comm_rank] = max(0.0, now_monotonic_s - seen_s)
+        if min(ages.values()) < self.missing_exit_timeout_s:
+            return None
+
+        root_comm_rank = max(ages, key=ages.get)
+        root_event = collective.enters[root_comm_rank]
+        inspector_by_rank = {
+            str(comm_rank): self._inspector_for_event(inspector, collective.enters[comm_rank])
+            for comm_rank in missing_ranks
+        }
+        root_inspector = inspector_by_rank[str(root_comm_rank)]
+        hardware_by_rank = {
+            str(comm_rank): self._hardware_for_event(hardware_health, collective.enters[comm_rank])
+            for comm_rank in missing_ranks
+        }
+        health = _worst_gpu_health(
+            [
+                str(evidence.get("gpu_device_health", "not_collected"))
+                for evidence in hardware_by_rank.values()
+            ]
+        )
+        all_stuck = len(missing_ranks) >= collective.expected_nranks and not collective.exits
+        return Finding(
+            hang_type=("collective_all_ranks_stuck" if all_stuck else "collective_missing_exit"),
+            run_id=collective.run_id,
+            comm_uid_hash=collective.comm_uid_hash,
+            comm_seq=collective.comm_seq,
+            detected_at_unix_ns=now_unix_ns,
+            details={
+                "evidence": "api_enter_without_exit",
+                "api": root_event.get("api"),
+                "expected_nranks": collective.expected_nranks,
+                "entered_comm_ranks": sorted(collective.enters),
+                "exited_comm_ranks": sorted(collective.exits),
+                "missing_exit_comm_ranks": missing_ranks,
+                "stuck_scope": "all_ranks" if all_stuck else "partial_ranks",
+                "root_rank": _as_int(root_event.get("rank"), default=-1),
+                "root_comm_rank": root_comm_rank,
+                "root_api": root_event.get("api"),
+                "root_seq": _as_int(root_event.get("call_seq"), default=-1),
+                "enter_timestamp_unix_ns": _as_int(root_event.get("timestamp_unix_ns"), default=0),
+                "stuck_duration_s": ages[root_comm_rank],
+                "stuck_duration_by_comm_rank": {
+                    str(rank): age for rank, age in sorted(ages.items())
+                },
+                "last_records_by_rank": {
+                    str(rank): {
+                        "enter": _call_summary(collective.enters[rank]),
+                        "exit": (
+                            _call_summary(collective.exits[rank])
+                            if rank in collective.exits
+                            else None
+                        ),
+                    }
+                    for rank in sorted(collective.enters)
+                },
+                "process_liveness": self._process_liveness(root_event, now_monotonic_s),
+                "gpu_device_health": health,
+                "gpu_hardware_by_comm_rank": hardware_by_rank,
+                "inspector_evidence_by_comm_rank": inspector_by_rank,
+                **root_inspector,
+                "reason": "nccl_api_entered_but_did_not_return",
+                "confidence": "observed",
+                "root_cause_status": "unknown",
+            },
+        )
+
+    def _scan_single_missing_exits(
+        self,
+        *,
+        now_monotonic_s: float,
+        now_unix_ns: int,
+        hardware_health: Any | None,
+        inspector: Any | None,
+        output: list[Finding],
+    ) -> None:
+        for call_key, call in list(self._open_calls.items()):
+            event = call.enter
+            if call_key in self._h2_suppressed_calls:
+                continue
+            api = str(event.get("api", ""))
+            comm_hash = str(event.get("comm_uid_hash", ""))
+            comm_seq = _as_int(event.get("comm_seq"), default=-1)
+            if (
+                api in _COLLECTIVE_APIS
+                and comm_hash
+                and (self.run_id, comm_hash, comm_seq) in self._rounds
+            ):
+                # Collective-level priority prevents a downstream missing-exit
+                # finding from obscuring a stronger H1 or H2 fact.
+                continue
+            age_s = now_monotonic_s - call.effective_seen_monotonic_s
+            if age_s < self.missing_exit_timeout_s:
+                continue
+            hardware = self._hardware_for_event(hardware_health, event)
+            inspector_evidence = self._inspector_for_event(inspector, event)
+            finding = Finding(
+                hang_type="nccl_missing_exit",
+                run_id=self.run_id,
+                comm_uid_hash=comm_hash,
+                comm_seq=comm_seq,
+                detected_at_unix_ns=now_unix_ns,
+                details={
+                    "evidence": "api_enter_without_exit",
+                    "rank": _as_int(event.get("rank"), default=-1),
+                    "pid": _as_int(event.get("pid"), default=-1),
+                    "api": api,
+                    "call_seq": _as_int(event.get("call_seq"), default=-1),
+                    "phase": event.get("phase"),
+                    "enter_timestamp_unix_ns": _as_int(event.get("timestamp_unix_ns"), default=0),
+                    "stuck_duration_s": max(0.0, age_s),
+                    "last_record": _call_summary(event),
+                    "process_liveness": self._process_liveness(event, now_monotonic_s),
+                    "reason": "nccl_api_entered_but_did_not_return",
+                    "confidence": "observed",
+                    "root_cause_status": "unknown",
+                    **hardware,
+                    **inspector_evidence,
+                },
+            )
+            emitted = self._emit_once(("nccl_missing_exit", *call_key), finding, output)
+            if emitted:
+                self._emit_hardware_hypothesis(finding, output)
+
+    def _hardware_for_event(
+        self, hardware_health: Any | None, event: dict[str, Any]
+    ) -> dict[str, Any]:
+        if hardware_health is None:
+            return {"gpu_device_health": "not_collected"}
+        rank = _as_int(event.get("rank"), default=-1)
+        heartbeat = self._heartbeats.get(rank)
+        rank_event = dict(event)
+        if heartbeat is not None:
+            rank_event.update(heartbeat.event)
+            rank_event.setdefault("hostname", event.get("hostname"))
+            rank_event.setdefault("local_rank", event.get("local_rank"))
+        try:
+            evidence = hardware_health.for_rank(rank_event)
+        except (AttributeError, TypeError, ValueError):
+            return {"gpu_device_health": "unavailable"}
+        return (
+            dict(evidence) if isinstance(evidence, dict) else {"gpu_device_health": "unavailable"}
+        )
+
+    def _inspector_for_event(self, inspector: Any | None, event: dict[str, Any]) -> dict[str, Any]:
+        if inspector is None:
+            return {
+                "inspector_correlation": "not_collected",
+                "inspector_kernel_status": "not_collected",
+                "kernel_execution_status": "unknown",
+            }
+        try:
+            evidence = inspector.for_call(event)
+        except (AttributeError, TypeError, ValueError):
+            return {
+                "inspector_correlation": "none",
+                "inspector_kernel_status": "unknown",
+                "kernel_execution_status": "unknown",
+            }
+        return (
+            dict(evidence)
+            if isinstance(evidence, dict)
+            else {
+                "inspector_correlation": "none",
+                "inspector_kernel_status": "unknown",
+                "kernel_execution_status": "unknown",
+            }
+        )
+
+    def _process_liveness(self, event: dict[str, Any], now_monotonic_s: float) -> str:
+        rank = _as_int(event.get("rank"), default=-1)
+        heartbeat = self._heartbeats.get(rank)
+        if heartbeat is None:
+            return "unknown"
+        event_pid = _as_int(event.get("pid"), default=-1)
+        heartbeat_pid = _as_int(heartbeat.event.get("pid"), default=-2)
+        if event_pid >= 0 and event_pid != heartbeat_pid:
+            return "unknown"
+        age_s = now_monotonic_s - heartbeat.effective_seen_monotonic_s
+        return "alive" if age_s <= self.heartbeat_timeout_s else "stale"
+
+    def _emit_hardware_hypothesis(self, source: Finding, output: list[Finding]) -> None:
+        health = str(source.details.get("gpu_device_health", "not_collected"))
+        if health not in {"warning", "unhealthy"}:
+            return
+        rank = _as_int(source.details.get("rank"), default=-1)
+        if rank < 0:
+            rank = _as_int(source.details.get("root_rank"), default=-1)
+        finding = Finding(
+            hang_type="hardware_suspected",
+            run_id=source.run_id,
+            comm_uid_hash=source.comm_uid_hash,
+            comm_seq=source.comm_seq,
+            detected_at_unix_ns=source.detected_at_unix_ns,
+            details={
+                "source_hang_type": source.hang_type,
+                "rank": rank,
+                "gpu_device_health": health,
+                "gpu_hardware": source.details.get("gpu_hardware"),
+                "gpu_hardware_by_comm_rank": source.details.get("gpu_hardware_by_comm_rank"),
+                "reason": "nccl_anomaly_with_correlated_gpu_health_evidence",
+                "evidence_strength": "supporting",
+                "confidence": "medium",
+                "root_cause_status": "suspected",
+            },
+        )
+        self._emit_once(
+            (
+                "hardware_suspected",
+                source.hang_type,
+                source.comm_uid_hash,
+                source.comm_seq,
+                rank,
+            ),
+            finding,
+            output,
+        )
+
+    def _discard_round_open_calls(self, collective: _CollectiveRound) -> None:
+        for event in collective.enters.values():
+            self._open_calls.pop(_call_key(event), None)
+
+    def _ingest_p2p(
+        self,
+        event: dict[str, Any],
+        *,
+        observed_monotonic_s: float,
+        observed_unix_ns: int,
+    ) -> bool:
+        comm_hash = str(event.get("comm_uid_hash", ""))
+        comm_rank = _as_int(event.get("comm_rank"), default=-1)
+        peer = _as_int(event.get("peer"), default=-1)
+        if not comm_hash or comm_rank < 0 or peer < 0:
+            return False
+
+        event_id = _p2p_event_id(event)
+        if event_id in self._seen_p2p_ids:
+            return True
+        self._seen_p2p_ids.add(event_id)
+
+        api = str(event.get("api", ""))
+        src_rank, dst_rank = (comm_rank, peer) if api == "ncclSend" else (peer, comm_rank)
+        key = (self.run_id, comm_hash, src_rank, dst_rank)
+        timestamp_ns = _as_int(event.get("timestamp_unix_ns"), default=observed_unix_ns)
+        call = _P2PCall(
+            event=event,
+            effective_seen_monotonic_s=_effective_seen_monotonic(
+                timestamp_ns=timestamp_ns,
+                observed_monotonic_s=observed_monotonic_s,
+                observed_unix_ns=observed_unix_ns,
+            ),
+        )
+        direction = self._p2p_calls.setdefault(key, _P2PDirection())
+        self._add_p2p_call(direction, call)
+
+        opposite_api = "ncclRecv" if api == "ncclSend" else "ncclSend"
+        exact_candidates = self._p2p_candidates(
+            direction,
+            event,
+            expected_api=opposite_api,
+            require_same_signature=True,
+        )
+        # Resolve only a unique exact counterpart. Multiple candidates remain for the
+        # timeout path, which reports ambiguity instead of inventing an ordering.
+        if len(exact_candidates) == 1:
+            candidate = exact_candidates[0]
+            reverse_candidates = self._p2p_candidates(
+                direction,
+                candidate.event,
+                expected_api=api,
+                require_same_signature=True,
+            )
+            if len(reverse_candidates) == 1:
+                self._resolve_p2p_calls(key, call, candidate)
+        return True
+
+    def _scan_p2p(
+        self,
+        *,
+        now_monotonic_s: float,
+        now_unix_ns: int,
+        output: list[Finding],
+    ) -> None:
+        directions = sorted(
+            self._p2p_calls.items(),
+            key=lambda item: min(
+                (call.effective_seen_monotonic_s for call in item[1].calls.values()),
+                default=now_monotonic_s,
+            ),
+        )
+        for key, direction in directions:
+            for call in list(direction.calls.values()):
+                event = call.event
+                event_id = _p2p_event_id(event)
+                if event_id not in direction.calls:
+                    continue
+                age_s = now_monotonic_s - call.effective_seen_monotonic_s
+                if age_s < self.p2p_timeout_s:
+                    continue
+
+                api = str(event.get("api", ""))
+                opposite_api = "ncclRecv" if api == "ncclSend" else "ncclSend"
+                candidates = self._p2p_candidates(
+                    direction,
+                    event,
+                    expected_api=opposite_api,
+                    require_same_signature=False,
+                )
+                exact_candidates = self._p2p_candidates(
+                    direction,
+                    event,
+                    expected_api=opposite_api,
+                    require_same_signature=True,
+                )
+                reverse_exact_candidates: list[_P2PCall] = []
+
+                if len(exact_candidates) == 1:
+                    reverse_exact_candidates = self._p2p_candidates(
+                        direction,
+                        exact_candidates[0].event,
+                        expected_api=api,
+                        require_same_signature=True,
+                    )
+                    if len(reverse_exact_candidates) == 1:
+                        self._resolve_p2p_calls(key, call, exact_candidates[0])
+                        continue
+
+                src_rank, dst_rank = key[2], key[3]
+                if not candidates:
+                    retain_until = self._reported_missing_p2p_until.get(event_id)
+                    if retain_until is not None:
+                        if now_monotonic_s < retain_until:
+                            continue
+                        self._resolve_p2p_calls(key, call)
+                        continue
+
+                    finding = Finding(
+                        hang_type="p2p_missing_counterpart",
+                        run_id=self.run_id,
+                        comm_uid_hash=key[1],
+                        comm_seq=_as_int(event.get("comm_seq"), default=-1),
+                        detected_at_unix_ns=now_unix_ns,
+                        details={
+                            "observed_api": api,
+                            "expected_api": opposite_api,
+                            "src_comm_rank": src_rank,
+                            "dst_comm_rank": dst_rank,
+                            "count": _as_int(event.get("count"), default=-1),
+                            "datatype": _as_int(event.get("datatype"), default=-1),
+                            "local_group_id": _as_int(event.get("group_id"), default=0),
+                            "local_group_op_index": _as_int(event.get("group_op_index"), default=0),
+                            "local_p2p_op_index": _as_int(event.get("p2p_op_index"), default=-1),
+                            "_event_timestamp_unix_ns": _as_int(
+                                event.get("timestamp_unix_ns"), default=0
+                            ),
+                            "waited_s": max(0.0, age_s),
+                            "reason": "counterpart_not_observed_in_match_window",
+                            "clock_assumption": "hosts have synchronized wall clocks",
+                            "confidence": "suspected",
+                        },
+                    )
+                    self._emit_once(("p2p_missing_counterpart", event_id), finding, output)
+                    self._h2_suppressed_calls.add(_call_key(event))
+                    # Keep the reported call for one bounded grace period. A peer's
+                    # trace file may be polled later even though the counterpart was
+                    # issued within the matching window.
+                    self._reported_missing_p2p_until[event_id] = (
+                        now_monotonic_s + self.p2p_timeout_s
+                    )
+                    continue
+
+                reverse_candidates: list[_P2PCall] = []
+                if len(candidates) == 1:
+                    reverse_candidates = self._p2p_candidates(
+                        direction,
+                        candidates[0].event,
+                        expected_api=api,
+                        require_same_signature=False,
+                    )
+                if len(candidates) == 1 and not exact_candidates and len(reverse_candidates) == 1:
+                    candidate = candidates[0]
+                    send_event, recv_event = (
+                        (event, candidate.event) if api == "ncclSend" else (candidate.event, event)
+                    )
+                    finding = Finding(
+                        hang_type="p2p_call_mismatch",
+                        run_id=self.run_id,
+                        comm_uid_hash=key[1],
+                        comm_seq=_as_int(send_event.get("comm_seq"), default=-1),
+                        detected_at_unix_ns=now_unix_ns,
+                        details={
+                            "mismatch_type": "count_or_datatype_mismatch",
+                            "src_comm_rank": src_rank,
+                            "dst_comm_rank": dst_rank,
+                            "send": _p2p_summary(send_event),
+                            "recv": _p2p_summary(recv_event),
+                            "clock_assumption": "hosts have synchronized wall clocks",
+                            "confidence": "confirmed",
+                        },
+                    )
+                    pair_ids = tuple(
+                        sorted(
+                            (event_id, _p2p_event_id(candidate.event)),
+                            key=repr,
+                        )
+                    )
+                    self._emit_once(("p2p_call_mismatch", *pair_ids), finding, output)
+                    self._h2_suppressed_calls.update((_call_key(event), _call_key(candidate.event)))
+                    self._resolve_p2p_calls(key, call, candidate)
+                    continue
+
+                ambiguous_by_id = {
+                    _p2p_event_id(item.event): item
+                    for item in [
+                        call,
+                        *candidates,
+                        *reverse_candidates,
+                        *reverse_exact_candidates,
+                    ]
+                }
+                ambiguous_calls = list(ambiguous_by_id.values())
+                ambiguous_ids = tuple(
+                    sorted((_p2p_event_id(item.event) for item in ambiguous_calls), key=repr)
+                )
+                finding = Finding(
+                    hang_type="ambiguous_p2p_match",
+                    run_id=self.run_id,
+                    comm_uid_hash=key[1],
+                    comm_seq=_as_int(event.get("comm_seq"), default=-1),
+                    detected_at_unix_ns=now_unix_ns,
+                    details={
+                        "src_comm_rank": src_rank,
+                        "dst_comm_rank": dst_rank,
+                        "candidate_calls": [_p2p_summary(item.event) for item in ambiguous_calls],
+                        "reason": "multiple_time_window_candidates",
+                        "clock_assumption": "hosts have synchronized wall clocks",
+                        "confidence": "unknown",
+                    },
+                )
+                self._emit_once(("ambiguous_p2p_match", *ambiguous_ids), finding, output)
+                self._resolve_p2p_calls(key, *ambiguous_calls)
+
+            if not direction.calls:
+                self._p2p_calls.pop(key, None)
+
+        # Keep resolved IDs until the next scan so a replayed record from the same
+        # polling batch remains deduplicated, without retaining its call payload in
+        # the candidate indexes.
+        self._seen_p2p_ids.difference_update(self._resolved_p2p_ids)
+        self._resolved_p2p_ids.clear()
+
+    @staticmethod
+    def _coalesce_missing_p2p_findings(findings: list[Finding]) -> list[Finding]:
+        """Combine a burst of missing calls on one P2P link into one finding."""
+        grouped: dict[tuple[str, str, int, int], list[Finding]] = {}
+        output: list[Finding] = []
+
+        for finding in findings:
+            if finding.hang_type != "p2p_missing_counterpart":
+                output.append(finding)
+                continue
+            src_rank = _as_int(finding.details.get("src_comm_rank"), default=-1)
+            dst_rank = _as_int(finding.details.get("dst_comm_rank"), default=-1)
+            low_rank, high_rank = sorted((src_rank, dst_rank))
+            key = (finding.run_id, finding.comm_uid_hash, low_rank, high_rank)
+            grouped.setdefault(key, []).append(finding)
+
+        coalesced: list[tuple[int, Finding]] = []
+        for group in grouped.values():
+            primary = min(
+                group,
+                key=lambda finding: (
+                    _as_int(
+                        finding.details.get("_event_timestamp_unix_ns"),
+                        default=0,
+                    ),
+                    finding.comm_seq,
+                ),
+            )
+            details = dict(primary.details)
+            primary_timestamp_ns = _as_int(
+                details.pop("_event_timestamp_unix_ns", None),
+                default=0,
+            )
+
+            if len(group) > 1:
+                comm_seqs = sorted(finding.comm_seq for finding in group)
+                operation_indexes = sorted(
+                    index
+                    for finding in group
+                    if (
+                        index := _as_int(
+                            finding.details.get("local_p2p_op_index"),
+                            default=-1,
+                        )
+                    )
+                    >= 0
+                )
+                directions = sorted(
+                    {
+                        (
+                            _as_int(finding.details.get("src_comm_rank"), default=-1),
+                            _as_int(finding.details.get("dst_comm_rank"), default=-1),
+                            str(finding.details.get("observed_api", "")),
+                        )
+                        for finding in group
+                    }
+                )
+                details.update(
+                    {
+                        "aggregated_missing_call_count": len(group),
+                        "comm_seq_range": [comm_seqs[0], comm_seqs[-1]],
+                        "affected_directions": [
+                            {
+                                "src_comm_rank": src_rank,
+                                "dst_comm_rank": dst_rank,
+                                "observed_api": api,
+                            }
+                            for src_rank, dst_rank, api in directions
+                        ],
+                    }
+                )
+                if operation_indexes:
+                    details["local_p2p_op_index_range"] = [
+                        operation_indexes[0],
+                        operation_indexes[-1],
+                    ]
+
+            coalesced.append(
+                (
+                    primary_timestamp_ns,
+                    Finding(
+                        hang_type=primary.hang_type,
+                        run_id=primary.run_id,
+                        comm_uid_hash=primary.comm_uid_hash,
+                        comm_seq=primary.comm_seq,
+                        detected_at_unix_ns=primary.detected_at_unix_ns,
+                        details=details,
+                    ),
+                )
+            )
+
+        output.extend(finding for _, finding in sorted(coalesced, key=lambda item: item[0]))
+        return output
+
+    def _add_p2p_call(self, direction: _P2PDirection, call: _P2PCall) -> None:
+        event = call.event
+        event_id = _p2p_event_id(event)
+        direction.calls[event_id] = call
+
+        api = str(event.get("api", ""))
+        operation_index = _as_int(event.get("p2p_op_index"), default=-1)
+        if operation_index >= 0:
+            direction.by_operation.setdefault((api, operation_index), set()).add(event_id)
+
+        bucket = self._p2p_time_bucket(event)
+        if bucket is not None:
+            direction.by_time_bucket.setdefault((api, bucket), set()).add(event_id)
+
+    def _resolve_p2p_calls(
+        self,
+        key: tuple[str, str, int, int],
+        *calls: _P2PCall,
+    ) -> None:
+        direction = self._p2p_calls.get(key)
+        if direction is None:
+            return
+        for call in calls:
+            event = call.event
+            event_id = _p2p_event_id(event)
+            if direction.calls.pop(event_id, None) is None:
+                continue
+            self._reported_missing_p2p_until.pop(event_id, None)
+            self._resolved_p2p_ids.add(event_id)
+
+            api = str(event.get("api", ""))
+            operation_index = _as_int(event.get("p2p_op_index"), default=-1)
+            if operation_index >= 0:
+                self._discard_p2p_index(
+                    direction.by_operation,
+                    (api, operation_index),
+                    event_id,
+                )
+
+            bucket = self._p2p_time_bucket(event)
+            if bucket is not None:
+                self._discard_p2p_index(
+                    direction.by_time_bucket,
+                    (api, bucket),
+                    event_id,
+                )
+
+        if not direction.calls:
+            self._p2p_calls.pop(key, None)
+
+    @staticmethod
+    def _discard_p2p_index(
+        index: dict[tuple[str, int], set[tuple[Any, ...]]],
+        key: tuple[str, int],
+        event_id: tuple[Any, ...],
+    ) -> None:
+        event_ids = index.get(key)
+        if event_ids is None:
+            return
+        event_ids.discard(event_id)
+        if not event_ids:
+            index.pop(key, None)
+
+    def _p2p_time_bucket(self, event: dict[str, Any]) -> int | None:
+        timestamp_ns = _as_int(event.get("timestamp_unix_ns"), default=0)
+        if timestamp_ns <= 0:
+            return None
+        bucket_width_ns = max(1, int(self.p2p_match_window_s * 1_000_000_000))
+        return timestamp_ns // bucket_width_ns
+
+    def _p2p_candidates(
+        self,
+        direction: _P2PDirection,
+        event: dict[str, Any],
+        *,
+        expected_api: str,
+        require_same_signature: bool,
+    ) -> list[_P2PCall]:
+        operation_index = _as_int(event.get("p2p_op_index"), default=-1)
+        if operation_index >= 0:
+            indexed_event_ids = direction.by_operation.get((expected_api, operation_index), set())
+            indexed_candidates = self._p2p_calls_from_ids(
+                direction,
+                indexed_event_ids,
+                event,
+                require_same_signature=require_same_signature,
+            )
+            if indexed_candidates or event.get("p2p_op_index_scope") == "peer_direction":
+                # New probe events use an authoritative per-peer/direction index.
+                # An empty exact-signature result must reach the mismatch or missing
+                # path rather than being replaced by a nearby operation.
+                return indexed_candidates
+
+        # Older traces use a communicator-wide P2P index, which can differ between
+        # peers, and partial traces may not have a usable index. Search only the
+        # neighboring time buckets instead of rescanning the full direction history.
+        bucket = self._p2p_time_bucket(event)
+        if bucket is None:
+            return []
+        event_ids: set[tuple[Any, ...]] = set()
+        for candidate_bucket in (bucket - 1, bucket, bucket + 1):
+            event_ids.update(direction.by_time_bucket.get((expected_api, candidate_bucket), set()))
+        candidates = self._p2p_calls_from_ids(
+            direction,
+            event_ids,
+            event,
+            require_same_signature=require_same_signature,
+        )
+
+        # Preserve the old-trace sequence hint when it happens to align. New probe
+        # events normally return from the direct operation-index lookup above.
+        if operation_index >= 0:
+            indexed_candidates = [
+                candidate
+                for candidate in candidates
+                if _as_int(candidate.event.get("p2p_op_index"), default=-2) == operation_index
+            ]
+            if indexed_candidates:
+                return indexed_candidates
+        return candidates
+
+    def _p2p_calls_from_ids(
+        self,
+        direction: _P2PDirection,
+        event_ids: set[tuple[Any, ...]],
+        event: dict[str, Any],
+        *,
+        require_same_signature: bool,
+    ) -> list[_P2PCall]:
+        candidates: list[_P2PCall] = []
+        for event_id in sorted(event_ids, key=repr):
+            candidate = direction.calls.get(event_id)
+            if candidate is None:
+                continue
+            if require_same_signature and _p2p_signature(candidate.event) != _p2p_signature(event):
+                continue
+            if not _within_p2p_window(
+                candidate.event,
+                event,
+                window_s=self.p2p_match_window_s,
+            ):
+                continue
+            candidates.append(candidate)
+        return candidates
 
     def _scan_heartbeats(
         self,
@@ -308,6 +1220,65 @@ class TraceAnalyzer:
                 },
             )
             self._emit_once(("rank_heartbeat_timeout", rank, pid, "subsequent"), finding, output)
+
+    def _detect_signature_mismatch(
+        self, collective: _CollectiveRound, now_unix_ns: int
+    ) -> Finding | None:
+        if len(collective.enters) < 2:
+            return None
+
+        by_api: dict[str, list[int]] = {}
+        for comm_rank, event in collective.enters.items():
+            by_api.setdefault(str(event.get("api", "")), []).append(comm_rank)
+        if len(by_api) > 1:
+            return Finding(
+                hang_type="collective_signature_mismatch",
+                run_id=collective.run_id,
+                comm_uid_hash=collective.comm_uid_hash,
+                comm_seq=collective.comm_seq,
+                detected_at_unix_ns=now_unix_ns,
+                details={
+                    "mismatch_type": "api_mismatch",
+                    "api_by_comm_rank": {
+                        str(rank): str(event.get("api", ""))
+                        for rank, event in sorted(collective.enters.items())
+                    },
+                    "entered_comm_ranks": sorted(collective.enters),
+                    "expected_nranks": collective.expected_nranks,
+                    "confidence": "confirmed",
+                },
+            )
+
+        signatures: dict[tuple[Any, ...], list[int]] = {}
+        for comm_rank, event in collective.enters.items():
+            signatures.setdefault(_collective_signature(event), []).append(comm_rank)
+        if len(signatures) <= 1:
+            return None
+
+        api = next(iter(by_api))
+        roots = {_as_int(event.get("root"), default=-1) for event in collective.enters.values()}
+        mismatch_type = (
+            "root_mismatch"
+            if api in {"ncclBroadcast", "ncclReduce"} and len(roots) > 1
+            else "parameter_mismatch"
+        )
+        return Finding(
+            hang_type="collective_signature_mismatch",
+            run_id=collective.run_id,
+            comm_uid_hash=collective.comm_uid_hash,
+            comm_seq=collective.comm_seq,
+            detected_at_unix_ns=now_unix_ns,
+            details={
+                "mismatch_type": mismatch_type,
+                "signature_by_comm_rank": {
+                    str(rank): _signature_dict(event)
+                    for rank, event in sorted(collective.enters.items())
+                },
+                "entered_comm_ranks": sorted(collective.enters),
+                "expected_nranks": collective.expected_nranks,
+                "confidence": "confirmed",
+            },
+        )
 
     def _detect_delayed_enter(
         self,
@@ -565,6 +1536,88 @@ class TraceAnalyzer:
         return True
 
 
+def _call_key(event: dict[str, Any]) -> tuple[int, int, int]:
+    return (
+        _as_int(event.get("rank"), default=-1),
+        _as_int(event.get("pid"), default=-1),
+        _as_int(event.get("call_seq"), default=-1),
+    )
+
+
+def _result_name(event: dict[str, Any]) -> str:
+    value = str(event.get("result_name") or "")
+    if value:
+        return value
+    return {
+        0: "ncclSuccess",
+        1: "ncclUnhandledCudaError",
+        2: "ncclSystemError",
+        3: "ncclInternalError",
+        4: "ncclInvalidArgument",
+        5: "ncclInvalidUsage",
+        6: "ncclRemoteError",
+        7: "ncclInProgress",
+    }.get(_as_int(event.get("result"), default=-1), "ncclUnknownError")
+
+
+def _is_nccl_in_progress(event: dict[str, Any]) -> bool:
+    result = _as_int(event.get("result"), default=0)
+    normalized = "".join(
+        character for character in _result_name(event).lower() if character.isalnum()
+    )
+    return result == _NCCL_IN_PROGRESS_RESULT or normalized == "ncclinprogress"
+
+
+def _categorize_nccl_error(result: int, result_name: str) -> str:
+    normalized = "".join(character for character in result_name.lower() if character.isalnum())
+    by_name = {
+        "ncclunhandledcudaerror": "cuda_error",
+        "ncclsystemerror": "system_or_rdma_error",
+        "ncclinternalerror": "nccl_internal_error",
+        "ncclinvalidargument": "invalid_argument",
+        "ncclinvalidusage": "invalid_usage",
+        "ncclremoteerror": "remote_error",
+        "ncclinprogress": "async_in_progress",
+    }
+    if normalized in by_name:
+        return by_name[normalized]
+    return {
+        1: "cuda_error",
+        2: "system_or_rdma_error",
+        3: "nccl_internal_error",
+        4: "invalid_argument",
+        5: "invalid_usage",
+        6: "remote_error",
+        7: "async_in_progress",
+    }.get(result, "unknown_error")
+
+
+def _call_summary(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "rank": _as_int(event.get("rank"), default=-1),
+        "pid": _as_int(event.get("pid"), default=-1),
+        "comm_rank": _as_int(event.get("comm_rank"), default=-1),
+        "call_seq": _as_int(event.get("call_seq"), default=-1),
+        "api": event.get("api"),
+        "phase": event.get("phase"),
+        "timestamp_unix_ns": _as_int(event.get("timestamp_unix_ns"), default=0),
+        "result": _as_int(event.get("result"), default=0),
+        "result_name": _result_name(event) if event.get("phase") == "exit" else None,
+    }
+
+
+def _worst_gpu_health(statuses: list[str]) -> str:
+    priority = {
+        "not_collected": 0,
+        "healthy": 1,
+        "unavailable": 2,
+        "stale": 3,
+        "warning": 4,
+        "unhealthy": 5,
+    }
+    return max(statuses, key=lambda item: priority.get(item, -1), default="not_collected")
+
+
 def _as_int(value: Any, *, default: int) -> int:
     try:
         return int(value)
@@ -579,3 +1632,71 @@ def _effective_seen_monotonic(
     # modest inter-node clock skew cannot make a heartbeat immortal.
     age_s = max(0.0, (observed_unix_ns - timestamp_ns) / 1_000_000_000)
     return observed_monotonic_s - age_s
+
+
+def _p2p_event_id(event: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        _as_int(event.get("rank"), default=-1),
+        _as_int(event.get("pid"), default=-1),
+        _as_int(event.get("call_seq"), default=-1),
+        str(event.get("api", "")),
+        _as_int(event.get("timestamp_unix_ns"), default=0),
+    )
+
+
+def _p2p_signature(event: dict[str, Any]) -> tuple[int, int]:
+    return (
+        _as_int(event.get("count"), default=-1),
+        _as_int(event.get("datatype"), default=-1),
+    )
+
+
+def _within_p2p_window(first: dict[str, Any], second: dict[str, Any], *, window_s: float) -> bool:
+    first_ns = _as_int(first.get("timestamp_unix_ns"), default=0)
+    second_ns = _as_int(second.get("timestamp_unix_ns"), default=0)
+    if first_ns <= 0 or second_ns <= 0:
+        return False
+    return abs(first_ns - second_ns) <= int(window_s * 1_000_000_000)
+
+
+def _p2p_summary(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "rank": _as_int(event.get("rank"), default=-1),
+        "comm_rank": _as_int(event.get("comm_rank"), default=-1),
+        "api": str(event.get("api", "")),
+        "peer": _as_int(event.get("peer"), default=-1),
+        "count": _as_int(event.get("count"), default=-1),
+        "datatype": _as_int(event.get("datatype"), default=-1),
+        "timestamp_unix_ns": _as_int(event.get("timestamp_unix_ns"), default=0),
+        "local_group_id": _as_int(event.get("group_id"), default=0),
+        "local_group_op_index": _as_int(event.get("group_op_index"), default=0),
+        "local_p2p_op_index": _as_int(event.get("p2p_op_index"), default=-1),
+    }
+
+
+def _collective_signature(event: dict[str, Any]) -> tuple[Any, ...]:
+    api = str(event.get("api", ""))
+    root = _as_int(event.get("root"), default=-1) if api in {"ncclBroadcast", "ncclReduce"} else -1
+    op = (
+        _as_int(event.get("op"), default=-1)
+        if api in {"ncclAllReduce", "ncclReduceScatter", "ncclReduce"}
+        else -1
+    )
+    return (
+        api,
+        _as_int(event.get("count"), default=-1),
+        _as_int(event.get("datatype"), default=-1),
+        op,
+        root,
+    )
+
+
+def _signature_dict(event: dict[str, Any]) -> dict[str, Any]:
+    api, count, datatype, op, root = _collective_signature(event)
+    return {
+        "api": api,
+        "count": count,
+        "datatype": datatype,
+        "op": op,
+        "root": root,
+    }

@@ -176,6 +176,12 @@ def _get_runner_cmd_train(
     return runner_cmd
 
 
+def _host_process_count(resource_info, runner_config, envs):
+    visible = next((v for k, v in envs.items() if k.endswith("_VISIBLE_DEVICES")), None)
+    count = len(visible.split(",")) if isinstance(visible, str) else None
+    return get_nproc_per_node(resource_info["slots"], runner_config.get("nproc_per_node"), count)
+
+
 def run_node(
     func,
     node_rank,
@@ -192,15 +198,7 @@ def run_node(
     enable_monitoring,
 ):
     cur_envs = update_nodes_envs(user_envs, host, resource_info)
-    # Get the number of visible devices from the environment variable, e.g. CUDA_VISIBLE_DEVICES, MLU_VISIBLE_DEVICES
-    # visible_devices = cur_envs.get("CUDA_VISIBLE_DEVICES", None)
-    visible_devices = next((v for k, v in cur_envs.items() if k.endswith("_VISIBLE_DEVICES")), None)
-    if visible_devices is not None and isinstance(visible_devices, str):
-        visible_devices = visible_devices.split(",")
-        num_visible_devices = len(visible_devices)
-    nproc_from_hostfile = resource_info["slots"]
-    nproc_from_args = runner_config.get("nproc_per_node", None)
-    nproc_per_node = get_nproc_per_node(nproc_from_hostfile, nproc_from_args, num_visible_devices)
+    nproc_per_node = _host_process_count(resource_info, runner_config, cur_envs)
     master_addr = runner_config.get("master_addr", available_ip)
     master_port = runner_config.get("master_port", available_port)
     func(
@@ -342,6 +340,16 @@ class SshLauncher(LauncherBase):
             logging_config = self.config.system.logging
         # todo: unify logging configs of all tasks
         if self.task_type == "train":
+            trace = getattr(self.backend, "trace_config", None)
+            if trace and trace.retention_window_bytes:
+                from dataclasses import replace
+
+                self.backend.trace_config = replace(
+                    trace,
+                    expected_nodes=nnodes,
+                    local_processes=nproc_per_node,
+                    peer_hosts=tuple(self.resources)[:nnodes] if self.resources else ("localhost",),
+                )
             host_run_script_file = self.backend.generate_run_script(
                 self.config,
                 host,
@@ -472,6 +480,19 @@ class SshLauncher(LauncherBase):
                     return None
                 available_port = get_free_port()
                 if self.task_type == "train":
+                    trace = getattr(self.backend, "trace_config", None)
+                    if trace and trace.retention_window_bytes:
+                        from dataclasses import replace
+
+                        counts = tuple(
+                            _host_process_count(
+                                resource,
+                                runner_config,
+                                update_nodes_envs(self.user_envs, host, resource),
+                            )
+                            for host, resource in list(self.resources.items())[:nnodes]
+                        )
+                        self.backend.trace_config = replace(trace, processes_per_node=counts)
                     num_processes = min(nnodes, _MAX_CPU_COUNT)
                     with multiprocessing.Pool(processes=num_processes) as pool:
                         tasks = []
