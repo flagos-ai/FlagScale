@@ -13,14 +13,14 @@
 # limitations under the License.
 
 # The Ascend runtime supplies torch, torch-npu and torchvision as a matched set.
-# Reuse the following packages from the TE-FL image when available.
+# Reuse the following packages from FlagOS Runtime when available.
 numpy
 scipy
 requests
 pyyaml
 
-# Common FlagScale dependencies. The image-specific profile selects a W&B
-# release compatible with the CANN profiler's OpenTelemetry requirements.
+# Common FlagScale dependencies. The image build resolves W&B together with
+# the CANN profiler's OpenTelemetry requirements.
 hydra-core==1.3.2
 wandb
 pandas==2.2.3
@@ -39,7 +39,7 @@ draccus==0.11.5
 einops
 epath==0.7
 flask_cors==6.0.2
-# The TE/CANN 9.0 image selects 0.28.0 to retain the runtime's psutil.
+# The image build constrains psutil to the version supplied by Runtime.
 multi-storage-client>=0.28.0,<=0.42.0
 qwen_vl_utils==0.0.14
 webdataset==1.0.2

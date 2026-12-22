@@ -13,140 +13,88 @@
 # limitations under the License.
 
 # Build from the repository root with --target dev or --target test.
-ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-dev/transformer-engine-fl:v2.17.0-ascend-ci-202612101150@sha256:2fde9aa1103a82b427c4844789d6dbce4bf8c84cf0c2065baccd31cfd568c983
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c@sha256:31c1774baa9cf98c6ae3838d587cb3d0d7e1a1811f56c488716c845db1305018
 ARG BUILD_BASE_IMAGE=${BASE_IMAGE}
-ARG PKG_MGR=pip
-ARG FLAGSCALE_HOME=/opt/flagscale
-ARG FLAGSCALE_TE_REPO=https://github.com/flagos-ai/TransformerEngine-FL.git
-ARG FLAGSCALE_TE_REF=main
-ARG FLAGSCALE_MEGATRON_REPO=https://github.com/flagos-ai/Megatron-LM-FL.git
-ARG FLAGSCALE_MEGATRON_REF=main
-ARG FLAGSCALE_ALLOW_PYTHON311=false
+ARG NPU_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-ascend/packages/transformer-engine-npu/2.13.0/transformer_engine_npu-2.13.0-py3-none-any.whl#sha256=37e163ecaf7a1f23d6fda0e1f1fbc0c4564ea0476ecc21e7496e092c2a54e9c2
 
 # ---------- base stage ----------
 FROM ${BUILD_BASE_IMAGE} AS base
 
+# Bash loads the Runtime's CANN environment and default FlagTree compiler.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-ARG PKG_MGR
-ARG FLAGSCALE_HOME
-ARG FLAGSCALE_TE_REPO
-ARG FLAGSCALE_TE_REF
-ARG FLAGSCALE_MEGATRON_REPO
-ARG FLAGSCALE_MEGATRON_REF
-ARG FLAGSCALE_ALLOW_PYTHON311
-
-LABEL io.flagscale.transformer-engine-fl.revision=${FLAGSCALE_TE_REF} \
-      io.flagscale.megatron-lm-fl.revision=${FLAGSCALE_MEGATRON_REF}
-
-# Use the TE runtime virtual environment for both direct commands and Bash profiles.
-ENV FLAGSCALE_HOME=${FLAGSCALE_HOME} \
-    FLAGSCALE_DEPS=${FLAGSCALE_HOME}/deps \
-    FLAGSCALE_DOWNLOADS=${FLAGSCALE_HOME}/downloads \
-    FLAGSCALE_TE_REPO=${FLAGSCALE_TE_REPO} \
-    FLAGSCALE_TE_REF=${FLAGSCALE_TE_REF} \
-    FLAGSCALE_MEGATRON_REPO=${FLAGSCALE_MEGATRON_REPO} \
-    FLAGSCALE_MEGATRON_REF=${FLAGSCALE_MEGATRON_REF} \
-    FS_PLATFORM=npu \
+ENV FS_PLATFORM=npu \
     TE_FL_SKIP_CUDA=1 \
     NVTE_FRAMEWORK=pytorch \
-    UV_HTTP_TIMEOUT=500 \
-    UV_PROJECT_ENVIRONMENT="${VIRTUAL_ENV:-/flagos}" \
-    PATH="${VIRTUAL_ENV:-/flagos}/bin:/root/.local/bin:${PATH}"
+    TE_FL_PREFER=flagos \
+    TE_FL_REQUIRE_NPU_VENDOR=1 \
+    UV_PROJECT_ENVIRONMENT=/flagos \
+    PATH="/flagos/bin:/root/.local/bin:${PATH}"
 
-COPY tools/install /workspace/tools/install
-COPY requirements /workspace/requirements
-# Keep caller search paths across the TE base's vendor profile initialization.
+# Preserve CI-injected search paths when nested Bash reloads CANN profiles.
 COPY tools/install/ascend/capture_shell_paths.sh /etc/profile.d/00-flagscale-paths.sh
 COPY tools/install/ascend/env.sh /etc/profile.d/zz-flagscale.sh
 
+ARG NPU_WHEEL_URL
+RUN PYTHONPATH=/opt/triton \
+    python -m pip install --no-cache-dir --progress-bar off "${NPU_WHEEL_URL}"
+
 WORKDIR /workspace
 
-# Resolve FlagScale and CANN requirements together before building source dependencies.
-# Triton requires pytest, pytest-xdist and psutil 6. Keep Energon and its storage
-# client compatible with that pin and use the RapidYAML source release on ARM64.
-# CANN profiler requires the 1.33.1 exporters and a protobuf 5-compatible stack.
-RUN set -euo pipefail; \
-    chmod +x /workspace/tools/install/*.sh \
-        /workspace/tools/install/utils/*.sh \
-        /workspace/tools/install/ascend/*.sh; \
-    . /etc/profile.d/zz-flagscale.sh; \
-    command -v python3-config >/dev/null; \
-    python3-config --extension-suffix >/dev/null; \
-    export PYTHONPATH="/opt/triton${PYTHONPATH:+:${PYTHONPATH}}"; \
-    constraints="$(mktemp)"; \
-    trap 'rm -f "$constraints"' EXIT; \
-    python -c 'from importlib.metadata import version; print("numpy==" + version("numpy")); print("psutil==" + version("psutil"))' > "$constraints"; \
-    export PIP_CONSTRAINT="$constraints${PIP_CONSTRAINT:+ $PIP_CONSTRAINT}"; \
+# ---------- dev stage ----------
+FROM base AS dev
+
+# The shared CI framework evaluates GitHub workflow expressions with Node.js.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements/ascend /workspace/requirements/ascend
+
+# Public CI prepares Megatron and TE-FL from the selected source revisions.
+# Preserve Runtime NumPy/psutil and Triton's test requirements. CANN's profiler
+# requires the 1.33.1 exporters. Resolve their protobuf requirements together.
+RUN set -eu; \
+    numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"; \
+    psutil_version="$(python -c 'from importlib.metadata import version; print(version("psutil"))')"; \
     python -m pip uninstall -y opentelemetry-exporter-otlp-common; \
-    python -m pip install --no-cache-dir --root-user-action=ignore \
+    export PIP_PROGRESS_BAR=off; \
+    PYTHONPATH=/opt/triton python -m pip install --no-cache-dir --progress-bar off \
         -r /workspace/requirements/ascend/train.txt \
-        scipy==1.13.1 \
-        decorator==5.1.1 \
+        "numpy==${numpy_version}" \
+        "psutil==${psutil_version}" \
         pytest==8.3.2 \
         pytest-xdist==3.6.1 \
-        'megatron-energon[av_decode]==7.2.1' \
-        multi-storage-client==0.28.0 \
-        'rapidyaml @ https://github.com/biojppm/rapidyaml/releases/download/v0.9.0/rapidyaml-0.9.0-python_src.zip#sha256=9b336d2b0b8b3dc236c1ccc85d351fd73a3f2e3c47490ae48067c7bb6bdef32f' \
-        opentelemetry-exporter-otlp-proto-grpc==1.33.1 \
-        opentelemetry-exporter-otlp-proto-http==1.33.1 \
-        wandb==0.28.1 \
-        onnx==1.22.0 \
-        tensorboard==2.20.0 \
+        scipy==1.13.1 \
+        decorator==5.1.1 \
+        expecttest \
+        coverage \
+        pytest-cov \
+        tensorboard \
+        pre-commit \
+        black \
+        isort \
+        flake8 \
+        pylint \
+        pytest-asyncio \
+        pytest-mock \
+        pytest-random-order \
+        'megatron-energon[av_decode]~=7.0' \
+        onnx \
+        onnxscript \
+        nvdlfw-inspect \
         cloudpickle \
         loguru \
         msguard \
         openpyxl \
         plotly \
-        tornado; \
-    FLAGSCALE_ALLOW_PYTHON311="${FLAGSCALE_ALLOW_PYTHON311}" \
-        ./tools/install/install.sh \
-            --platform ascend \
-            --task train \
-            --pkg-mgr "${PKG_MGR}" \
-            --no-system \
-            --no-base \
-            --no-dev \
-            --no-task \
-            --src-deps transformer-engine,megatron-lm; \
-    python -m pip check; \
-    rm -rf /workspace/tools /workspace/requirements
-
-# ---------- dev stage ----------
-FROM base AS dev
-
-# The shared CI control tests evaluate workflow expressions with Node.js.
-# A local mirror can speed up the build without changing the image's APT sources.
-ARG UBUNTU_PORTS_MIRROR
-RUN set -e; \
-    apt_options=(); \
-    if [[ -n "${UBUNTU_PORTS_MIRROR:-}" ]]; then \
-        sed "s|http://ports.ubuntu.com/ubuntu-ports/|${UBUNTU_PORTS_MIRROR%/}/|g" \
-            /etc/apt/sources.list.d/ubuntu.sources > /tmp/ubuntu.sources; \
-        apt_options=(-o Dir::Etc::sourcelist=/tmp/ubuntu.sources -o Dir::Etc::sourceparts=-); \
-    fi; \
-    apt-get update "${apt_options[@]}"; \
-    apt-get install "${apt_options[@]}" -y --no-install-recommends nodejs; \
-    rm -rf /var/lib/apt/lists/* /tmp/ubuntu.sources
-
-RUN set -euo pipefail; \
-    export PYTHONPATH="/opt/triton${PYTHONPATH:+:${PYTHONPATH}}"; \
-    python -m pip install --no-cache-dir --root-user-action=ignore \
-        pre-commit==4.2.0 \
-        black==24.4.2 \
-        isort==5.13.2 \
-        flake8==7.1.0 \
-        pylint==3.2.6 \
-        pytest-asyncio==0.25.3 \
-        pytest-mock==3.14.0 \
-        pytest-random-order==1.1.1; \
+        tornado \
+        opentelemetry-exporter-otlp-proto-grpc==1.33.1 \
+        opentelemetry-exporter-otlp-proto-http==1.33.1 \
+        'rapidyaml @ https://github.com/biojppm/rapidyaml/releases/download/v0.9.0/rapidyaml-0.9.0-python_src.zip#sha256=9b336d2b0b8b3dc236c1ccc85d351fd73a3f2e3c47490ae48067c7bb6bdef32f'; \
+    command -v python3-config >/dev/null; \
     python -m pip check
-
-CMD ["/bin/bash"]
 
 # ---------- test stage ----------
 FROM base AS test
 
-LABEL description="FlagScale Ascend minimal training validation environment"
-
-CMD ["/bin/bash"]
+LABEL description="FlagScale Ascend native TE-NPU validation environment"
