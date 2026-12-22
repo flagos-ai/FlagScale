@@ -37,6 +37,38 @@ from flagscale.logger import logger
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
 
+# Keys under ``experiment.runner`` that are consumed by FlagScale itself and
+# must never be forwarded to torchrun (it fails on unrecognized arguments).
+FLAGSCALE_ONLY_RUNNER_KEYS = frozenset(
+    {
+        "type",
+        "backend",
+        "per_node_task",
+        "hostfile",
+        "ssh_port",
+        "master_addr",
+        "master_port",
+        "no_shared_fs",
+        "docker",
+        "deploy",
+        "enable_monitoring",
+        "enable_gpu_health_check",
+        "nsys_bin_path",
+        "nsys_rep_file_path",
+        "enable_perf_monitor",
+        "perf_log_interval",
+        "perf_log_dir",
+        "perf_console_output",
+        "perf_log_format",
+        "perf_memory_tracking",
+        "perf_breakdown",
+        "perf_max_log_files",
+        "perf_model_type",
+        "heartbeat",
+        "tracing",
+    }
+)
+
 
 def resolve_path(path, config_key="", check_exists=False, raise_missing=False):
     """Resolve a config path to an absolute path and optionally validate it.
