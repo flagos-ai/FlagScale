@@ -70,3 +70,74 @@ def test_parse_hostfile_empty(mock_os_path_isfile, mock_open):
     mock_open.return_value.readlines.return_value = hostfile_content
     with pytest.raises(ValueError):
         parse_hostfile("/path/to/hostfile.txt")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "worker0 slots=8oops",
+        "worker0 slots=8.5",
+        "worker0 slots=8e2",
+        "worker0 slots=8 type=",
+        "worker0 slots=8 type= A100",
+        "worker0 slots=8 unexpected=value",
+        "worker0 slots=8 slots=16",
+        "worker0 slots=8 type=A100 unexpected=value",
+        "worker0 slots=8 type=A100 type=V100",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "worker1 slots=4\n"])
+def test_parse_hostfile_rejects_partial_matches(tmp_path, entry, prefix):
+    hostfile = tmp_path / "hostfile"
+    hostfile.write_text(prefix + entry + "\n")
+
+    with pytest.raises(ValueError, match="Invalid entry in hostfile") as exc:
+        parse_hostfile(str(hostfile))
+    assert entry in str(exc.value)
+
+
+@pytest.mark.parametrize("machine_type", [None, "A100"])
+@pytest.mark.parametrize("comment", ["", " # worker", "\t# slots=999 type=ignored"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_parse_hostfile_valid_entries(tmp_path, machine_type, comment, newline):
+    type_field = "" if machine_type is None else f" type={machine_type}"
+    hostfile = tmp_path / "hostfile"
+    lines = [
+        "# cluster resources",
+        "",
+        f"  worker1 slots=8{type_field}{comment}  ",
+        f"\tworker0\tslots=16{type_field}{comment}\t",
+    ]
+    hostfile.write_bytes((newline.join(lines) + newline).encode())
+
+    resources = parse_hostfile(str(hostfile))
+
+    assert list(resources) == ["worker1", "worker0"]
+    assert resources == {
+        "worker1": {"slots": 8, "type": machine_type},
+        "worker0": {"slots": 16, "type": machine_type},
+    }
+
+
+@pytest.mark.parametrize(
+    "content, error, message",
+    [
+        ("# only comments\n\n", ValueError, "Hostfile is empty"),
+        (
+            "worker0 slots=8\nworker0 slots=4\n",
+            ValueError,
+            "multiple entries for host",
+        ),
+        (
+            "worker0 slots=8 type=A100\nworker1 slots=4\n",
+            AssertionError,
+            "All hosts must have",
+        ),
+    ],
+)
+def test_parse_hostfile_existing_errors(tmp_path, content, error, message):
+    hostfile = tmp_path / "hostfile"
+    hostfile.write_text(content)
+
+    with pytest.raises(error, match=message):
+        parse_hostfile(str(hostfile))
