@@ -221,7 +221,10 @@ from megatron.core.rerun_state_machine import (
     get_rerun_state_machine,
 )
 from megatron.core.resharding.refit import swap_model_weights
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossLoggingHelper,
+    is_dsa_skip_topk_layer,
+)
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
@@ -405,6 +408,16 @@ def print_datetime(string, override_timestamp=None):
 
 
 ########## FlagScale Begin ##########
+def _get_dsv4_layer_compress_ratios(args):
+    """Return compression ratios for each executed decoder and GPT MTP layer."""
+    ratios = args.csa_compress_ratios
+    mtp_layers = args.mtp_num_layers or 0
+    if mtp_layers and getattr(args, "mtp_use_repeated_layer", False):
+        # GPT MTP reuses local layer 1 at every prediction depth.
+        return ratios[: args.num_layers] + [ratios[args.num_layers]] * mtp_layers
+    return ratios
+
+
 def _dsv4_hybrid_self_attention_flops(
     *,
     hidden_size,
@@ -421,22 +434,23 @@ def _dsv4_hybrid_self_attention_flops(
     dsa_indexer_n_heads,
     dsa_indexer_head_dim,
     dsa_indexer_topk,
+    csa_dense_mode=False,
 ):
     """Per-iteration DSv4-hybrid self-attention FLOPs coefficients.
 
     DSv4 attention layers are MLA-based but replace full ``O(L^2)`` core
     attention with sparse attention (sliding window + compressed-KV), plus a
-    main compressor and, on ``ratio==4`` layers, a learned indexer (DSA). This
-    is the SINGLE SOURCE OF TRUTH shared by the standard-model path
-    (``transformer_flops``) and the hybrid-model path (``hybrid_flops``): the
-    two differ only in how they obtain the per-ratio attention-layer counts
-    (a ``csa_compress_ratios`` list vs. Window/CSA/HCA pattern symbols).
+    main compressor and, on ``ratio==4`` layers, a learned indexer (DSA).
+    Layer counts come from the decoder and MTP compression ratios.
 
     Layer-type ratios:
       * ``r==0``   (Window): window-only attention; no compressor / indexer.
       * ``r==4``   (CSA):    window + learned-topk over compressed KV
         (compressor + indexer).
       * ``r==128`` (HCA):    window + all compressed KV (compressor only).
+
+    Dense mode keeps the DSv4 projections and compressors, but attends to all
+    compressed KV at ratio 4 without building or running an indexer.
 
     Returns ``(token_linear, core)`` WITHOUT the fwd+bwd (x3) or FMA (x2)
     expansion factors -- the caller applies those. Multiply ``token_linear`` by
@@ -475,7 +489,8 @@ def _dsv4_hybrid_self_attention_flops(
     )
 
     # ---- r=4 layers: sparse attention + indexer ----
-    if n_layers_r4 > 0:
+    sparse_attn_r4_core = 0
+    if n_layers_r4 > 0 and not csa_dense_mode:
         assert (
             dsa_indexer_n_heads is not None
         ), "dsa_indexer_n_heads must be set for dsv4_hybrid with ratio==4 layers."
@@ -499,7 +514,10 @@ def _dsv4_hybrid_self_attention_flops(
         # Indexer L^2: scoring each query against ~L/4 compressed positions.
         indexer_scoring_core = n_layers_r4 * dsa_indexer_n_heads * dsa_indexer_head_dim / 4
     else:
-        sparse_attn_r4 = 0
+        sparse_attn_r4 = n_layers_r4 * num_attention_heads * csa_window_size * v_head_dim * 2
+        # Dense ratio-4 attention uses all compressed KV; causal /2 cancels
+        # the factor of 2 for QK^T and softmax@V, as on ratio-128 layers.
+        sparse_attn_r4_core = n_layers_r4 * num_attention_heads * v_head_dim / 4
         indexer_token_term = 0
         indexer_scoring_core = 0
 
@@ -511,7 +529,7 @@ def _dsv4_hybrid_self_attention_flops(
         + main_compressor_term
         + indexer_token_term
     )
-    core = sparse_attn_r128_core + indexer_scoring_core
+    core = sparse_attn_r128_core + sparse_attn_r4_core + indexer_scoring_core
     return token_linear, core
 ########## FlagScale End ##########
 
@@ -851,7 +869,35 @@ def num_floating_point_operations(
         # two are equal, so the BSHD result is unchanged. With THD/packed sequences
         # ``seqlen_squared_sum_in_batch`` is strictly smaller, reflecting the per-chunk
         # causal mask of packed attention.
-        if args.multi_latent_attention:
+        if args.experimental_attention_variant == "dsv4_hybrid":
+            ratios = args.csa_compress_ratios
+            assert ratios is not None and len(ratios) == num_layers, (
+                "DSv4 FLOPs require one compression ratio per decoder/MTP layer"
+            )
+            ratios = _get_dsv4_layer_compress_ratios(args)
+            token_term, core_term = _dsv4_hybrid_self_attention_flops(
+                hidden_size=args.hidden_size,
+                num_attention_heads=args.num_attention_heads,
+                v_head_dim=args.v_head_dim,
+                q_lora_rank=args.q_lora_rank,
+                o_groups=args.o_groups,
+                o_lora_rank=args.o_lora_rank,
+                csa_window_size=args.csa_window_size,
+                seq_length=args.seq_length,
+                n_layers_r0=ratios.count(0),
+                n_layers_r4=ratios.count(4),
+                n_layers_r128=ratios.count(128),
+                dsa_indexer_n_heads=args.dsa_indexer_n_heads,
+                dsa_indexer_head_dim=args.dsa_indexer_head_dim,
+                dsa_indexer_topk=args.dsa_indexer_topk,
+                csa_dense_mode=getattr(args, "csa_dense_mode", False),
+            )
+            # The helper sums heterogeneous layers. The common aggregation below
+            # multiplies these per-layer averages by num_standard_attention_layers.
+            expansion = forward_backward_expansion_factor * fma_expansion_factor
+            standard_self_attn_term = expansion * token_term / num_layers
+            standard_self_attn_core_term = expansion * core_term / num_layers
+        elif args.multi_latent_attention:
             assert not args.group_query_attention
             '''
             Basic arithmetic
@@ -866,35 +912,24 @@ def num_floating_point_operations(
             https://arxiv.org/abs/2305.10403
             https://arxiv.org/abs/2205.05198
             '''
-            ########## FlagScale Begin ##########
-            if args.experimental_attention_variant == "dsv4_hybrid":
-                ## DSv4 hybrid: the MLA projections AND the sparse attention that
-                ## replaces full core attention are both computed together by
-                ## ``_dsv4_hybrid_self_attention_flops`` in the dsv4_hybrid branch
-                ## below (the single source of truth shared with ``hybrid_flops``).
-                ## Zero the standard MLA terms here so they are not double-counted.
-                standard_self_attn_term = 0
-                standard_self_attn_core_term = 0
-            else:
-            ########## FlagScale End ##########
-                ## MLA
-                if args.q_lora_rank is None:
-                    q_term = (
+            ## MLA
+            if args.q_lora_rank is None:
+                q_term = (
                     args.hidden_size
                     * args.num_attention_heads
                     * (args.qk_head_dim + args.qk_pos_emb_head_dim)
                 )
-                else:
-                    q_term = args.q_lora_rank * (
-                        args.hidden_size
-                        + args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
-                        + 1
-                    )
-                # Token-linear part of MLA self-attention (lora projs, kv proj, RoPE, output proj).
-                standard_self_attn_term = (
-                    forward_backward_expansion_factor
-                    * fma_expansion_factor
-                    * (
+            else:
+                q_term = args.q_lora_rank * (
+                    args.hidden_size
+                    + args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
+                    + 1
+                )
+            # Token-linear part of MLA self-attention (lora projs, kv proj, RoPE, output proj).
+            standard_self_attn_term = (
+                forward_backward_expansion_factor
+                * fma_expansion_factor
+                * (
                     ## q lora + rope + q norm
                     q_term
                     ## kv lora + rope + kv norm
@@ -908,19 +943,19 @@ def num_floating_point_operations(
                     ## o proj
                     + (args.num_attention_heads * args.v_head_dim) * args.hidden_size
                 )
-                )
-                # Core-attention (L^2) part: ``QK^T`` and ``(softmax(QK^T)) V``. The
+            )
+            # Core-attention (L^2) part: ``QK^T`` and ``(softmax(QK^T)) V``. The
             # ``/2`` accounts for the causal mask and the ``*2`` cancels it via FMA.
-                standard_self_attn_core_term = (
-                    forward_backward_expansion_factor
-                    * fma_expansion_factor
-                    * (
-                        args.num_attention_heads
-                        * (args.qk_head_dim + args.qk_pos_emb_head_dim)
-                        / 2
-                        + args.num_attention_heads * args.v_head_dim / 2
-                    )
+            standard_self_attn_core_term = (
+                forward_backward_expansion_factor
+                * fma_expansion_factor
+                * (
+                    args.num_attention_heads
+                    * (args.qk_head_dim + args.qk_pos_emb_head_dim)
+                    / 2
+                    + args.num_attention_heads * args.v_head_dim / 2
                 )
+            )
 
         else:
             ## MHA or GQA
@@ -955,7 +990,6 @@ def num_floating_point_operations(
                 * 2  # QK^T and (QK^T)V
             )
 
-        dsv4_hybrid_standard_self_attn_term = 0  # FlagScale Modify
         if is_linear_attention_variant(args.experimental_attention_variant):
             # Calculate number of dense and MoE Transformer MLPs.
             if isinstance(args.linear_attention_freq, int):
@@ -1018,48 +1052,6 @@ def num_floating_point_operations(
                     "Invalid experimental_attention_variant: "
                     f"{args.experimental_attention_variant}"
                 )
-        ########## FlagScale Begin ##########
-        elif args.experimental_attention_variant == "dsv4_hybrid":
-            # DSv4 hybrid: MLA projections + sparse attention (window /
-            # compressed-KV), main compressor, and learned indexer (DSA) are all
-            # computed by the shared ``_dsv4_hybrid_self_attention_flops`` helper.
-            # The standard MLA terms were zeroed above to avoid double-counting.
-            num_linear_attention_layers = 0
-            linear_self_attn_term = 0
-            num_standard_attention_layers = num_layers
-
-            compress_ratios = args.csa_compress_ratios
-            assert compress_ratios is not None, "csa_compress_ratios must be set for dsv4_hybrid"
-            assert len(compress_ratios) == num_layers, (
-                f"Invalid length of csa_compress_ratios: {len(compress_ratios)}, "
-                f"expected num_layers + mtp_num_layers ({num_layers})."
-            )
-            # ratio == 0: window-only; ratio == 4: window + topk compressed KV
-            # (compressor + indexer); ratio == 128: window + all compressed KV.
-            dsv4_token_term, dsv4_core_term = _dsv4_hybrid_self_attention_flops(
-                hidden_size=args.hidden_size,
-                num_attention_heads=args.num_attention_heads,
-                v_head_dim=args.v_head_dim,
-                q_lora_rank=args.q_lora_rank,
-                o_groups=args.o_groups,
-                o_lora_rank=args.o_lora_rank,
-                csa_window_size=args.csa_window_size,
-                seq_length=args.seq_length,
-                n_layers_r0=sum(1 for r in compress_ratios if r == 0),
-                n_layers_r4=sum(1 for r in compress_ratios if r == 4),
-                n_layers_r128=sum(1 for r in compress_ratios if r == 128),
-                dsa_indexer_n_heads=args.dsa_indexer_n_heads,
-                dsa_indexer_head_dim=args.dsa_indexer_head_dim,
-                dsa_indexer_topk=args.dsa_indexer_topk,
-            )
-            dsv4_hybrid_extra_term = (
-                forward_backward_expansion_factor * fma_expansion_factor * dsv4_token_term
-            )
-            dsv4_hybrid_extra_core_term = (
-                forward_backward_expansion_factor * fma_expansion_factor * dsv4_core_term  * args.seq_length
-            )
-            dsv4_hybrid_standard_self_attn_term = dsv4_hybrid_extra_term + dsv4_hybrid_extra_core_term
-        ########## FlagScale End ##########
         else:
             num_linear_attention_layers = 0
             linear_self_attn_term = 0
@@ -1070,7 +1062,6 @@ def num_floating_point_operations(
         self_attn_term = (
             linear_self_attn_term * num_linear_attention_layers
             + standard_self_attn_term * num_standard_attention_layers
-            + dsv4_hybrid_standard_self_attn_term  # FlagScale Modify
         )
         # Core attention (L^2) FLOPs per standard-attention layer.
         self_attn_core_term = standard_self_attn_core_term * num_standard_attention_layers
@@ -2820,6 +2811,68 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     return {}, skipped_iter, should_checkpoint, should_exit, exit_code, grad_norm, num_zeros_in_grad, log_max_attention_logit
 
 
+def _get_indexer_logging_layer_counts(args) -> tuple[int, int | None]:
+    """Return tracker slots and indexer loss contributions per forward pass."""
+    mtp_layers = args.mtp_num_layers or 0
+    tracker_layers = args.num_layers + mtp_layers
+    ratios = getattr(args, "csa_compress_ratios", None)
+    if ratios is not None:
+        if is_hybrid_model(args):
+            from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
+
+            pattern = parse_hybrid_pattern(args.hybrid_layer_pattern)
+            tracker_layers = args.num_layers + len(pattern.mtp_pattern or "")
+            main_indexers = sum(ratio == 4 for ratio in ratios[: args.num_layers])
+            mtp_indexers = sum(ratio == 4 for ratio in ratios[args.num_layers : tracker_layers])
+            count = main_indexers + mtp_indexers * pattern.mtp_num_depths
+        else:
+            ratios = _get_dsv4_layer_compress_ratios(args)
+            count = sum(ratio == 4 for ratio in ratios[:tracker_layers])
+        return tracker_layers, 0 if args.csa_dense_mode else count
+
+    hybrid_pattern = getattr(args, "hybrid_layer_pattern", None)
+    if getattr(args, "experimental_attention_variant", None) != "dsa" and not hybrid_pattern:
+        return tracker_layers, None
+
+    indexer_types = getattr(args, "indexer_types", None)
+    rule = getattr(args, "indexer_type_rule", None)
+    if indexer_types is None and rule is not None:
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        indexer_types = TransformerConfig._parse_indexer_type_rule(rule, args.num_layers)
+    topk_freq = getattr(args, "dsa_indexer_topk_freq", 1) or 1
+    skip_offset = getattr(args, "dsa_indexer_skip_topk_offset", 0) or 0
+
+    def count_indexers(num_layers, layer_types=None):
+        return sum(
+            (layer_types is None or layer_types[layer - 1] == "D")
+            and (
+                indexer_types[layer - 1] not in ("share", "shared")
+                if indexer_types is not None
+                else not is_dsa_skip_topk_layer(layer, skip_offset, topk_freq)
+            )
+            for layer in range(1, num_layers + 1)
+        )
+
+    if hybrid_pattern:
+        from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
+
+        pattern = parse_hybrid_pattern(hybrid_pattern)
+        main_types = pattern.main_pattern.replace("|", "")
+        mtp_types = pattern.mtp_pattern or ""
+        tracker_layers = args.num_layers + len(mtp_types)
+        return tracker_layers, count_indexers(len(main_types), main_types) + (
+            count_indexers(len(mtp_types), mtp_types) * pattern.mtp_num_depths
+        )
+
+    # MTP uses its own local layer numbering and can reuse one module at every depth.
+    if mtp_layers and getattr(args, "mtp_use_repeated_layer", False):
+        mtp_indexers = count_indexers(1) * mtp_layers
+    else:
+        mtp_indexers = count_indexers(mtp_layers)
+    return tracker_layers, count_indexers(args.num_layers) + mtp_indexers
+
+
 def training_log(
     loss_dict,
     total_loss_dict,
@@ -2836,6 +2889,7 @@ def training_log(
     is_first_iteration=False,
     seqlen_squared_sum_in_batch: float | None = None,
     total_real_tokens_in_batch: float | None = None,
+    interval_model_flops: float | None = None,
 ):
     """Log training information such as losses, timing, ...."""
     args = get_args()
@@ -3073,12 +3127,29 @@ def training_log(
     # Track sparse attention indexer loss.
     if args.dsa_indexer_loss_coeff is not None and args.dsa_indexer_loss_coeff > 0:
         indexer_loss_scale = 1 / get_num_microbatches()
+        if pg_collection is None:
+            # Legacy entrypoints do not pass model process groups to training_log.
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["pp", "dp", "cp"]
+            )
+        indexer_tracker_layers, indexer_layer_count = _get_indexer_logging_layer_counts(args)
+        indexer_log_kwargs = {}
+        # Some Megatron backends still use the legacy tracker reduction API.
+        if "calculate_per_token_loss" in inspect.signature(
+            DSAIndexerLossLoggingHelper.track_indexer_metrics
+        ).parameters:
+            indexer_log_kwargs["calculate_per_token_loss"] = args.calculate_per_token_loss
         DSAIndexerLossLoggingHelper.track_indexer_metrics(
             loss_scale=indexer_loss_scale,
             iteration=iteration,
             writer=writer,
+            pg_collection=pg_collection,
             wandb_writer=wandb_writer,
             total_loss_dict=total_loss_dict,
+            num_layers=indexer_tracker_layers,
+            num_indexer_layers=indexer_layer_count,
+            preserve_groups=args.cuda_graph_impl != "none",
+            **indexer_log_kwargs,
         )
 
     # Dump memory snapshot and print metrics to stdout.
@@ -3093,14 +3164,14 @@ def training_log(
         elapsed_time = timers('interval-time').elapsed(barrier=True, reset=should_reset)
         elapsed_time_per_iteration = elapsed_time / total_iterations
 
-        throughput = num_floating_point_operations(
-            args,
-            batch_size,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-        ) / (
-            elapsed_time_per_iteration * 10**12 * args.world_size
-        )
+        if interval_model_flops is None:
+            interval_model_flops = total_iterations * num_floating_point_operations(
+                args,
+                batch_size,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+            )
+        throughput = interval_model_flops / (elapsed_time * 10**12 * args.world_size)
 
         one_logger_utils.track_e2e_metrics(args.log_throughput, throughput)
 
@@ -3124,6 +3195,8 @@ def training_log(
         )
         if args.log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
+            if args.mfu_peak_tflops is not None:
+                log_string += f' MFU (%): {100 * throughput / args.mfu_peak_tflops:.4f} |'
             if args.log_timers_to_tensorboard:
                 if writer:
                     writer.add_scalar('throughput', throughput, iteration)
@@ -3766,6 +3839,7 @@ def train(
     should_exit = False
     exit_code = 0
     is_first_iteration = True
+    interval_model_flops = 0.0
     perf_callback = initialize_perf_monitor(args)  # FlagScale Modify
 
     if args.manual_gc:
@@ -4207,6 +4281,7 @@ def train(
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
         )
+        interval_model_flops += num_floating_point_operations_in_batch
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
 
@@ -4239,7 +4314,10 @@ def train(
             is_first_iteration=is_first_iteration,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
+            interval_model_flops=interval_model_flops,
         )
+        if iteration % args.log_interval == 0 and not is_first_iteration:
+            interval_model_flops = 0.0
         is_first_iteration = False
 
         ########## FlagScale Begin ##########
@@ -4916,12 +4994,15 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
     dl_type = args.dataloader_type
     assert dl_type in ['single', 'cyclic', 'external']
 
-    def _get_iterator(dataloader_type, dataloader):
+    def _get_iterator(dataloader_type, dataloader, pack_order_costs=None):
         """Return dataset iterator."""
-        if dataloader_type == "single":
-            return RerunDataIterator(iter(dataloader))
-        elif dataloader_type == "cyclic":
-            return RerunDataIterator(iter(cyclic_iter(dataloader)))
+        if dataloader_type in ("single", "cyclic"):
+            stream = iter(dataloader) if dataloader_type == "single" else iter(cyclic_iter(dataloader))
+            if pack_order_costs is not None:
+                from megatron.training.datasets.streaming_sft_dataset import order_packed_microbatches
+
+                stream = order_packed_microbatches(stream, get_num_microbatches, pack_order_costs)
+            return RerunDataIterator(stream)
         elif dataloader_type == "external":
             # External dataloader is passed through. User is expected to define how to iterate.
             if isinstance(dataloader, list):
@@ -4932,7 +5013,17 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
             raise RuntimeError("unexpected dataloader type")
 
     if train_dataloader is not None:
-        train_data_iterator = _get_iterator(dl_type, train_dataloader)
+        costs = getattr(args, "sft_pack_order_costs", None)
+        if costs is not None and (not args.sft_online_packing or dl_type == "external"):
+            raise ValueError("Step-local pack ordering requires the online packed SFT data loader")
+        if costs is not None and train_dataloader.num_workers == 1 and not args.rampup_batch_size:
+            # A single worker owns the whole DP stream. Order its step before transfer
+            # to the training process, so CPU packing can overlap pipeline execution.
+            train_dataloader.dataset.step_order = (get_num_microbatches(), costs)
+            costs = None
+        # With interleaved worker shards or a changing step size, the merged loader
+        # is the first place where exact optimizer-step membership is known.
+        train_data_iterator = _get_iterator(dl_type, train_dataloader, costs)
     else:
         train_data_iterator = None
 

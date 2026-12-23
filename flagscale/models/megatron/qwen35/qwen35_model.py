@@ -158,6 +158,11 @@ class Qwen35Model(MegatronModule):
             return self.language_model.shared_embedding_or_output_weight()
         return None
 
+    @property
+    def decoder(self):
+        """Expose the text decoder to the pipeline schedule's microbatch tracking."""
+        return self.language_model.decoder if self.language_model is not None else None
+
     def set_input_tensor(self, input_tensor) -> None:
         if not isinstance(input_tensor, list):
             input_tensor = [input_tensor]

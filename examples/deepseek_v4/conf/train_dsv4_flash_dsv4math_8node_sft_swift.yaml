@@ -1,0 +1,131 @@
+# DeepSeek-V4-Flash-0731 BF16 SFT, 8 nodes / 64 GPUs, 24h budget.
+#
+# Target: improve GPQA Diamond and MATH-500 by supervised finetuning on the
+# four curated DSv4 reasoning sources under /public/lizhiyu/data/math500/dsv4.
+#
+# Launch (from the repo root):
+#   python run.py --config-path examples/deepseek_v4/conf \
+#     --config-name train_dsv4_flash_dsv4math_8node_sft_swift
+#
+# Data (see train/_dsv4math_8node_sft_swift.yaml for the per-source numbers):
+#   /public/lizhiyu/data/math500/dsv4/processed/ms_swift_by_source_20261204/
+#     openr1/train.jsonl         63,793 rows   355M tokens
+#     deepmath/train.jsonl       99,634 rows   506M tokens
+#     science/train.jsonl       403,826 rows  1678M tokens
+#     openthoughts/train.jsonl   37,163 rows   465M tokens
+#   = 604,416 rows / ~3.00B training tokens, already deduplicated across
+#   sources, answer-verified per source, decontaminated against GPQA Diamond
+#   and MATH-500, and capped at 16,384 encoded tokens per sample.
+#   The val.jsonl files stay out of the mixer (they are for evaluation only).
+#
+# Parallelism is inherited unchanged from the 8-node/64-GPU
+# flash0731_bf16_64k_64gpu_sft_swift.yaml, which is the hard floor for this
+# model shape: TP1 x PP8 x CP8 x EP8 consumes all 64 GPUs, i.e. DP=1 and a
+# 64-microbatch gradient-accumulation per optimizer step. That run crashed at
+# step 1 on `Fixed PP send contract violated` because it set
+# DSV4_FIXED_P2P_SHAPE=1; this config does not set it, matching the 128-GPU
+# run that completed 114 iterations on the same swift data backend.
+defaults:
+  - _self_
+  - train: _dsv4math_8node_sft_swift
+
+experiment:
+  exp_name: DeepSeek-V4-Flash-0731-BF16-dsv4math-8node-SFT-swift
+  exp_dir: /public/lizhiyu/push-hub/FlagScale/outputs/dsv4-flash-gpqa-math-sft/exp/${now:%Y%m%d-%H%M%S}
+  save: ${experiment.exp_dir}/checkpoints
+  seed: 42
+  task:
+    type: train
+    backend: megatron
+    entrypoint: flagscale/train/megatron/train_deepseek_v4.py
+  runner:
+    # The cluster's sshd listens on 2322; the inherited 10710 fails with
+    # "Permission denied (publickey)".
+    ssh_port: 2322
+    # Re-generate this before every launch; GPUs are shared and the free set
+    # changes. Free hostfile generator:
+    #   /public/lizhiyu/cluster_tools/gen_hostfile.sh -n 8 -o <this path>
+    # The first host in the file becomes the torchrun rendezvous endpoint, so
+    # every listed host must be reachable from this login node.
+    hostfile: /public/lizhiyu/push-hub/FlagScale/outputs/dsv4-flash-gpqa-math-sft/hostfile_8node
+    nnodes: 8
+    nproc_per_node: 8
+    rdzv_backend: static
+    max_restarts: 0
+  shell_cmds: null
+  envs:
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+    NVIDIA_TF32_OVERRIDE: '1'
+    CUDA_DEVICE_MAX_CONNECTIONS: '1'
+    TORCH_NCCL_AVOID_RECORD_STREAMS: '1'
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    NCCL_NVLS_ENABLE: '0'
+    NCCL_GRAPH_REGISTER: '0'
+    PYTHONWARNINGS: ignore
+    WANDB_MODE: offline
+    WANDB_DIR: ${experiment.exp_dir}/wandb
+    NCCL_DEBUG: WARN
+    NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+    NUM_OF_STAGES_DISPATCH_API: '10'
+    NUM_OF_IN_FLIGHT_S2G_DISPATCH_API: '8'
+    NCCL_IB_HCA: mlx5_100,mlx5_101,mlx5_102,mlx5_103,mlx5_104,mlx5_105,mlx5_106,mlx5_107
+    NCCL_SOCKET_IFNAME: bond0
+    NCCL_IB_DISABLE: 0
+    # GID table on these nodes: 0,2 = RoCE v1 (link-local, not routable
+    # across 10.8.1.x/10.8.2.x), 1,3 = RoCE v2. -1 auto-picks and worked for
+    # the full 16-node run on 2026-12-02, so it is kept; if a collective hangs
+    # at startup, pin 3 explicitly (the long-running production job's value).
+    NCCL_IB_GID_INDEX: '-1'
+    MAX_JOBS: '2'
+    OUTPUT_PATH: ${experiment.exp_dir}
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    HYDRA_FULL_ERROR: '1'
+    # Deliberately NOT set: DSV4_FIXED_P2P_SHAPE. It pins every pipeline P2P
+    # tensor to seq_length/cp, which is wrong for packed SFT; the pack length
+    # is fixed at sft_packing_length instead, and the P2P contracting path is
+    # left on variable_seq_lengths=0 because sft_pad_to_packing_length=true.
+    DSV4_NUMA_BIND: '0'
+    TRITON_CACHE_AUTOTUNING: '1'
+    TRITON_CACHE_DIR: /tmp/dsv4-perf-16k-pp8-cp8
+    # Applied by train_deepseek_v4.py (torch does not read it): the packed CSA
+    # helpers are compiled with fullgraph=True and need more than the default 8.
+    TORCHDYNAMO_CACHE_SIZE_LIMIT: '128'
+    # NVTE_CPU_OFFLOAD_V1: "1"
+    # The dataset carries no reasoning-effort labels (preprocess deliberately
+    # does not fabricate them), so the template's own default (low, no prefix)
+    # is used. Setting max here would prepend a long effort prefix that the
+    # preprocessed token counts and the 16,384-token cap were not measured
+    # against.
+    # REASONING_EFFORT: ...
+    # DeepSeek-V4 think-in-prompt: the official encoding renders
+    # "...<think>" as the *prompt*, so the served model never generates the
+    # opening marker itself. With this on, the template moves a leading <think>
+    # out of the assistant target and into the prompt (masked as context), so
+    # supervision starts at the first reasoning token. The SFT jsonl stores the
+    # marker inline; no data rewrite is needed. Read at template init and folded
+    # into the encoded-cache key, so flipping it re-encodes instead of reusing
+    # the old tensors.
+    THINK_IN_PROMPT: '1'
+    # Shared HF cache: the swift loader materializes raw jsonl -> Arrow only on
+    # global rank 0, and the default (~/.cache/modelscope) is node-local, so a
+    # restart on a different master would rebuild it. /public is shared.
+    MODELSCOPE_CACHE: /public/lizhiyu/push-hub/FlagScale/outputs/dsv4-flash-gpqa-math-sft/modelscope_cache
+  cmds:
+    # dsv4-train-back carries the matching Megatron-LM-FL (0.18.2+fd7538ada,
+    # pr212 -> DSv4 CSA THD/packing) plus the SFT data dependencies.
+    before_start: >-
+      ulimit -n 1048576 &&
+      export PATH=/public/lizhiyu/envs/dsv4-train-main/bin:$PATH &&
+      export LD_LIBRARY_PATH=/public/lizhiyu/nccl/build/lib:$LD_LIBRARY_PATH
+  # Keeps ${experiment.repo_dir} (nccl_communicator_config_path) pointing at
+  # the checkout this job is launched from.
+  repo_dir: /public/lizhiyu/push-hub/FlagScale
+  # Must be false; true strips the whole checkpoint block and disables both
+  # loading and saving.
+  disable_checkpoint_io: false
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra

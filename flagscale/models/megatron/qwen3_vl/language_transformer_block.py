@@ -163,10 +163,10 @@ class LanguageTransformerBlock(TransformerBlock):
             # A method to further reduce memory usage reducing checkpoints.
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + self.config.recompute_num_layers)
+                chunk_end = min(
+                    layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
                 )
-                # layer_idx += self.config.recompute_num_layers
+                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 # NOTE: Assume that this is first pipeline stage that has at least three layers.
                     #       The other stages will just pass None for visual_pos_masks and deepstack_visual_embeds.
@@ -179,12 +179,24 @@ class LanguageTransformerBlock(TransformerBlock):
                             deepstack_visual_embeds[layer_idx],
                         )
 
-                layer_idx += self.config.recompute_num_layers
+                layer_idx = chunk_end
 
         elif self.config.recompute_method == 'block':
             # Checkpoint the input activation of only a set number of individual
             # Transformer layers and skip the rest.
             # A method fully use the device memory removing redundant re-computation.
+            pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+            recompute_layers = self.config.recompute_num_layers
+            plan = self.config.recompute_num_layers_per_stage_micro_batch
+            if plan is not None:
+                chunk = (self.vp_stage or 0) * self.config.pipeline_model_parallel_size + pp_rank
+                microbatch = self.layers[0].current_microbatch
+                if not 0 <= microbatch < len(plan[chunk]):
+                    raise ValueError(f"No recompute policy for chunk {chunk}, microbatch {microbatch}")
+                recompute_layers = plan[chunk][microbatch]
+                if not 0 <= recompute_layers <= self.num_layers_per_pipeline_rank:
+                    raise ValueError(f"Invalid recompute layer count {recompute_layers} for chunk {chunk}")
+            checkpoint_activation = pp_rank in (getattr(self.config, "retained_swiglu_recompute_stages", None) or ())
             recompute_skip_num_layers = 0
             for layer_idx in range(self.num_layers_per_pipeline_rank):
                 # Skip recomputation when input grad computation is not needed.
@@ -195,9 +207,18 @@ class LanguageTransformerBlock(TransformerBlock):
                     recompute_skip_num_layers += 1
                 if (
                     layer_idx >= recompute_skip_num_layers
-                    and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
+                    and layer_idx < recompute_layers + recompute_skip_num_layers
                 ):
                     hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
+                elif checkpoint_activation:
+                    mlp = self._get_layer(layer_idx).mlp
+                    mlp.checkpoint_swiglu = True
+                    try:
+                        hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                            hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                        )
+                    finally:
+                        mlp.checkpoint_swiglu = False
                 else:
                     hidden_states, context = custom(layer_idx, layer_idx + 1)(
                         hidden_states, attention_mask, context, context_mask, rotary_pos_emb

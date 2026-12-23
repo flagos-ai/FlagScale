@@ -1,0 +1,68 @@
+# Copyright (c) 2026 FlagOS Contributors. All rights reserved.
+
+"""Tests for SFT real and physical packed-sequence metadata."""
+
+import os
+import sys
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+_MEGATRON_ROOT = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__), "..", "..", "..", "..", "flagscale", "train", "megatron"
+    )
+)
+_TRAIN_ROOT = os.path.dirname(_MEGATRON_ROOT)
+sys.path.insert(0, _TRAIN_ROOT)
+sys.path.insert(0, _MEGATRON_ROOT)
+
+
+def test_swift_collator_emits_real_and_physical_cu_seqlens():
+    """Real lengths exclude CP/tail padding while physical lengths retain it."""
+    from data.swift.collator import swift_sft_collate
+
+    class FakeTemplate:
+        # Per-row physical lengths are rounded to 2 * CP = 4.
+        sequence_parallel_size = 2
+
+        def data_collator(self, batch, padding_to=None):
+            del batch, padding_to
+            return {
+                "input_ids": torch.arange(16).unsqueeze(0),
+                # The first two real tokens are prompts and therefore ignored
+                # by CE, but they must remain valid for router/indexer losses.
+                "labels": torch.tensor(
+                    [
+                        [
+                            -100,
+                            -100,
+                            2,
+                            -100,
+                            -100,
+                            5,
+                            6,
+                            7,
+                            8,
+                            -100,
+                            -100,
+                            -100,
+                            -100,
+                            -100,
+                            -100,
+                            -100,
+                        ]
+                    ]
+                ),
+                "position_ids": torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]]),
+                "seq_lens": [3, 5],
+            }
+
+    out = swift_sft_collate([{}], template=FakeTemplate(), padding_to=16)
+    assert "real_token_mask" not in out
+    assert torch.equal(out["cu_seqlens"], torch.tensor([[0, 3, 8, 8]], dtype=torch.int32))
+    assert torch.equal(out["cu_seqlens_padded"], torch.tensor([[0, 4, 12, 16]], dtype=torch.int32))
+    # Prompt rows remain absent from CE supervision; their validity for MoE/DSA
+    # is represented by the real segment length, not by loss_mask.
+    assert not bool(out["loss_mask"][0, 0])

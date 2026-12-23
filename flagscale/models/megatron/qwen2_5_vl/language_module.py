@@ -61,14 +61,23 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
         Returns:
             Tensor: The output embeddings
         """
-        word_embeddings = self.word_embeddings(input_ids)
+        reduce_scatter = self.reduce_scatter_embeddings or (
+            getattr(self.config, "text_embedding_reduce_scatter", False)
+            and self.config.sequence_parallel
+            and image_embeds is None and video_embeds is None
+            and not self.add_position_embedding and self.tokentype_embeddings is None
+        )
+        if reduce_scatter and not self.reduce_scatter_embeddings:
+            word_embeddings = self.word_embeddings(input_ids, reduce_scatter_embeddings=True)
+        else:
+            word_embeddings = self.word_embeddings(input_ids)
         if self.add_position_embedding:
             position_embeddings = self.position_embeddings(position_ids)
             embeddings = word_embeddings + position_embeddings
         else:
             embeddings = word_embeddings
 
-        if not self.reduce_scatter_embeddings:
+        if not reduce_scatter:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
             embeddings = embeddings.transpose(0, 1).contiguous()
 
@@ -86,7 +95,7 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
 
         # Dropout.
         if self.config.sequence_parallel:
-            if not self.reduce_scatter_embeddings:
+            if not reduce_scatter:
                 embeddings = embeddings.clone()
                 if image_embeds is not None:
                     embeddings[image_input_mask] = image_embeds.to(embeddings.device, embeddings.dtype)

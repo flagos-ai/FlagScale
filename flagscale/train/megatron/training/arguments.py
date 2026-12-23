@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from packaging.version import Version as PkgVersion
 
+from megatron.core import utils as mcore_utils
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
@@ -1403,6 +1404,9 @@ def validate_args(args, defaults={}):
             assert args.save_retain_interval % args.save_interval == 0
         if args.save_params_interval is not None:
             assert not args.overlap_param_gather
+    if args.mfu_peak_tflops is not None and not 0 < args.mfu_peak_tflops < float("inf"):
+        raise ValueError("--mfu-peak-tflops must be positive and finite")
+
     if args.log_memory_interval is not None:
         assert args.log_memory_interval % args.log_interval == 0
     # Mixed precision checks.
@@ -1622,12 +1626,14 @@ def validate_args(args, defaults={}):
         assert args.fim_spm_rate, "--fim-spm-rate should be specified."
         assert all(token is not None for token in extra_tokens), "FIM extra tokens should be specified."
 
-    assert not (
-            args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'te'
-    ), (
-        "Transformer Engine cross entropy loss fusion is disabled due to stability issues. "
-        "Use --cross-entropy-fusion-impl native, or omit --cross-entropy-loss-fusion."
-    )
+    if args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'te':
+        # Older Megatron-Core builds lack the fused CE support check.
+        is_supported = getattr(mcore_utils, "is_te_cross_entropy_supported", None)
+        assert is_supported is not None and is_supported(), (
+            "TE fused cross entropy requires a Megatron-Core build with fused CE support "
+            "and TE >= 2.19.0 or a TE backport of #3193 and #3273 exposing overwrite_input. "
+            "Use --cross-entropy-fusion-impl native, or omit --cross-entropy-loss-fusion."
+        )
 
     # Deterministic mode
     if args.deterministic_mode:
@@ -3557,6 +3563,10 @@ def _add_sft_args(parser):
     group.add_argument('--sft', action="store_true", help='Megatron SFT training')
     group.add_argument('--sft-online-packing', action='store_true',
                        help='Pack local JSONL conversations online without a packing cache.')
+    group.add_argument('--sft-pack-order-costs', type=float, nargs=3, default=None,
+                       metavar=('TOKEN', 'ATTENTION', 'HEAD'),
+                       help='Reorder online SFT microbatches within each optimizer step. Weights '
+                            'apply to unpadded token count, squared sequence lengths and supervised tokens.')
     group.add_argument('--sft-packing-window-size', type=int, default=8,
                        help='Online packing token budget in multiples of sequence length.')
     group.add_argument('--sft-message-loss-mask', action='store_true',
@@ -3564,6 +3574,67 @@ def _add_sft_args(parser):
                             'except messages marked loss=false. Ignore empty thinking prefixes.')
     group.add_argument('--sft-tokenizer-prompt-format', type=str, default="nemotron-h-aligned",
                        help='SFT prompt format.')
+
+    ######### FlagScale Begin #########
+    # ---- ms-swift online SFT data backend (Phase 1) ----
+    group.add_argument('--sft-data-backend', type=str, default='megatron',
+                       choices=['megatron', 'swift'],
+                       help='SFT data pipeline backend. "megatron" uses the built-in '
+                            'BlendedMegatronDatasetBuilder + SFTDataset (offline). "swift" uses '
+                            'the ms-swift online pipeline (jsonl load, template tokenize with '
+                            'loss_scale, and packing).')
+    group.add_argument('--sft-model-dir', type=str, default=None,
+                       help='[swift backend] Path to the HF model dir providing the tokenizer/'
+                            'processor and template config.')
+    group.add_argument('--sft-model-type', type=str, default='deepseek_v4',
+                       help='[swift backend] ms-swift model_type used to resolve the processor.')
+    group.add_argument('--sft-template', type=str, default='deepseek_v4_flash',
+                       help='[swift backend] ms-swift template type.')
+    group.add_argument('--sft-dataset', type=str, nargs='+', default=None,
+                       help='[swift backend] One or more training dataset paths/ids. Each entry '
+                            'may carry ms-swift "#N" sampling syntax, e.g. "data.jsonl#512".')
+    group.add_argument('--sft-val-dataset', type=str, nargs='+', default=None,
+                       help='[swift backend] Optional validation dataset paths/ids.')
+    group.add_argument('--sft-split-dataset-ratio', type=float, default=0.0,
+                       help='[swift backend] Ratio to split a validation set out of the training '
+                            'set when --sft-val-dataset is not provided.')
+    group.add_argument('--sft-max-length', type=int, default=None,
+                       help='[swift backend] Max token length per sample. Defaults to '
+                            '--seq-length when unset.')
+    group.add_argument('--sft-truncation-strategy', type=str, default='delete',
+                       choices=['raise', 'left', 'right', 'delete', 'split'],
+                       help='[swift backend] How to handle samples exceeding --sft-max-length.')
+    group.add_argument('--sft-loss-scale', type=str, default='default+ignore_empty_think',
+                       help='[swift backend] ms-swift loss_scale spec (may be non-binary).')
+    group.add_argument('--sft-no-add-non-thinking-prefix', action='store_false',
+                       dest='sft_add_non_thinking_prefix',
+                       help='[swift backend] Disable the template non-thinking prefix.')
+    group.add_argument('--sft-packing', action='store_true', default=True,
+                       help='[swift backend] Enable best-fit-decreasing packing (default: on).')
+    group.add_argument('--sft-no-packing', action='store_false', dest='sft_packing',
+                       help='[swift backend] Disable packing (one sample per sequence).')
+    group.add_argument('--sft-packing-length', type=int, default=None,
+                       help='[swift backend] Target packed length. Defaults to --sft-max-length.')
+    group.add_argument('--sft-packing-strategy', type=str, default='binpack',
+                       choices=['binpack', 'sequential'],
+                       help='[swift backend] Packing strategy.')
+    group.add_argument('--sft-packing-num-proc', type=int, default=1,
+                       help='[swift backend] Number of packing worker processes.')
+    group.add_argument('--sft-dataset-num-proc', type=int, default=1,
+                       help='[swift backend] Number of dataset preprocessing processes.')
+    group.add_argument('--sft-pad-to-packing-length', action='store_true',
+                       help='[swift backend] Pad every pack to the full '
+                            '--sft-packing-length instead of rounding up to the '
+                            'TP/CP/FP8 alignment granularity. This trades some '
+                            'padding compute for constant microbatch shapes.')
+    group.add_argument('--sft-cache-dir', type=str, default=None,
+                       help='[swift backend] Shared directory for fully encoded samples and '
+                            'packing indices. Every training node must see the same path. '
+                            'Defaults to $MODELSCOPE_CACHE/datasets/flagscale_sft.')
+    group.add_argument('--sft-no-cache', action='store_false', dest='sft_load_from_cache_file',
+                       help='[swift backend] Disable reading and writing the shared encoded/packing cache.')
+    group.set_defaults(sft_load_from_cache_file=True)
+    ######### FlagScale End #########
     return parser
 
 

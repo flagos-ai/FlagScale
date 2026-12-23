@@ -82,6 +82,7 @@ class SFTDataset(MegatronDataset):
         pack_tokens = []
         pack_targets = []
         cu_seqlens = [0]
+        cu_seqlens_padded = [0]
         pad = tokenizer.pad
         assert not self.config.reset_position_ids
         # TODO(duncan): Track number of convs dropped and/or truncated and amount of end-padding
@@ -93,6 +94,10 @@ class SFTDataset(MegatronDataset):
 
             tokens_list = tokens.tolist()
             targets_list = targets.tolist()
+            length = min(len(tokens_list), pack_length - len(pack_tokens))
+            if not length:
+                continue
+            cu_seqlens.append(cu_seqlens[-1] + length)
 
             pack_tokens.extend(tokens_list)
             pack_targets.extend(targets_list)
@@ -108,17 +113,17 @@ class SFTDataset(MegatronDataset):
             # TODO(duncan): Consider also padding to multiple of number of tokens here. This might
             # be needed for efficiency (and potentially set via command-line argument).
 
-            cu_seqlens.append(len(pack_tokens))
+            cu_seqlens_padded.append(len(pack_tokens))
 
             # Handle any necessary truncation
-            if len(pack_tokens) >= pack_length + 1:  # +1 here to account for later alignment
+            if len(pack_tokens) >= pack_length:
                 # Truncate on the right
                 max_body = pack_length
                 pack_tokens = pack_tokens[:max_body]
                 pack_targets = pack_targets[:max_body]
                 pack_tokens.append(pad)
                 pack_targets.append(pad)
-                cu_seqlens[-1] = len(pack_tokens) - 1
+                cu_seqlens_padded[-1] = len(pack_tokens) - 1
                 break
 
         # Handle any necessary padding
@@ -126,7 +131,7 @@ class SFTDataset(MegatronDataset):
             pad_len = pack_length + 1 - len(pack_tokens)
             pack_tokens.extend([pad] * pad_len)
             pack_targets.extend([pad] * pad_len)
-            cu_seqlens[-1] = len(pack_tokens) - 1
+            cu_seqlens_padded[-1] = len(pack_tokens) - 1
 
         assert len(pack_tokens) == pack_length + 1
         assert len(pack_targets) == pack_length + 1
@@ -137,7 +142,7 @@ class SFTDataset(MegatronDataset):
 
         assert not self.config.create_attention_mask and not self.config.reset_attention_mask
         assert len(cu_seqlens) >= 2
-        return sft_batch(input_ids, labels, cu_seqlens, pad)
+        return sft_batch(input_ids, labels, cu_seqlens, cu_seqlens_padded, pad)
 
 
 def packed_position_ids(cu_seqlens, length=None):
@@ -149,14 +154,16 @@ def packed_position_ids(cu_seqlens, length=None):
     return torch.arange(length, device=boundaries.device) - starts
 
 
-def sft_batch(tokens, labels, boundaries, pad):
+def sft_batch(tokens, labels, boundaries, padded_boundaries, pad):
     """Build the common THD training sample from aligned next-token targets."""
     cu_seqlens = torch.tensor(boundaries, dtype=torch.int32)
+    cu_seqlens_padded = torch.tensor(padded_boundaries, dtype=torch.int32)
     return {
         "tokens": tokens,
         "labels": labels,
         "loss_mask": ((labels != IGNORE_INDEX) & (labels != pad)).float(),
-        "position_ids": packed_position_ids(cu_seqlens, tokens.numel()),
+        "position_ids": packed_position_ids(cu_seqlens_padded, tokens.numel()),
         "cu_seqlens": cu_seqlens,
-        "max_seqlen": cu_seqlens.diff().max(),
+        "cu_seqlens_padded": cu_seqlens_padded,
+        "max_seqlen": cu_seqlens_padded.diff().max(),
     }
