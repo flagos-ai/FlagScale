@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,6 +21,18 @@ def test_packed_length_stats_count_each_microbatch_once(monkeypatch, chunks):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(training, "_seqlen_stats_in_iteration", None)
     monkeypatch.setattr(training, "_seqlen_stats_active", False)
+
+    # get_batch_text now calls get_args / core_transformer_config_from_args /
+    # mpu / is_first_or_last_pipeline_stage at the top.  Stub them so the test
+    # stays in the non-mRoPE else branch.
+    _fake_args = SimpleNamespace(context_parallel_size=1, position_embedding_type=None)
+    _fake_config = SimpleNamespace(pipeline_model_parallel_layout=None, mtp_num_layers=0)
+    monkeypatch.setattr(train_qwen35, "get_args", lambda: _fake_args)
+    monkeypatch.setattr(train_qwen35, "core_transformer_config_from_args", lambda _: _fake_config)
+    monkeypatch.setattr(
+        train_qwen35, "mpu", SimpleNamespace(get_tensor_model_parallel_rank=lambda: 0)
+    )
+    monkeypatch.setattr(train_qwen35, "is_first_or_last_pipeline_stage", lambda *a: True)
 
     def get_batch(iterator, vp_stage):
         boundaries = next(iterator).unsqueeze(0)
