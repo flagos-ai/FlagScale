@@ -20,12 +20,32 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 source "$SCRIPT_DIR/utils.sh"
+source "$PROJECT_ROOT/.github/scripts/set_env_common.sh"
+ci_resolve_python_bin
 
 # Ensure the repo root is on PYTHONPATH so training subprocesses can import
 # top-level packages that are not shipped by `pip install .` (e.g. `tools`,
 # used by train_qwen*_vl.py). The runner appends the pre-set PYTHONPATH when
 # generating the launch script, so this propagates to the torchrun workers.
-export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
+#
+# The FlagScale training tree is a namespace overlay: it supplies
+# megatron.training while the prepared runtime supplies megatron.core.
+prepared_megatron_dir="${GITHUB_WORKSPACE:-$PROJECT_ROOT/..}/megatron-lm-fl-install"
+if [ -d "$prepared_megatron_dir" ]; then
+    export MEGATRON_INSTALL_DIR="$prepared_megatron_dir"
+    ci_configure_training_pythonpath
+else
+    export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
+fi
+export PYTHONNOUSERSITE=1
+
+# Preserve dependency paths selected by the image or environment setup.
+# Source-only Megatron installations may not exist in site-packages.
+
+# trust_remote_code tokenizers are copied into this cache. Train and benchmark
+# jobs can start together on the same runner, so a shared modules directory is
+# unsafe and can produce partial QWenTokenizer imports.
+ci_setup_isolated_hf_modules_cache
 
 # Defaults
 PLATFORM="default"
@@ -101,7 +121,7 @@ run_test() {
     fi
 
     log_info "Running: $task/$model/$config"
-    wait_for_gpu
+    wait_for_gpu || return 1
 
     # Clean old results
     # Extract exp_dir from config file and clean it
@@ -156,12 +176,18 @@ run_test() {
     # Build command as an array to avoid eval and ensure safe quoting.
     local check_results="$PROJECT_ROOT/tests/test_utils/runners/check_results.py"
     if [ -f "$check_results" ]; then
+        local python_bin
+        python_bin=$(runner_python_bin) || return 1
         local validator_cmd=(
-            python -m pytest "${check_results}::${compare_function}"
+            "$python_bin" -m pytest "${check_results}::${compare_function}"
             --path=tests/functional_tests
             "--task=$task" "--model=$model"
             "--case=$config" "--platform=$PLATFORM"
         )
+        if [ -n "${FLAGSCALE_CI_FUNCTIONAL_JUNIT:-}" ]; then
+            export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PROJECT_ROOT/.github/scripts/ci"
+            validator_cmd+=("--junitxml=$FLAGSCALE_CI_FUNCTIONAL_JUNIT" -p flagcicd_functional_pytest)
+        fi
         [ -n "$CURRENT_DEVICE" ] && validator_cmd+=("--device=$CURRENT_DEVICE")
 
         # For serve tasks, wait for the service to be fully ready before validation
@@ -276,13 +302,13 @@ get_test_configs() {
     local list="$4"
 
     local cmd=(
-        python "$SCRIPT_DIR/parse_config.py"
+        "$SCRIPT_DIR/parse_config.py"
         --platform "$PLATFORM" --device "$device"
         --type functional --task "$task"
     )
     [ -n "$model" ] && cmd+=(--model "$model")
     [ -n "$list" ] && cmd+=(--list "$list")
-    "${cmd[@]}" 2>/dev/null || echo ""
+    run_config_python "$PLATFORM" "${cmd[@]}" 2>/dev/null || echo ""
 }
 
 # Parse and run tests using helper module
@@ -298,7 +324,7 @@ run_tests_from_json() {
             log_error "FAIL: $task/$model/$config"
             failed=1
         fi
-    done < <(echo "$tests_json" | python "$SCRIPT_DIR/helpers.py" parse-test-cases)
+    done < <(echo "$tests_json" | run_config_python "$PLATFORM" "$SCRIPT_DIR/helpers.py" parse-test-cases)
 
     return $failed
 }
@@ -359,11 +385,14 @@ run_functional_tests_for_device() {
 # Validate platform
 validate_platform "$PLATFORM" "$SCRIPT_DIR" || exit 1
 
+EXIT_CODE=0
+
 # If device is specified, run for that device only
 if [ -n "$DEVICE" ]; then
     validate_device "$PLATFORM" "$DEVICE" "$SCRIPT_DIR" || exit 1
-    run_functional_tests_for_device "$DEVICE"
-    EXIT_CODE=$?
+    if ! run_functional_tests_for_device "$DEVICE"; then
+        EXIT_CODE=1
+    fi
 else
     # No device specified, run for all devices in the platform
     DEVICE_TYPES=$(get_device_types "$PLATFORM" "$SCRIPT_DIR")
@@ -376,7 +405,7 @@ else
     log_info "Running tests for all devices: $DEVICE_TYPES"
 
     # Parse device types using helper
-    DEVICES=$(echo "$DEVICE_TYPES" | python "$SCRIPT_DIR/helpers.py" parse-devices)
+    DEVICES=$(echo "$DEVICE_TYPES" | run_config_python "$PLATFORM" "$SCRIPT_DIR/helpers.py" parse-devices)
 
     OVERALL_EXIT_CODE=0
     for device in $DEVICES; do
@@ -391,11 +420,11 @@ else
 fi
 
 echo "=========================================="
-if [ $EXIT_CODE -eq 0 ]; then
+if [ "$EXIT_CODE" -eq 0 ]; then
     log_success "All tests completed"
 else
     log_error "Some tests failed"
 fi
 echo "=========================================="
 
-exit $EXIT_CODE
+exit "$EXIT_CODE"

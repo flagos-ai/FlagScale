@@ -1,0 +1,129 @@
+defaults:
+  - train: 27b
+  - _self_
+
+experiment:
+  exp_name: ${oc.env:QWEN35_EXP_NAME,qwen35_27b_enflame_throughput}
+  exp_dir: ${oc.env:QWEN35_OUTPUT_DIR,/home/xijun.gong/outputs/qwen35_27b_enflame_throughput}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_qwen35.py
+  runner:
+    type: ssh
+    backend: torchrun
+    nnodes: ${oc.env:QWEN35_NNODES,1}
+    nproc_per_node: ${oc.env:QWEN35_NPROC_PER_NODE,8}
+    ssh_port: ${oc.env:QWEN35_SSH_PORT,2222}
+    master_addr: ${oc.env:QWEN35_MASTER_ADDR,127.0.0.1}
+    master_port: ${oc.env:QWEN35_MASTER_PORT,28949}
+    no_shared_fs: false
+    rdzv_backend: static
+    hostfile: ${oc.env:QWEN35_HOSTFILE,/home/xijun.gong/hostfile.txt}
+  envs:
+    HYDRA_FULL_ERROR: 1
+    FS_PLATFORM: enflame
+    MG_FL_PREFER: enflame
+    TOPS_VISIBLE_DEVICES: ${oc.env:QWEN35_VISIBLE_DEVICES,"0,1,2,3,4,5,6,7"}
+    TORCH_DEVICE_BACKEND_AUTOLOAD: 0
+    TORCHDYNAMO_DISABLE: 1
+    TORCH_COMPILE_DISABLE: 1
+    TOKENIZERS_PARALLELISM: "false"
+    PYTHONDONTWRITEBYTECODE: 1
+    PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+    DISTRIBUTED_BACKEND: eccl
+    CUDA_DEVICE_MAX_CONNECTIONS: 1
+    NCCL_ALGO: Ring
+    CUBLAS_WORKSPACE_CONFIG: ":4096:8"
+    CUDNN_BENCHMARK: "false"
+    CUDNN_DETERMINISTIC: "true"
+    TE_FL_SKIP_CUDA: 1
+    TE_FL_PREFER: ${oc.env:TE_FL_PREFER,reference}
+    ENFLAME_FORCE_MEGATRON_PLATFORM: 1
+    ENABLE_DIAGNOSTICS: 0
+    NVTE_FRAMEWORK: pytorch
+    NVTE_APPLY_QK_LAYER_SCALING: 0
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+    NVTE_FLASH_ATTN: 0
+    NVTE_FUSED_ATTN: 0
+    NVTE_UNFUSED_ATTN: 1
+    NVTE_UnfusedDPA_Emulate_FP8: 1
+    NVTE_TORCH_COMPILE: 0
+    NVTE_WITH_NCCL_EP: 0
+    MCORE_FP8_MODE: "off"
+    OMP_NUM_THREADS: ${oc.env:OMP_NUM_THREADS,4}
+  cmds:
+    before_start: ""
+
+action: run
+
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
+
+train:
+  system:
+    distributed_backend: nccl
+    tensor_model_parallel_size: ${oc.env:QWEN35_TP,4}
+    pipeline_model_parallel_size: ${oc.env:QWEN35_PP,1}
+    context_parallel_size: ${oc.env:QWEN35_CP,1}
+    num_workers: 4
+    calculate_per_token_loss: true
+    use_flash_attn: false
+    use_distributed_optimizer: true
+    sequence_parallel: true
+    accumulate_allreduce_grads_in_fp32: true
+    no_persist_layer_norm: true
+    tp_comm_overlap: false
+    overlap_grad_reduce: false
+    overlap_param_gather: false
+    use_mcore_models: true
+    transformer_impl: transformer_engine
+    use_te: true
+    dataloader_save: ${experiment.exp_dir}/dataloader
+    precision:
+      bf16: true
+      attention_softmax_in_fp32: true
+    logging:
+      log_interval: 1
+      log_throughput: true
+    checkpoint:
+      load: ${oc.env:QWEN35_LOAD,}
+      save: ${experiment.exp_dir}/checkpoints
+      save_interval: 10000
+      ckpt_format: torch
+      no_load_optim: true
+      no_load_rng: true
+      no_save_optim: true
+      no_save_rng: true
+  model:
+    seq_length: ${oc.env:QWEN35_SEQ_LENGTH,8192}
+    max_padding_length: ${oc.env:QWEN35_SEQ_LENGTH,8192}
+    enable_variable_seq_lengths: false
+    train_iters: ${oc.env:QWEN35_TRAIN_ITERS,15}
+    micro_batch_size: ${oc.env:QWEN35_MICRO_BATCH_SIZE,2}
+    global_batch_size: ${oc.env:QWEN35_GLOBAL_BATCH_SIZE,256}
+    attention_backend: unfused
+    te_fl_prefer: ${oc.env:TE_FL_PREFER,reference}
+    te_fl_per_op: 'layernorm_fwd=reference|flagos|vendor;layernorm_bwd=reference|flagos|vendor'
+    no_masked_softmax_fusion: true
+    no_rope_fusion: true
+    no_gradient_accumulation_fusion: true
+    no_check_for_nan_in_loss_and_grad: true
+    cross_entropy_loss_fusion: false
+    freeze_LM: false
+    freeze_ViT: true
+    vision_recompute_activations: true
+    recompute:
+      recompute_granularity: full
+      recompute_method: uniform
+      recompute_num_layers: 1
+  data:
+    data_path: ${oc.env:QWEN35_DATA_PATH}
+    vision_root: ${oc.env:QWEN35_VISION_ROOT}
+    dataloader_type: external
+    split: 100,0,0
+    tokenizer:
+      tokenizer_path: ${oc.env:QWEN35_HF_PATH,/home/pretrained_models/Qwen3.5-27B}
+      extra_vocab_size: 0
+      make_vocab_size_divisible_by: 64

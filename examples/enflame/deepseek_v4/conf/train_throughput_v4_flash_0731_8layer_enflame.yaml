@@ -1,0 +1,217 @@
+defaults:
+  - _self_
+
+experiment:
+  exp_name: ${oc.env:DSV4_EXP_NAME,deepseek_v4_flash_0731_8layer_enflame_throughput}
+  exp_dir: ${oc.env:DSV4_OUTPUT_DIR,/home/xijun.gong/outputs/deepseek_v4_flash_0731_8layer_enflame}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: ./flagscale/train/megatron/train_deepseek_v4.py
+  runner:
+    type: ssh
+    backend: torchrun
+    nnodes: ${oc.env:DSV4_NNODES,1}
+    nproc_per_node: ${oc.env:DSV4_NPROC_PER_NODE,8}
+    ssh_port: ${oc.env:DSV4_SSH_PORT,2222}
+    master_addr: ${oc.env:DSV4_MASTER_ADDR,127.0.0.1}
+    master_port: ${oc.env:DSV4_MASTER_PORT,28960}
+    no_shared_fs: false
+    rdzv_backend: static
+    hostfile: ${oc.env:DSV4_HOSTFILE,/home/xijun.gong/hostfile.txt}
+  envs:
+    HYDRA_FULL_ERROR: 1
+    FS_PLATFORM: enflame
+    MG_FL_PREFER: enflame
+    TOPS_VISIBLE_DEVICES: ${oc.env:DSV4_VISIBLE_DEVICES,"0,1,2,3,4,5,6,7"}
+    TORCH_DEVICE_BACKEND_AUTOLOAD: 0
+    TORCHDYNAMO_DISABLE: 1
+    TORCH_COMPILE_DISABLE: 1
+    TOKENIZERS_PARALLELISM: "false"
+    PYTHONDONTWRITEBYTECODE: 1
+    PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+    DISTRIBUTED_BACKEND: eccl
+    CUDA_DEVICE_MAX_CONNECTIONS: 1
+    NCCL_ALGO: Ring
+    CUBLAS_WORKSPACE_CONFIG: ":4096:8"
+    CUDNN_BENCHMARK: "false"
+    CUDNN_DETERMINISTIC: "true"
+    TE_FL_SKIP_CUDA: 1
+    TE_FL_PREFER: ${oc.env:TE_FL_PREFER,reference}
+    ENFLAME_FORCE_MEGATRON_PLATFORM: 1
+    ENFLAME_ENABLE_AUTO_MIGRATION: 1
+    ENABLE_DIAGNOSTICS: 0
+    NVTE_FRAMEWORK: pytorch
+    NVTE_APPLY_QK_LAYER_SCALING: 0
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+    NVTE_FLASH_ATTN: 0
+    NVTE_FUSED_ATTN: 0
+    NVTE_UNFUSED_ATTN: 1
+    NVTE_UnfusedDPA_Emulate_FP8: 1
+    NVTE_TORCH_COMPILE: 0
+    NVTE_WITH_NCCL_EP: 0
+    MCORE_FP8_MODE: "off"
+    OMP_NUM_THREADS: ${oc.env:OMP_NUM_THREADS,4}
+  cmds:
+    before_start: ""
+
+action: run
+
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
+
+train:
+  system:
+    distributed_backend: nccl
+    tensor_model_parallel_size: ${oc.env:DSV4_TP,1}
+    pipeline_model_parallel_size: ${oc.env:DSV4_PP,2}
+    pipeline_model_parallel_layout: "${oc.env:DSV4_PP_LAYOUT,Et*4|t*4L}"
+    context_parallel_size: ${oc.env:DSV4_CP,1}
+    expert_model_parallel_size: ${oc.env:DSV4_EP,2}
+    expert_tensor_parallel_size: ${oc.env:DSV4_ETP,1}
+    num_workers: 4
+    calculate_per_token_loss: true
+    attention_backend: unfused
+    no_dsa_kernel_fusion: true
+    dsa_indexer_use_sparse_loss: false
+    moe_router_fusion: false
+    moe_permute_fusion: false
+    use_fused_mhc: false
+    use_flash_attn: false
+    use_distributed_optimizer: true
+    sequence_parallel: false
+    overlap_grad_reduce: false
+    overlap_param_gather: false
+    use_mcore_models: true
+    transformer_impl: transformer_engine
+    disable_bias_linear: true
+    enable_experimental: true
+    finetune: true
+    sft: true
+    manual_gc: false
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    no_check_for_nan_in_loss_and_grad: true
+    cross_entropy_loss_fusion: false
+    distributed_timeout_minutes: 60
+    precision:
+      bf16: true
+      attention_softmax_in_fp32: true
+      accumulate_allreduce_grads_in_fp32: true
+      main_grads_dtype: fp32
+      main_params_dtype: fp32
+      exp_avg_dtype: bf16
+      exp_avg_sq_dtype: bf16
+    logging:
+      log_interval: 1
+      logging_level: 20
+      timing_log_level: 0
+      log_throughput: true
+      log_timers_to_tensorboard: true
+      log_memory_to_tensorboard: true
+      log_validation_ppl_to_tensorboard: true
+      log_num_zeros_in_grad: true
+      log_memory_interval: 10
+    checkpoint:
+      load: ${oc.env:DSV4_LOAD,}
+      save: ${experiment.exp_dir}/checkpoints
+      save_interval: 10000
+      ckpt_format: torch
+      no_load_optim: true
+      no_load_rng: true
+      no_save_optim: true
+      no_save_rng: true
+  model:
+    num_layers: ${oc.env:DSV4_NUM_LAYERS,8}
+    hidden_size: 4096
+    num_attention_heads: 64
+    kv_channels: 512
+    max_position_embeddings: ${oc.env:DSV4_MAX_POSITION_EMBEDDINGS,1048576}
+    original_max_position_embeddings: 65536
+    normalization: RMSNorm
+    norm_epsilon: 1.0e-06
+    swiglu: true
+    untie_embeddings_and_output_weights: true
+    position_embedding_type: rope
+    rotary_base: 10000
+    rotary_scaling_factor: 16
+    mscale: 1.0
+    mscale_all_dim: 0.0
+    multi_latent_attention: true
+    q_lora_rank: 1024
+    qk_pos_emb_head_dim: 64
+    v_head_dim: 512
+    o_groups: 8
+    o_lora_rank: 1024
+    experimental_attention_variant: dsv4_hybrid
+    csa_window_size: 128
+    csa_compress_ratios: "${oc.env:DSV4_CSA_COMPRESS_RATIOS,[0,0,4,128,4,128,4,128]}"
+    csa_compress_rotary_base: 160000
+    dsa_indexer_n_heads: 64
+    dsa_indexer_head_dim: 128
+    dsa_indexer_topk: 512
+    dsa_indexer_loss_coeff: 0.01
+    num_experts: 256
+    moe_ffn_hidden_size: 2048
+    moe_shared_expert_intermediate_size: 2048
+    moe_router_load_balancing_type: seq_aux_loss
+    moe_router_topk: 6
+    moe_aux_loss_coeff: 0.0001
+    moe_router_topk_scaling_factor: 1.5
+    moe_router_score_function: sqrtsoftplus
+    moe_router_enable_expert_bias: true
+    moe_router_bias_update_rate: 0.001
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: alltoall
+    moe_grouped_gemm: true
+    activation_func_clamp_value: 10.0
+    enable_hyper_connections: true
+    num_residual_streams: 4
+    mhc_sinkhorn_iterations: 20
+    mtp_num_layers: 0
+    seed: 42
+    seq_length: ${oc.env:DSV4_SEQ_LENGTH,1024}
+    micro_batch_size: ${oc.env:DSV4_MICRO_BATCH_SIZE,1}
+    global_batch_size: ${oc.env:DSV4_GLOBAL_BATCH_SIZE,32}
+    train_iters: ${oc.env:DSV4_TRAIN_ITERS,15}
+    eval_iters: 0
+    eval_interval: 10000
+    init_method_std: 0.02
+    attention_dropout: 0.0
+    hidden_dropout: 0.0
+    te_fl_prefer: ${oc.env:TE_FL_PREFER,reference}
+    te_fl_per_op: 'layernorm_fwd=reference|flagos|vendor;layernorm_bwd=reference|flagos|vendor'
+    no_masked_softmax_fusion: true
+    no_rope_fusion: true
+    no_gradient_accumulation_fusion: true
+    chunked_cross_entropy: false
+    optimizer:
+      clip_grad: 1.0
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      use_precision_aware_optimizer: true
+      lr_scheduler:
+        lr: 3.9e-06
+        min_lr: 3.9e-07
+        lr_warmup_init: 3.9e-07
+        lr_decay_style: cosine
+        lr_decay_iters: ${oc.env:DSV4_TRAIN_ITERS,15}
+        lr_warmup_iters: 1
+  data:
+    data_path: ${oc.env:DSV4_DATA_PATH,}
+    split: "100,0,0"
+    mock_data: false
+    no_mmap_bin_files: true
+    dataloader_inter_document_masking: false
+    reset_attention_mask: false
+    reset_position_ids: false
+    no_create_attention_mask_in_dataloader: true
+    tokenizer:
+      tokenizer_type: SFTTokenizer
+      tokenizer_model: ${oc.env:DSV4_TOKENIZER_PATH}
+      sft_tokenizer_prompt_format: default
+      actual_vocab_size: 129280
+      make_vocab_size_divisible_by: 3232

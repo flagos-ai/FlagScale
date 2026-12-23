@@ -15,6 +15,8 @@
 import json
 import time
 
+import pytest
+
 from flagscale.train import gpu_heartbeat
 from flagscale.train.gpu_heartbeat import GpuProgressHeartbeat
 
@@ -74,7 +76,11 @@ def test_background_publisher_does_not_manufacture_gpu_progress(tmp_path):
     assert {record["progress_seq"] for record in records} == {0}
 
 
-def test_publisher_reports_progress_marked_by_training_hook(tmp_path):
+@pytest.mark.parametrize("visible_devices,expected_token", [("", "1"), ("0,1", "1"), ("4,5", "5")])
+def test_publisher_reports_progress_marked_by_training_hook(
+    tmp_path, monkeypatch, visible_devices, expected_token
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible_devices)
     runtime = _runtime(tmp_path)
     runtime.start()
     runtime.mark_progress("train", iteration=3)
@@ -88,5 +94,43 @@ def test_publisher_reports_progress_marked_by_training_hook(tmp_path):
     assert progressed[-1]["phase"] == "train"
     assert progressed[-1]["assigned_gpu"] == {
         "visible_ordinal": 1,
-        "device_token": "1",
+        "device_token": expected_token,
     }
+
+
+def test_checkpoint_lifecycle_is_flushed_without_waiting_for_periodic_heartbeat(tmp_path):
+    runtime = _runtime(tmp_path, interval=60)
+    runtime.start()
+    runtime.set_phase("train")
+
+    checkpoint_id = runtime.checkpoint_start(iteration=17)
+    records = [json.loads(line) for line in runtime.path.read_text().splitlines()]
+    started = [record for record in records if record["event"] == "checkpoint_start"]
+
+    assert len(started) == 1
+    assert started[0]["checkpoint_active"] is True
+    assert started[0]["checkpoint_id"] == checkpoint_id
+    assert started[0]["iteration"] == 17
+    assert started[0]["phase"] == "checkpointing"
+
+    assert runtime.checkpoint_end() == checkpoint_id
+    records = [json.loads(line) for line in runtime.path.read_text().splitlines()]
+    ended = [record for record in records if record["event"] == "checkpoint_end"]
+
+    assert len(ended) == 1
+    assert ended[0]["checkpoint_active"] is False
+    assert ended[0]["checkpoint_id"] == checkpoint_id
+    assert ended[0]["phase"] == "train"
+    assert ended[0]["progress_seq"] == 1
+    runtime.stop()
+
+
+def test_checkpoint_end_without_start_does_not_write_transition(tmp_path):
+    runtime = _runtime(tmp_path, interval=60)
+    runtime.start()
+
+    assert runtime.checkpoint_end() is None
+    runtime.stop()
+
+    records = [json.loads(line) for line in runtime.path.read_text().splitlines()]
+    assert not any(record["event"] == "checkpoint_end" for record in records)

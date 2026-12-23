@@ -116,6 +116,32 @@ def convert_to_qwen2vl_content(
     return contents
 
 
+def encode_tool_chat(tokenizer, messages, tools):
+    """Supervise assistant calls and answers using Qwen's native generation spans.
+
+    Prepared ChatML records carry a list of function schemas in ``tools`` and
+    HF messages in ``conversations``. Each assistant tool_calls message is
+    followed by a recorded tool response. No tools are executed by the loader.
+    """
+    encoded = tokenizer.apply_chat_template(
+        messages,
+        tools=tools,
+        tokenize=True,
+        return_dict=True,
+        return_assistant_tokens_mask=True,
+        return_tensors="np",
+    )
+    ids = encoded["input_ids"][0]
+    if "assistant_masks" not in encoded:
+        raise ValueError("Tool training requires a template with assistant generation masks")
+    mask = np.asarray(encoded["assistant_masks"], dtype=bool).reshape(-1)
+    # A template without generation blocks may silently produce an empty mask.
+    spans = np.count_nonzero(np.diff(mask.astype(np.int8), prepend=0) == 1)
+    if mask.shape != ids.shape or spans != sum(m["role"] == "assistant" for m in messages):
+        raise ValueError("Expected one template generation span per assistant call or reply")
+    return ids, np.where(mask, ids, IGNORE_IDX)
+
+
 class TaskEncoder(
     DefaultTaskEncoder[VQASample | ChatMLSample, ImageTaskSample, VQATaskBatch, dict]
 ):
@@ -245,7 +271,7 @@ class TaskEncoder(
 
         return image
 
-    def encode_chatml(self, sample: ChatMLSample):
+    def _load_visuals(self, sample, source_metadata):
         # # TODO: modify get_visual_transform to add more augmentations
         # imgs = [get_visual_transform(os.path.join(self.vision_root, img))[0] for img in sample.imgs]
         # videos = [
@@ -260,6 +286,14 @@ class TaskEncoder(
         # flattened_imgs, image_thw_grids = self._flatten_visual_inputs(imgs, is_image=True)
         # flattened_videos, video_thw_grids = self._flatten_visual_inputs(videos, is_image=False)
 
+        # Only the opt-in LlamaFactory converter emits this marker. Existing
+        # ChatML/VQA image loading keeps its original PIL behavior.
+        lf_source = (
+            source_metadata.get("source_dataset")
+            if isinstance(source_metadata, dict)
+            and source_metadata.get("input_format") == "llamafactory"
+            else None
+        )
         #######################################################################################
         # NOTE(lizhiyu): use the transformers processor
         if sample.imgs is not None and len(sample.imgs) > 0:
@@ -267,7 +301,14 @@ class TaskEncoder(
             for img in sample.imgs:
                 img_path = os.path.join(self.vision_root, img)
                 try:
-                    image = PIL.Image.open(img_path)
+                    if lf_source is not None:
+                        from tools.datasets.qwenvl.remote_sensing_images import (
+                            open_remote_sensing_image,
+                        )
+
+                        image = open_remote_sensing_image(img_path, lf_source)
+                    else:
+                        image = PIL.Image.open(img_path)
                     image = self._preprocess_image(
                         image=image,
                         image_max_pixels=getattr(
@@ -322,18 +363,9 @@ class TaskEncoder(
             video_thw_grids = []
         #######################################################################################
 
-        # NOTE: generate qwen2vl conversations
-        conversation = (
-            json.loads(sample.conversation)
-            if isinstance(sample.conversation, (str, bytes))
-            else sample.conversation
-        )
-        second_per_grid_ts = [1 / 2.0] * len(video_thw_grids)
-        if "conversations" in conversation:
-            second_per_grid_ts = conversation.get("second_per_grid_ts", second_per_grid_ts)
-            second_per_grid_ts = [float(i) for i in second_per_grid_ts]
-            conversation = conversation["conversations"]
+        return flattened_imgs, flattened_videos, image_thw_grids, video_thw_grids
 
+    def _encode_dialogue(self, conversation, sample):
         role_key = "from" if "from" in conversation[0] else "role"
         content_key = "value" if "from" in conversation[0] else "content"
 
@@ -437,6 +469,35 @@ class TaskEncoder(
                 target[offset : offset + assistant_generation_prefix] = pad_token_id
             offset += n_tokens
         # current "target" don't pad vision token.
+        return input_ids, target
+
+    def encode_chatml(self, sample: ChatMLSample):
+        source_metadata = (
+            json.loads(sample.conversation)
+            if isinstance(sample.conversation, (str, bytes))
+            else sample.conversation
+        )
+        flattened_imgs, flattened_videos, image_thw_grids, video_thw_grids = self._load_visuals(
+            sample, source_metadata
+        )
+        conversation = source_metadata
+        second_per_grid_ts = [1 / 2.0] * len(video_thw_grids)
+        if "conversations" in conversation:
+            second_per_grid_ts = conversation.get("second_per_grid_ts", second_per_grid_ts)
+            second_per_grid_ts = [float(i) for i in second_per_grid_ts]
+            conversation = conversation["conversations"]
+
+        if (
+            isinstance(source_metadata, dict)
+            and source_metadata.get("input_format") == "llamafactory"
+            and source_metadata.get("tools")
+        ):
+            input_ids, target = encode_tool_chat(
+                self.tokenizer, conversation, source_metadata["tools"]
+            )
+        else:
+            input_ids, target = self._encode_dialogue(conversation, sample)
+        pad_token_id = IGNORE_IDX
 
         # NOTE: expand image_pad & video_pad
         merge_length = self.merge_size**2  # 2**2 = 4

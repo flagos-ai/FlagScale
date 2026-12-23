@@ -257,7 +257,7 @@ jobs:
 
             test_roles=$(jq -c '.test_roles // []' <<< "$entry")
             if [ "$(jq -r 'type' <<< "$test_roles")" != array ] || \
-               ! jq -e 'all(.[]; . == "train" or . == "inference")' \
+               ! jq -e 'all(.[]; . == "train")' \
                <<< "$test_roles" >/dev/null; then
               echo "::error::Invalid test_roles: ${PLATFORM}/${task}"
               exit 1
@@ -267,9 +267,6 @@ jobs:
               required_roles=()
               if jq -e 'index("train") != null' <<< "$test_roles" >/dev/null; then
                 required_roles+=(train)
-              fi
-              if jq -e 'index("inference") != null' <<< "$test_roles" >/dev/null; then
-                required_roles+=(inference serve)
               fi
               reference_role="${required_roles[0]}"
               for role in "${required_roles[@]}"; do
@@ -640,26 +637,38 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  tests:
-    name: Test ${{ inputs.platform }} images
+  prepare_test_dependencies:
+    name: Prepare ${{ inputs.platform }} test dependencies
     needs: [configure, build]
     if: >-
       always() &&
       inputs.run_tests &&
       needs.configure.result == 'success' &&
       (needs.build.result == 'success' || needs.build.result == 'skipped')
+    uses: ./.github/workflows/prepare_dependencies.yml
+    with:
+      platform: ${{ needs.configure.outputs.platform }}
+      image_override: ${{ needs.configure.outputs.train_image }}
+      train_pkg_mgr: ${{ needs.configure.outputs.train_pkg_mgr }}
+      train_env_name: ${{ needs.configure.outputs.train_env_name }}
+      train_env_path: ${{ needs.configure.outputs.train_env_path }}
+
+  tests:
+    name: Test ${{ inputs.platform }} images
+    needs: [configure, build, prepare_test_dependencies]
+    if: >-
+      always() &&
+      inputs.run_tests &&
+      needs.configure.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.prepare_test_dependencies.result == 'success'
     uses: ./.github/workflows/all_tests_common.yml
     secrets: inherit
     with:
       platform: ${{ needs.configure.outputs.platform }}
       ci_train_image: ${{ needs.configure.outputs.train_image }}
-      ci_inference_image: ${{ needs.configure.outputs.inference_image }}
       train_pkg_mgr: ${{ needs.configure.outputs.train_pkg_mgr }}
       train_env_name: ${{ needs.configure.outputs.train_env_name }}
       train_env_path: ${{ needs.configure.outputs.train_env_path }}
-      inference_pkg_mgr: ${{ needs.configure.outputs.inference_pkg_mgr }}
-      inference_env_name: ${{ needs.configure.outputs.inference_env_name }}
-      inference_env_path: ${{ needs.configure.outputs.inference_env_path }}
-      serve_pkg_mgr: ${{ needs.configure.outputs.serve_pkg_mgr }}
-      serve_env_name: ${{ needs.configure.outputs.serve_env_name }}
-      serve_env_path: ${{ needs.configure.outputs.serve_env_path }}
+      megatron_cache_key: ${{ needs.prepare_test_dependencies.outputs.megatron_cache_key }}
+      te_fl_cache_key: ${{ needs.prepare_test_dependencies.outputs.te_fl_cache_key }}

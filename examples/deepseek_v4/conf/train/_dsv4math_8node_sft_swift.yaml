@@ -1,0 +1,277 @@
+# DeepSeek-V4-Flash-0731 BF16 SFT, 8 nodes / 64 GPUs, 24h budget.
+#
+# Model, precision, attention, routing, recompute and optimizer math are the
+# ones validated by the 64-GPU and 128-GPU swift SFT runs
+# (outputs/dsv4-flash-sft-64gpu-swift, outputs/dsv4-flash-sft-swift-128) and
+# match the converted mcore checkpoint at
+# /public/lijun/models/DeepSeek-V4-Flash-0731-mcore-bf16 (43 layers, MTP off,
+# 3 Hash-MoE layers, padded_vocab_size 129280).
+#
+# TP1 x PP8 x CP8 x DP1 = 64 GPUs, EP8, no virtual pipeline stages.
+# Global batch 64 accumulates 64 microbatches; each CP shard has 2048 rows.
+# Official-checkpoint validation measured 44.5 s/step on the small data subset.
+# 1900 steps target approximately 24h including startup and four model saves.
+system:
+  # Explicitly preserve the Megatron seed used by the original SFT experiment.
+  seed: 1234
+  attention_backend: flash
+  # Required by DSv4 packed context parallelism; default zigzag is invalid.
+  attention_cp_layout: contiguous
+  disable_bias_linear: true
+  qk_layernorm: true
+  dsa_kernel_backend: cudnn
+  dsa_indexer_use_sparse_loss: true
+  moe_router_fusion: true
+  moe_permute_fusion: true
+  use_fused_mhc: true
+  # Triton mHC kernels. Peak memory at PP8 x CP8 with native mHC is ~43 GB/GPU,
+  # leaving room for the autotuning that OOMed at PP4.
+  mhc_fused_backend: triton
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 8
+  # NON-INTERLEAVED: 8 physical stages, 43 layers = 5+6+5+6+5+6+5+5.
+  # Each PP rank owns 5-6 layers; embedding on PP0, loss on PP7.
+  pipeline_model_parallel_layout: Et*5|t*6|t*5|t*6|t*5|t*6|t*5|t*5L
+  # 16K / CP8 = 2048 local token rows.
+  context_parallel_size: 8
+  expert_model_parallel_size: 8
+  expert_tensor_parallel_size: 1
+  use_distributed_optimizer: true
+  overlap_grad_reduce: true
+  # Disable asynchronous parameter gathering for the memory-headroom retry.
+  # Preserve precision and PP4/VPP2; measure throughput after successful startup.
+  overlap_param_gather: false
+  recompute_granularity: full
+  fine_grained_activation_offloading: false
+  min_offloaded_tensor_size: 1048576
+  cuda_graph_impl: none
+  use_mcore_models: true
+  use_flash_attn: true
+  no_check_for_nan_in_loss_and_grad: false
+  cross_entropy_loss_fusion: true
+  manual_gc: true
+  manual_gc_interval: 10
+  precision:
+    bf16: true
+    main_grads_dtype: fp32
+    main_params_dtype: fp32
+    exp_avg_dtype: bf16
+    exp_avg_sq_dtype: bf16
+  checkpoint:
+    load: /public/lijun/models/DeepSeek-V4-Flash-0731-mcore-bf16
+    save: ${experiment.exp_dir}/checkpoints
+    ckpt_format: torch_dist
+    auto_detect_ckpt_format: true
+    # Model-only: the optimizer/RNG state is never loaded nor saved, so each
+    # checkpoint is the weights alone (530 GB).
+    no_load_optim: true
+    no_load_rng: true
+    no_save_optim: true
+    # Save at steps 475, 950, 1425 and 1900: four model-only checkpoints.
+    save_interval: 475
+    async_save: false
+    dist_ckpt_strictness: log_all
+  finetune: true
+  logging:
+    log_throughput: true
+    log_interval: 1
+    logging_level: 20
+    log_timers_to_tensorboard: true
+    log_memory_to_tensorboard: true
+    log_validation_ppl_to_tensorboard: true
+    tensorboard_dir: ${experiment.exp_dir}/tensorboard
+    wandb_project: dsv4-sft
+    wandb_exp_name: ${experiment.exp_name}-${now:%Y%m%d-%H%M%S}
+    wandb_mode: offline
+    wandb_save_dir: ${experiment.exp_dir}/wandb
+    tensorboard_log_interval: 1
+    timing_log_level: 0
+    nvtx_ranges: true
+  enable_experimental: true
+  recompute_method: uniform
+  # One checkpoint segment per 5/6-layer virtual stage saves activation
+  # boundary memory; the core clamps the final segment to its actual length.
+  recompute_num_layers: 1
+  distributed_timeout_minutes: 60
+  high_priority_a2a_comm_stream: true
+  # check_weight_hash_across_dp_replicas_interval: 50
+  profile: false
+  profile_step_start: 10
+  profile_step_end: 11
+  # Must all be < 64.
+  profile_ranks:
+  - 0
+  - 34
+  - 40
+  - 42
+  - 46
+  - 63
+  use_pytorch_profiler: false
+  record_shapes: false
+  sft: true
+  # Packed CP requirement: each CP rank carries a different amount of padding,
+  # so the loss is normalized by the real token count rather than a per-rank
+  # mean. Required by the DSv4 packed-CP preflight contract.
+  calculate_per_token_loss: true
+  # Explicit, matching the converted checkpoint.
+  moe_n_hash_layers: 3
+  mtp_num_layers: 0
+model:
+  num_layers: 43
+  hidden_size: 4096
+  num_attention_heads: 64
+  kv_channels: 512
+  # Must stay at the checkpoint's values: max_position_embeddings 1048576 with
+  # rotary_scaling_factor 16 and original_max_position_embeddings 65536 is the
+  # YaRN configuration the released weights were trained under. Lowering
+  # max_position_embeddings alongside seq_length would silently change the
+  # rotation and corrupt the loaded weights' behaviour.
+  max_position_embeddings: 1048576
+  normalization: RMSNorm
+  norm_epsilon: 1.0e-06
+  swiglu: true
+  untie_embeddings_and_output_weights: true
+  position_embedding_type: rope
+  rotary_base: 10000
+  multi_latent_attention: true
+  q_lora_rank: 1024
+  qk_pos_emb_head_dim: 64
+  v_head_dim: 512
+  rotary_scaling_factor: 16
+  mscale: 1.0
+  mscale_all_dim: 0.0
+  o_groups: 8
+  o_lora_rank: 1024
+  original_max_position_embeddings: 65536
+  experimental_attention_variant: dsv4_hybrid
+  csa_window_size: 128
+  csa_compress_ratios: '[0,0,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4]'
+  csa_compress_rotary_base: 160000
+  dsa_indexer_n_heads: 64
+  dsa_indexer_head_dim: 128
+  dsa_indexer_topk: 512
+  dsa_indexer_loss_coeff: 0.01
+  num_experts: 256
+  moe_ffn_hidden_size: 2048
+  moe_shared_expert_intermediate_size: 2048
+  moe_router_load_balancing_type: seq_aux_loss
+  moe_router_topk: 6
+  # Lower than the 128-GPU recipe's 0.001: a single epoch over a pretrained
+  # checkpoint barely moves routing, and 0.0001 is what the 8-node/64-GPU twin
+  # used. Raise it if you see expert collapse in tensorboard.
+  moe_aux_loss_coeff: 0.0001
+  moe_router_topk_scaling_factor: 1.5
+  moe_router_score_function: sqrtsoftplus
+  moe_router_enable_expert_bias: true
+  moe_router_bias_update_rate: 0.001
+  activation_func_clamp_value: 10.0
+  enable_hyper_connections: true
+  num_residual_streams: 4
+  mhc_sinkhorn_iterations: 20
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  seq_length: 16384
+  micro_batch_size: 1
+  # DP1, micro batch 1: 64 accumulated microbatches per optimizer step.
+  global_batch_size: 64
+  moe_token_dispatcher_type: alltoall
+  moe_hybridep_num_sms: 32
+  moe_grouped_gemm: true
+  moe_router_dtype: fp32
+  optimizer:
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 0.5
+    overlap_cpu_optimizer_d2h_h2d: true
+    lr_scheduler:
+      # Conservative starting LR for full-parameter SFT of the official
+      # post-trained reasoning/instruct checkpoint.
+      lr: 1.0e-06
+      min_lr: 1.0e-07
+      lr_warmup_init: 1.0e-07
+      lr_decay_style: cosine
+      # Omit lr_decay_iters: Megatron defaults it to train_iters.
+      # Warmup is 3% of that scheduling horizon, not wall-clock time.
+      # Mutually exclusive with a nonzero lr_warmup_iters.
+      lr_warmup_fraction: 0.03
+    weight_decay: 0.1
+    clip_grad: 1.0
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    use_precision_aware_optimizer: true
+  transformer_impl: transformer_engine
+  # 1900 x 44.5s is 23.49h of training; startup and four saves add overhead.
+  train_iters: 1900
+  # Duration includes startup and intermediate saves; final save follows exit.
+  exit_duration_in_mins: 1430
+  init_method_std: 0.02
+  eval_iters: 0
+  eval_interval: 2000
+  nccl_communicator_config_path: ${experiment.repo_dir}/examples/deepseek_v4/conf/ep-cta16-nccl.yaml
+  # 0 disables the exit-at-interval path; only train_iters or the duration
+  # exit terminate this run.
+  exit_interval: 0
+data:
+  # ms-swift online SFT backend: jsonl is loaded, templated with the
+  # per-message loss mask and bin-packed at runtime. No offline .bin.
+  sft_data_backend: swift
+  # HF model dir providing tokenizer + template only (this one has the
+  # tokenizer files; the weights come from system.checkpoint.load).
+  sft_model_dir: /public-nvme/flagscale/lizhiyu/DeepSeek-V4-Flash-0731
+  sft_model_type: deepseek_v4
+  sft_template: deepseek_v4_flash
+  # All four sources, natural proportions, one pass each. The list is
+  # concatenated and then shuffled by the cyclic random sampler, so order in
+  # this list does not bias the update stream.
+  #
+  # Weights are deliberately NOT rebalanced towards science: GPQA Diamond is
+  # already the largest share here (55% of tokens from OpenScienceReasoning-2,
+  # whose rows were kept only when the final answer matched the reference
+  # letter), and over-weighting one verified-but-single-teacher source is the
+  # classic way to lose MATH-500 accuracy. If you want a different mix, use
+  # ms-swift's "#N" suffix instead of repeating files, e.g.
+  #   .../science/train.jsonl#500000
+  # (N > file length repeat-samples; see
+  # flagscale/train/megatron/data/swift/dataset/utils.py:sample_dataset).
+  #
+  # Val split: use the val.jsonl next to each train.jsonl, never in this list.
+  sft_dataset:
+    - /public/lizhiyu/data/math500/dsv4/processed/ms_swift_aligned_20261212/openr1/train.jsonl
+    - /public/lizhiyu/data/math500/dsv4/processed/ms_swift_aligned_20261212/deepmath/train.jsonl
+    - /public/lizhiyu/data/math500/dsv4/processed/ms_swift_aligned_20261212/science_4opt/train.jsonl
+    - /public/lizhiyu/data/math500/dsv4/processed/ms_swift_aligned_20261212/openthoughts/train.jsonl
+  sft_max_length: 16384
+  # Preserve complete reasoning samples; pack shorter samples up to 16K.
+  sft_packing_length: 16384
+  sft_truncation_strategy: delete
+  # Binary mask: `default` supervises assistant tokens; `ignore_empty_think`
+  # drops empty thinking prefixes. A non-binary spec would emit a per-token
+  # loss_scale tensor and activate the CP-slice path, which the reference runs
+  # keep dormant.
+  sft_loss_scale: default+ignore_empty_think
+  sft_packing_strategy: binpack
+  # Pad every pack to sft_packing_length. Required by the packed CSA path:
+  # its torch.compile(fullgraph=True) helpers take derived sizes as Python
+  # ints, so variable pack lengths build a new graph each time, hit
+  # recompile_limit and abort with FailOnRecompileLimitHit. Costs some padding
+  # compute; also makes every PP stage's P2P tensor shape constant.
+  sft_pad_to_packing_length: true
+  sft_packing_num_proc: 16
+  # Encoding 604K rows is the long pole of the first launch. The node has 192
+  # cores and ~2 TB RAM; 32 workers measured fine on the 16-node run with 8.
+  sft_dataset_num_proc: 32
+  # MUST be on shared storage (the default is node-local and every other node
+  # then fails with 'Swift SFT encoded cache is not visible on rank N').
+  # Keeping it under this experiment's root means a restart (which only
+  # reloads checkpoint + cache) skips the ~1-2h encode. Delete the directory
+  # to force a rebuild; the cache key covers dataset file identity, tokenizer
+  # files, template, max_length, truncation, loss_scale, CP and seed.
+  sft_cache_dir: /public/lizhiyu/push-hub/FlagScale/outputs/dsv4-flash-gpqa-math-sft/sft_cache
+  dataloader_type: cyclic
+  # Shuffle globally before distributing packs across DP ranks.
+  no_data_sharding: true
+  tokenizer:
+    # Include added tokens: Hash-MoE tid2eid must match checkpoint vocab 129280.
+    tokenizer_type: DeepSeekV4TokenizerFS
+    tokenizer_path: /public-nvme/flagscale/lizhiyu/DeepSeek-V4-Flash-0731
+    vocab_size: 129280
+    make_vocab_size_divisible_by: 64
