@@ -632,6 +632,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
             load_from_cache_file=args.sft_load_from_cache_file,
             cache_dir=args.sft_cache_dir,
             data_seed=args.seed,
+            dataset_shuffle=getattr(args, "sft_dataset_shuffle", False),
+            use_text_config=getattr(args, "enable_vision", None) is False,
         )
         print_rank_0("> building ms-swift online SFT datasets ...")
         train_ds, valid_ds = build_swift_sft_datasets(swift_config)

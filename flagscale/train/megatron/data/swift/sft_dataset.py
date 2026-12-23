@@ -23,11 +23,12 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
+import numpy as np
 import torch.distributed as dist
 
 from megatron.training import print_rank_0
 
-from ._utils import disable_safe_ddp_synchronization, get_cache_dir
+from ._utils import disable_safe_ddp_synchronization, get_cache_dir, get_seed
 
 _ENCODED_CACHE_VERSION = 1
 _PACKING_CACHE_VERSION = 2
@@ -82,6 +83,8 @@ class SwiftSFTConfig:
     cache_dir: Optional[str] = None
     strict: bool = False
     data_seed: int = 42
+    dataset_shuffle: bool = False
+    use_text_config: bool = False
 
     def __post_init__(self):
         if self.packing_length is None:
@@ -179,6 +182,8 @@ def _cache_manifest(config: SwiftSFTConfig, dataset_paths: List[str], *, is_trai
         "context_parallel_size": config.context_parallel_size,
         "split_dataset_ratio": config.split_dataset_ratio if is_train else 0.0,
         "data_seed": config.data_seed,
+        "dataset_shuffle": is_train and config.dataset_shuffle,
+        "use_text_config": config.use_text_config,
         "strict": config.strict,
     }
 
@@ -240,7 +245,9 @@ def _build_template(config: SwiftSFTConfig):
 
     # Only the tokenizer plus a handful of config-derived fields are needed to
     # encode; see processor.py for why swift.model is not used here.
-    processor = build_processor(config.model_dir, config.model_type, config.template)
+    processor = build_processor(
+        config.model_dir, config.model_type, config.template, use_text_config=config.use_text_config
+    )
     # ms-swift arg-level ``delete`` means "drop over-long samples". The template
     # itself only accepts raise/left/right/split, so (matching ms-swift
     # ``template_args.py``) we map ``delete`` -> ``raise`` here; over-long rows
@@ -294,23 +301,35 @@ class SwiftSFTDataset:
         encoded_key = _manifest_key(manifest)
         encoded_cache_path = os.path.join(cache_root, "encoded", encoded_key)
 
-        def build_encoded_dataset():
+        def encode_rows():
             # Online load + `#N` sampling + concat. split_dataset_ratio only
             # makes sense for the training split (val is passed explicitly).
             split_ratio = config.split_dataset_ratio if is_train else 0.0
-            # This function is called by global rank 0 only. Disable the older,
-            # nested dataset barriers; the outer status broadcast below is the
-            # single synchronization point for all ranks.
+            # Only rank zero encodes with a shared cache. Without one, all ranks encode.
             with disable_safe_ddp_synchronization():
+                random_state = np.random.RandomState(config.data_seed)
                 train_dataset, _ = load_dataset(
                     dataset_paths,
                     split_dataset_ratio=split_ratio,
-                    seed=config.data_seed,
+                    seed=random_state,
                     num_proc=config.dataset_num_proc,
                     load_from_cache_file=config.load_from_cache_file,
                     strict=config.strict,
                     streaming=False,
                 )
+                if config.use_text_config:
+                    media = {"images", "videos", "audios", "objects"}.intersection(
+                        train_dataset.column_names
+                    )
+                    if media:
+                        raise ValueError(
+                            f"Text-only Swift SFT cannot load media columns: {sorted(media)}"
+                        )
+                # FlagScale: ms-swift shuffles the combined training split before
+                # encoding. The later Megatron sampler shuffles packs, not rows.
+                if is_train and config.dataset_shuffle:
+                    seed = get_seed(random_state)
+                    train_dataset = train_dataset.shuffle(seed=seed, load_from_cache_file=False)
                 raw_len = len(train_dataset)
                 # Persist the complete encoded rows. The former AddLength + Lazy
                 # pipeline encoded every row once for lengths and again on access.
@@ -323,6 +342,10 @@ class SwiftSFTDataset:
                     strict=config.strict,
                     batch_size=1000,
                 )
+            return encoded, raw_len
+
+        def build_encoded_dataset():
+            encoded, raw_len = encode_rows()
             manifest["raw_len"] = raw_len
             manifest["encoded_len"] = len(encoded)
             _atomic_save_dataset(encoded, encoded_cache_path, manifest, encoded_key)
@@ -361,27 +384,11 @@ class SwiftSFTDataset:
             if rank == 0:
                 print_rank_0(f"> loaded Swift SFT encoded cache: {encoded_cache_path}")
         else:
-            # Cache-disabled mode preserves the old per-rank construction
-            # behavior, but still avoids the second lazy encode within a run.
-            split_ratio = config.split_dataset_ratio if is_train else 0.0
-            with disable_safe_ddp_synchronization():
-                train_dataset, _ = load_dataset(
-                    dataset_paths,
-                    split_dataset_ratio=split_ratio,
-                    seed=config.data_seed,
-                    num_proc=config.dataset_num_proc,
-                    load_from_cache_file=False,
-                    strict=config.strict,
-                    streaming=False,
-                )
-                self._raw_len = len(train_dataset)
-                hf_dataset = EncodePreprocessor(template=self.template)(
-                    train_dataset,
-                    num_proc=config.dataset_num_proc,
-                    load_from_cache_file=False,
-                    strict=config.strict,
-                    batch_size=1000,
-                )
+            hf_dataset, self._raw_len = encode_rows()
+
+        # Match _handle_megatron_cp: only CP > 1 pads individual examples.
+        cp = config.context_parallel_size
+        packing_alignment = 1 if cp == 1 else 2 * cp
 
         packing_manifest = {
             "version": _PACKING_CACHE_VERSION,
@@ -392,11 +399,7 @@ class SwiftSFTDataset:
             # Packing splits the input into one independent chunk per process,
             # so changing this value can change pack boundaries.
             "packing_num_proc": config.packing_num_proc,
-            # ms-swift's _handle_megatron_cp pads every encoded row before
-            # packing_row concatenates the rows. Packing must therefore budget
-            # the same physical lengths or a raw-length-valid pack can cross
-            # packing_length and be rounded up to an entire extra pack.
-            "packing_alignment": 2 * config.context_parallel_size,
+            "packing_alignment": packing_alignment,
         }
         packing_key = _manifest_key(packing_manifest)
         packing_cache_file = os.path.join(cache_root, "packing", f"{packing_key}.pkl")
