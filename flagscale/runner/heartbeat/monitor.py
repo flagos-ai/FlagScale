@@ -462,6 +462,11 @@ def run_monitor(args: argparse.Namespace) -> int:
     stopping = False
     failed_seen_s: float | None = None
     episodes = {}
+    exit_recorders = getattr(args, "exit_recorders", 0)
+    stop_file = Path(args.planned_stop_file) if getattr(args, "planned_stop_file", None) else None
+    if exit_recorders and stop_file is not None:
+        from .final_status import finalize
+        from flagscale.runner.tracing.stop_evidence import stop_requested
 
     def request_stop(_signum, _frame) -> None:
         nonlocal stopping
@@ -476,7 +481,15 @@ def run_monitor(args: argparse.Namespace) -> int:
             for event in tailer.poll():
                 analyzer.ingest(event, now_s)
             # A recorder seal is published only after its job-owned workers exit.
-            for marker in heartbeat_dir.glob("node-*.heartbeat-exit.json"):
+            planned_stop = bool(
+                exit_recorders
+                and stop_file is not None
+                and stop_requested(stop_file.parent, args.run_id)
+            )
+            # In worker mode the finalizer owns receipts. Do not probe
+            # individual paths on NFS until the launcher requests a stop.
+            markers = () if exit_recorders else heartbeat_dir.glob("node-*.heartbeat-exit.json")
+            for marker in markers:
                 try:
                     seal = json.loads(marker.read_text())
                 except (OSError, ValueError):
@@ -527,9 +540,17 @@ def run_monitor(args: argparse.Namespace) -> int:
                 with (report_file.parent / "recoveries.jsonl").open("a") as journal:
                     for event in recovered:
                         journal.write(json.dumps(event, separators=(",", ":")) + "\n")
-            _append_findings(output, findings)
-            _write_status(status_file, analyzer.snapshot(now_s, now_unix_ns, hardware_health))
+            if not planned_stop:
+                _append_findings(output, findings)
+            snapshot = analyzer.snapshot(now_s, now_unix_ns, hardware_health)
+            if exit_recorders:
+                snapshot["exit_recorders"] = exit_recorders
+            _write_status(status_file, snapshot)
 
+            if planned_stop:
+                # This is the only writer of status_file. No concurrent live
+                # update may overwrite the reconciled shutdown state.
+                return 0 if finalize(status_file, args.run_id, args.exit_timeout) else 2
             exit_code = _completion_exit_code(completion_file)
             if exit_code == 0:
                 break
@@ -544,6 +565,9 @@ def run_monitor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--heartbeat-dir", required=True)
+    parser.add_argument("--planned-stop-file")
+    parser.add_argument("--exit-recorders", type=int, default=0)
+    parser.add_argument("--exit-timeout", type=float, default=30.0)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--expected-world-size", type=int, default=0)
     parser.add_argument("--expected-node-count", type=int, default=0)

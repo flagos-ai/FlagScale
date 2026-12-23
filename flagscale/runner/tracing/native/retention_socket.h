@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cerrno>
+#include <chrono>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,32 @@
 #include <unistd.h>
 
 namespace flagscale_trace {
+// Only the two background writers poll this per-launch, node-local marker.
+// A reused run directory or an unrelated launcher cannot trigger this cutoff.
+class DrainRequest {
+  using Clock = std::chrono::steady_clock;
+  std::string path_;
+  Clock::time_point next_ = Clock::time_point::max();
+
+ public:
+  DrainRequest() {
+    const char* dir = std::getenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR");
+    const char* token = std::getenv("FLAGSCALE_TRAINING_PROCESS_TOKEN");
+    if (dir && *dir && token && std::strlen(token) == 32 &&
+        std::strspn(token, "0123456789abcdef") == 32 &&
+        std::getenv("FLAGSCALE_TRACE_DRAIN_WORKERS")) {
+      path_ = std::string(dir) + "/drain-" + token;
+      next_ = Clock::now();
+    }
+  }
+  Clock::time_point next() const { return next_; }
+  bool requested() {
+    if (path_.empty() || Clock::now() < next_) return false;
+    next_ = Clock::now() + std::chrono::milliseconds(20);
+    return ::access(path_.c_str(), F_OK) == 0;
+  }
+};
+
 inline const char* collector_path() {
   const char* directory = std::getenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR");
   if (directory && *directory) return directory;

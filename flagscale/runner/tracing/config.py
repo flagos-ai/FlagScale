@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 from dataclasses import dataclass
@@ -222,6 +223,7 @@ class TraceLaunchConfig:
                 [
                     f"FLAGSCALE_TRACE_WORKER_SOCKET_DIR=$({shlex.join(command)}) || exit 1",
                     "export FLAGSCALE_TRACE_WORKER_SOCKET_DIR",
+                    f"export FLAGSCALE_TRACE_DRAIN_WORKERS={counts[node_rank]}",
                 ]
             )
         # With a shared trace directory, a single analyzer on node zero sees all ranks.
@@ -320,6 +322,13 @@ class TraceLaunchConfig:
             actions.append(f"printf '%s\\n' \\$rc > {completion}")
         return actions
 
+    def before_worker_stop_lines(self, node_rank: int) -> list[str]:
+        # Request a drain before signalling workers. The wrapper's exit
+        # actions seal the streams after the command returns.
+        if self.enabled and self.retention_window_bytes:
+            return self.planned_stop_lines()
+        return self.stop_shell_lines(node_rank)
+
     def stop_shell_lines(self, node_rank: int) -> list[str]:
         if self.enabled and self.retention_window_bytes:
             return [self._mark_workers(node_rank, "seal")]
@@ -341,7 +350,9 @@ class TraceLaunchConfig:
 
     def planned_stop_lines(self):
         if self.enabled and self.retention_window_bytes:
-            return ["touch " + shlex.quote(os.path.join(self.trace_dir, "stop.requested"))]
+            marker = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
+            payload = shlex.quote(json.dumps({"run_id": self.run_id, "event": "stop_requested"}))
+            return [f"printf '%s\\n' {payload} >> {marker}"]
         return []
 
     def _mark_workers(self, node_rank, kind):
@@ -396,7 +407,12 @@ def prepare_trace_launch_config(
         )
 
     logging = config.train.system.logging
-    trace_dir = raw_dict.get("log_dir") or os.path.join(logging.log_dir, "tracing", run_id)
+    # A configured trace directory is a root. Keep a caller-supplied run
+    # subdirectory intact when the path already ends in this launch's ID.
+    if not run_id or run_id in (".", "..") or Path(run_id).name != run_id:
+        raise ValueError("Unsafe tracing run_id")
+    root = Path(raw_dict.get("log_dir") or os.path.join(logging.log_dir, "tracing"))
+    trace_dir = root if raw_dict.get("log_dir") and root.name == run_id else root / run_id
     trace_dir = os.path.abspath(os.path.expanduser(str(trace_dir)))
 
     probe_library = raw_dict.get("probe_library") or os.getenv(

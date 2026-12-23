@@ -196,6 +196,8 @@ def run_monitor(args: argparse.Namespace) -> int:
         enabled=bool(args.inspector_dir) and live is None,
         correlation_window_s=args.inspector_correlation_window,
     )
+    from .stop_evidence import stop_requested
+
     stopping = False
     failed_completion_seen_monotonic_s: float | None = None
 
@@ -207,38 +209,45 @@ def run_monitor(args: argparse.Namespace) -> int:
         signal.signal(signum, request_stop)
 
     with report_file.open("a", encoding="utf-8") as output:
-        while not stopping:
-            observed_monotonic_s = time.monotonic()
-            observed_unix_ns = time.time_ns()
-            for tailer in tailers:
-                for event in tailer.poll():
-                    analyzer.ingest(
-                        event,
-                        observed_monotonic_s=observed_monotonic_s,
-                        observed_unix_ns=observed_unix_ns,
-                    )
 
-            if live:
-                live.capture_gaps(analyzer)
-            scan_unix_ns = time.time_ns()
-            hardware_health, _hardware_findings = hardware_reader.poll(scan_unix_ns)
-            inspector = live or inspector_reader.poll()
+        def scan_and_record():
+            # Keep ingesting final events on a deliberate stop. Do not turn
+            # shutdown latency into a new hang or discard pre-stop findings.
+            if stopping or stop_requested(trace_dir, args.run_id):
+                return
+            now = time.time_ns()
             findings = analyzer.scan(
                 now_monotonic_s=time.monotonic(),
-                now_unix_ns=scan_unix_ns,
-                hardware_health=hardware_health,
-                inspector=inspector,
+                now_unix_ns=now,
+                hardware_health=hardware_reader.poll(now)[0],
+                inspector=live or inspector_reader.poll(),
                 trace_source_issues=trace_tailer.source_issues(),
             )
-            if not stopping and not (trace_dir / "stop.requested").exists():
-                if live:
-                    if args.heartbeat_dir:
-                        live.heartbeat_incidents(args.heartbeat_dir, analyzer)
-                    live.freeze_findings(findings, analyzer)
-                _append_findings(output, findings)
+            if stopping or stop_requested(trace_dir, args.run_id):
+                return
+            if live:
+                if args.heartbeat_dir:
+                    live.heartbeat_incidents(args.heartbeat_dir, analyzer)
+                live.freeze_findings(findings, analyzer)
+            _append_findings(output, findings)
 
+        def poll_and_scan():
+            observed = time.monotonic()
+            now = time.time_ns()
+            for tailer in tailers:
+                for event in tailer.poll():
+                    analyzer.ingest(event, observed_monotonic_s=observed, observed_unix_ns=now)
+            if live:
+                live.capture_gaps(analyzer)
+            scan_and_record()
+
+        while not stopping:
+            poll_and_scan()
             exit_code = _completion_exit_code(completion_file)
-            if exit_code is not None and exit_code != 0:
+            producer_failed = live and any(
+                status.get("training_failed") for status in live.statuses.values()
+            )
+            if (exit_code is not None and exit_code != 0) or producer_failed:
                 if failed_completion_seen_monotonic_s is None:
                     failed_completion_seen_monotonic_s = time.monotonic()
                     logger.info(
@@ -252,51 +261,23 @@ def run_monitor(args: argparse.Namespace) -> int:
                 and time.monotonic() - failed_completion_seen_monotonic_s
                 >= args.failure_grace_period
             )
-            all_nodes_sealed = False
-            if live:
-                all_nodes_sealed = all(
-                    live.statuses.get(i, {}).get("sealed")
-                    or (live.shared / f"node-{i}.final.json").exists()
-                    for i in range(live.count)
+            all_nodes_sealed = live and live.all_sealed()
+            # A failed worker may seal before its missing-exit deadline.
+            planned = stop_requested(trace_dir, args.run_id)
+            if (
+                failure_grace_elapsed
+                or (planned and live)
+                or (
+                    failed_completion_seen_monotonic_s is None
+                    and (exit_code == 0 or all_nodes_sealed)
                 )
-            stop_requested = live and (trace_dir / "stop.requested").exists()
-            if exit_code == 0 or failure_grace_elapsed or all_nodes_sealed or stop_requested:
-                # One last poll prevents losing lines appended immediately before the
-                # training shell wrote its completion marker. A failed run stays alive
-                # for a bounded grace period so timeout-based crash evidence can mature.
-                for tailer in tailers:
-                    for event in tailer.poll():
-                        analyzer.ingest(
-                            event,
-                            observed_monotonic_s=time.monotonic(),
-                            observed_unix_ns=time.time_ns(),
-                        )
-                final_unix_ns = time.time_ns()
-                final_hardware_health, _hardware_findings = hardware_reader.poll(final_unix_ns)
-                final_findings = analyzer.scan(
-                    now_monotonic_s=time.monotonic(),
-                    now_unix_ns=final_unix_ns,
-                    hardware_health=final_hardware_health,
-                    inspector=live or inspector_reader.poll(),
-                    trace_source_issues=trace_tailer.source_issues(),
-                )
-                if not stopping and not (trace_dir / "stop.requested").exists():
-                    if live:
-                        live.freeze_findings(final_findings, analyzer)
-                    _append_findings(output, final_findings)
+            ):
+                poll_and_scan()
                 break
             time.sleep(args.scan_interval)
         if live:
-            result = live.finish(analyzer, args.shutdown_timeout)
-            _append_findings(
-                output,
-                analyzer.scan(
-                    now_monotonic_s=time.monotonic(),
-                    now_unix_ns=time.time_ns(),
-                    hardware_health=hardware_reader.poll(time.time_ns())[0],
-                    inspector=live,
-                    trace_source_issues=live.source_issues(),
-                ),
+            result = live.finish(
+                analyzer, args.shutdown_timeout, scan_before_report=scan_and_record
             )
             live.acknowledge()
             return 0 if result["status"] == "complete" else 2

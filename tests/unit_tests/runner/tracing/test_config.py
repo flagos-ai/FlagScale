@@ -215,3 +215,14 @@ def test_legacy_inspector_clears_inherited_bridge_marker(tmp_path):
     )
     shell = "\n".join(prepare_trace_launch_config(config, "run").shell_setup_lines(0))
     assert "unset FLAGSCALE_TRACE_PROFILER_BRIDGE" in shell
+
+
+def test_custom_log_root_is_scoped_to_each_launch(tmp_path):
+    root = tmp_path / "shared"
+    cfg = _config(tmp_path, {"enabled": True, "log_dir": str(root), "probe_library": "probe.so"})
+    for run in ("first", "second"):
+        launch = prepare_trace_launch_config(cfg, run)
+        assert launch.trace_dir == str(root / run)
+        assert launch.completion_file == str(root / run / "training.exit_code")
+    cfg.experiment.runner.tracing.log_dir = str(root / "second")
+    assert prepare_trace_launch_config(cfg, "second").trace_dir == str(root / "second")

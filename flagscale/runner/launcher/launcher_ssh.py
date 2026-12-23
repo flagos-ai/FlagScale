@@ -25,6 +25,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from flagscale.runner.elastic.monitor_service import MonitorService
 from flagscale.runner.launcher.launcher_base import LauncherBase
+from flagscale.runner.shared_log_dirs import prepare_shared_log_dirs
 from flagscale.runner.utils import (
     JobStatus,
     add_decive_extra_config,
@@ -481,6 +482,18 @@ class SshLauncher(LauncherBase):
                 available_port = get_free_port()
                 if self.task_type == "train":
                     trace = getattr(self.backend, "trace_config", None)
+                    if (
+                        not dryrun
+                        and trace
+                        and trace.enabled
+                        and not runner_config.get("no_shared_fs", False)
+                    ):
+                        prepare_shared_log_dirs(
+                            list(self.resources)[:nnodes],
+                            runner_config.get("ssh_port", 22),
+                            trace,
+                            getattr(self.backend, "heartbeat_config", None),
+                        )
                     if trace and trace.retention_window_bytes:
                         from dataclasses import replace
 

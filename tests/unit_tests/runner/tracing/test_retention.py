@@ -1,6 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+import io
 import json
+import threading
+from types import SimpleNamespace
+
+import pytest
 
 from flagscale.runner.tracing.retention import NodeEvidence
 
@@ -195,6 +200,8 @@ def test_standard_launch_allocates_one_collector_per_worker(tmp_path):
     secondary = "\n".join(config.shell_setup_lines(1))
     assert "--workers 2 --first-collector 0" in primary
     assert "--workers 3 --first-collector 2" in secondary
+    assert "export FLAGSCALE_TRACE_DRAIN_WORKERS=2" in primary
+    assert "export FLAGSCALE_TRACE_DRAIN_WORKERS=3" in secondary
     assert "--retention-nodes 5 --worker-collectors" in primary
     # A separately constructed stop launcher has no cached worker counts.
     fresh = TraceLaunchConfig(
@@ -275,3 +282,241 @@ def test_overflow_still_reports_the_graph_launch_that_fit():
     assert [(r["replay_id"], r["kernel_execution_status"]) for r in result["graph_replays"]] == [
         (1, "unknown")
     ]
+
+
+def test_invalid_graph_time_does_not_pin_finished_callbacks_or_forge_completion():
+    state = NodeEvidence("test", 4096)
+    for i in range(1, 201):
+        row = device(i, 2, 4)
+        row.update(graph_captured=True, timing_invalid=True)
+        row["channels"][0]["timing_invalid"] = True
+        append(state, row)
+    assert state.counts["device_invalid_timing_records"] == 200
+    assert not state.counts["device_complete_records"]
+    assert state.timing_examples.size <= 4096
+    assert not state.pins
+    assert state.snapshot(False)["invalid_timing_examples"][-1]["task_id"] == 200
+    partial = device(201, 1, 0)
+    partial["graph_captured"] = True
+    append(state, partial)
+    assert state.status()["pending"] == 1
+    assert state.lookup(cpu(201, "enter"))["kernel_execution_status"] == "unknown"
+
+
+def test_missing_exit_marker_is_explicit_and_old_format_stays_compatible():
+    state = NodeEvidence("test", 4096)
+    row = dict(event="probe_status", run_id="test", hostname="n", rank=0, pid=2)
+    append(state, row)
+    assert not state.status()["unfinished_probes"]
+    append(state, dict(row, producer_finished=False))
+    assert state.status()["unfinished_probes"] == [(0, 2)]
+    append(state, dict(row, producer_finished=True))
+    assert not state.status()["unfinished_probes"]
+
+
+def test_broken_http_stream_does_not_advance_cursor_or_stop_healthy_rank(tmp_path, monkeypatch):
+    import http.client
+    from unittest.mock import MagicMock
+
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+    from flagscale.runner.tracing.retention_node import NodeClient
+
+    def response(rank, seq):
+        return dict(
+            first=seq,
+            last=seq,
+            events=[{"rank": rank}],
+            status=dict(sources=[(rank, rank + 10, "h")], last_sequence=seq, loss={}),
+        )
+
+    client = object.__new__(NodeClient)
+    client.address, client.port, client.credential, client.context = "host", 0, "token", None
+    connection = MagicMock()
+    res = connection.getresponse.return_value
+    res.status = 200
+    res.read.side_effect = [http.client.IncompleteRead(b"{", 42), json.dumps(response(0, 1))]
+    monkeypatch.setattr(http.client, "HTTPSConnection", lambda *a, **kw: connection)
+    live = LiveNodes(tmp_path, "job", 2)
+    live.clients[0] = client
+    other = live.clients[1] = MagicMock()
+    other.request.side_effect = [response(1, 1), response(1, 2)]
+    try:
+        assert live.poll() == [{"rank": 1}]
+        assert live.cursor == [0, 1] and "IncompleteRead" in live.read_errors[0]
+        assert live.poll() == [{"rank": 0}, {"rank": 1}]
+        assert live.cursor == [1, 2] and not live.read_errors
+        assert connection.close.call_count == 2
+    finally:
+        live.pool.shutdown()
+
+
+def test_final_report_distinguishes_sigterm_and_normal_exit(tmp_path):
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+    from flagscale.runner.tracing.retention_node import _consumed
+    from flagscale.runner.tracing.stop_evidence import record_stop
+
+    live = LiveNodes(tmp_path, "job", 1)
+    live.statuses[0] = dict(
+        sealed=True,
+        sources=[(0, 10, "h")],
+        bridge_sources=[("h", 10)],
+        last_sequence=0,
+        loss={},
+        unfinished_probes=[[0, 10]],
+    )
+    assert live.source_issues()[(0, 10)] == ("retention_evidence_gap",)
+    record_stop(tmp_path, "old", 0, "stop_requested")
+    assert live.final_status()["status"] == "incomplete"
+    record_stop(tmp_path, "job", 0, "stop_requested")
+    result = live.final_status()
+    assert result["status"] == "complete"
+    assert result["unconfirmed_probe_exits"] == [[0, 10]]
+    live.statuses[0]["loss"] = {"sync_errors": 1}
+    assert live.final_status()["status"] == "incomplete"
+    (tmp_path / "consumed").write_text(json.dumps(dict(run_id="old")))
+    assert not _consumed(tmp_path, "job")
+    live.pool.shutdown()
+
+
+def test_live_collector_does_not_probe_unpublished_file(tmp_path, monkeypatch):
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+
+    live = LiveNodes(tmp_path, "job", 1)
+    status = dict(
+        sealed=False, sources=[(0, 10, "h")], bridge_sources=[("h", 10)], last_sequence=0, loss={}
+    )
+    live.statuses[0] = status
+    try:
+
+        def unexpected_lookup(node):
+            raise AssertionError("early lookup may cache a negative directory entry")
+
+        monkeypatch.setattr(live, "_saved_status", unexpected_lookup)
+        assert not live.all_sealed()
+        assert 0 in live.final_status()["missing_seals"]
+        status["sealed"] = True
+        assert live.all_sealed()
+        assert live.final_status()["status"] == "complete"
+    finally:
+        live.pool.shutdown()
+
+
+def test_unsealed_disk_fallback_on_disconnect_and_deadline(tmp_path):
+    from unittest.mock import Mock
+
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+
+    live = LiveNodes(tmp_path, "job", 1)
+    live.shared.mkdir()
+    live.statuses[0] = {"sealed": False}
+    saved = dict(
+        run_id="job",
+        node=0,
+        status=dict(sources=[[0, 10, "h"]], bridge_sources=[["h", 10]], last_sequence=0, loss={}),
+    )
+    path = live.shared / "node-0.final.json"
+    try:
+        live.read_errors[0] = "disconnected"
+        path.write_text(json.dumps(dict(saved, run_id="old")))
+        assert not live.all_sealed()
+        assert live.final_status()["status"] == "incomplete"
+        path.write_text(json.dumps(saved))
+        assert live.all_sealed()
+        assert live.final_status()["status"] == "complete"
+        live.read_errors.clear()
+        live.poll = Mock(return_value=[])
+        analyzer = Mock()
+        analyzer.backlog.return_value = {"discarded_rounds": 0}
+        assert live.finish(analyzer, timeout=0)["status"] == "complete"
+        path.unlink()
+        assert live.finish(analyzer, timeout=0)["status"] == "incomplete"
+    finally:
+        live.pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "count", "pid", "truncated", "late", "probe_count", "no_marker", "loss"]
+)
+def test_drain_confirms_two_ordered_streams_only(tmp_path, fault):
+    from flagscale.runner.tracing.retention_node import Ingest
+
+    state = NodeEvidence("test", 65536)
+    server = SimpleNamespace(
+        condition=threading.Condition(),
+        active=0,
+        local_rank=0,
+        server_address=str(tmp_path / "events"),
+        evidence=state,
+    )
+
+    def ingest(records, truncate=False):
+        data = b"".join(json.dumps(row).encode() + b"\n" for row in records)
+        Ingest.handle(
+            SimpleNamespace(server=server, rfile=io.BytesIO(data[:-1] if truncate else data))
+        )
+
+    base = dict(run_id="test", rank=0, pid=2, hostname="n")
+    ingest(
+        [
+            dict(base, event="process_start", producer_finished=False),
+            dict(
+                base,
+                event="probe_status",
+                producer_finished=True,
+                planned_cutoff=True,
+                rows=2 if fault == "probe_count" else 1,
+                dropped_events=int(fault == "loss"),
+            ),
+        ]
+    )
+    path = tmp_path / "drained.json"
+    assert not path.exists() and state.drain_receipt() is None
+    rows = [device(1, 1, 0)]
+    if fault != "no_marker":
+        rows.append(
+            dict(
+                record_type="flagscale_bridge_drain_v1",
+                hostname="n",
+                pid=3 if fault == "pid" else 2,
+                rows=2 if fault == "count" else 1,
+            )
+        )
+    if fault == "late":
+        rows.append(device(1, 2, 10))
+    ingest(rows, truncate=fault == "truncated")
+    if fault:
+        assert not path.exists() and state.status()["trace_drain"] is None
+        if fault not in ("no_marker", "loss"):
+            assert state.loss["invalid_input_stream"] == 1
+    else:
+        assert json.loads(path.read_text()) == dict(base, local_rank=0, probe_rows=1, bridge_rows=1)
+        assert len(state.snapshot(False)["pending"]) == 1
+
+
+def test_planned_stop_requires_each_collector_to_confirm_its_own_streams(tmp_path):
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+    from flagscale.runner.tracing.stop_evidence import record_stop
+
+    live = LiveNodes(tmp_path, "job", 2, worker_collectors=True)
+    try:
+        for n in range(2):
+            live.statuses[n] = dict(
+                sealed=True,
+                sources=[(n, 10 + n, "h")],
+                bridge_sources=[("h", 10 + n)],
+                last_sequence=0,
+                loss={},
+            )
+        assert live.final_status()["status"] == "complete"
+        record_stop(tmp_path, "job", 0, "stop_requested")
+        assert live.final_status()["unconfirmed_drain_collectors"] == [0, 1]
+        for n in range(2):
+            live.statuses[n]["trace_drain"] = dict(
+                run_id="job", rank=n, hostname="h", pid=10 + n, bridge_rows=4, probe_rows=2
+            )
+        assert live.final_status()["status"] == "complete"
+        live.statuses[1]["trace_drain"]["pid"] = 10
+        result = live.final_status()
+        assert result["status"] == "incomplete" and result["unconfirmed_drain_collectors"] == [1]
+    finally:
+        live.pool.shutdown()

@@ -20,6 +20,9 @@ collective entry as a GPU or NCCL failure without independent evidence.
 
 from __future__ import annotations
 
+import json
+import zlib
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -107,6 +110,8 @@ class TraceAnalyzer:
         p2p_match_window_s: float = 30.0,
         missing_exit_timeout_s: float = 60.0,
         detect_heartbeat_timeouts: bool = False,
+        max_active_rounds: int = 4096,
+        late_round_bytes: int = 16 * 1024 * 1024,
     ) -> None:
         self.run_id = run_id
         self.heartbeat_timeout_s = float(heartbeat_timeout_s)
@@ -126,6 +131,7 @@ class TraceAnalyzer:
         self._processes: dict[int, _ProcessStart] = {}
         self._heartbeats: dict[int, _Heartbeat] = {}
         self._probe_status: dict[int, dict[str, Any]] = {}
+        self.unfinished_probes = set()
         self._comm_members: dict[tuple[str, str], dict[int, int]] = {}
         self._rounds: dict[tuple[str, str, int], _CollectiveRound] = {}
         self._open_calls: dict[tuple[int, int, int], _CallState] = {}
@@ -135,7 +141,110 @@ class TraceAnalyzer:
         self._resolved_p2p_ids: set[tuple[Any, ...]] = set()
         self._reported_missing_p2p_until: dict[tuple[Any, ...], float] = {}
         self._h2_suppressed_calls: set[tuple[int, int, int]] = set()
-        self._reported: set[tuple[Any, ...]] = set()
+        # Timeout findings have already been persisted by the monitor. Keep
+        # recent details for late peers without rescanning every expired round.
+        self._reported = OrderedDict()
+        self._max_active_rounds = max(1, max_active_rounds)
+        self._late_budget = max(0, late_round_bytes)
+        self._late = OrderedDict()
+        self._late_bytes = 0
+        self._late_due = {}
+        self._retired_through = {}
+        self._discarded_rounds = 0
+
+    def _restore_round(self, key):
+        current = self._rounds.get(key)
+        if current is not None:
+            return current
+        packed = self._late.pop(key, None)
+        if packed is None:
+            return None
+        self._late_bytes -= len(packed)
+        self._late_due.pop(key, None)
+        data, seen = json.loads(zlib.decompress(packed))
+        for field_name in ("enters", "exits"):
+            data[field_name] = {int(k): v for k, v in data[field_name].items()}
+        restored = self._rounds[key] = _CollectiveRound(**data)
+        for rank, timestamp in seen.items():
+            event = restored.enters[int(rank)]
+            self._open_calls.setdefault(_call_key(event), _CallState(event, timestamp))
+        return restored
+
+    def backlog(self):
+        return dict(
+            active_rounds=len(self._rounds),
+            compressed_rounds=len(self._late),
+            compressed_bytes=self._late_bytes,
+            discarded_rounds=self._discarded_rounds,
+        )
+
+    def _limit_rounds(self, now_unix_ns, findings):
+        before = self._discarded_rounds
+        # Scan first so a fully delivered batch never consumes the late budget.
+        excess = len(self._rounds) - self._max_active_rounds
+        if excess <= 0:
+            return
+        for key in list(self._rounds)[:excess]:
+            item = self._rounds.pop(key)
+            seen = {
+                rank: call.effective_seen_monotonic_s
+                for rank, event in item.enters.items()
+                if (call := self._open_calls.get(_call_key(event))) is not None
+            }
+            self._discard_round_open_calls(item)
+            if len(item.enters) < item.expected_nranks:
+                if ("collective_missing_enter", *key) not in self._reported:
+                    delay = (
+                        self.checkpoint_timeout_s
+                        if item.detection_phase == "checkpointing"
+                        else self.collective_timeout_s
+                    )
+                    self._late_due[key] = item.first_seen_monotonic_s + delay
+            elif not any(
+                (kind, *key) in self._reported
+                for kind in ("collective_missing_exit", "collective_all_ranks_stuck")
+            ):
+                last = max(seen.values(), default=item.first_seen_monotonic_s)
+                self._late_due[key] = last + self.missing_exit_timeout_s
+            packed = zlib.compress(
+                json.dumps((vars(item), seen), separators=(",", ":")).encode(), 1
+            )
+            self._late[key] = packed
+            self._late_bytes += len(packed)
+            while self._late_bytes > self._late_budget or len(self._late) > 16384:
+                old, value = self._late.popitem(last=False)
+                self._late_bytes -= len(value)
+                self._late_due.pop(old, None)
+                self._retire_round(old)
+        if before != self._discarded_rounds:
+            findings.append(
+                Finding(
+                    hang_type="trace_backlog_limit",
+                    run_id=self.run_id,
+                    comm_uid_hash="",
+                    comm_seq=-1,
+                    detected_at_unix_ns=now_unix_ns,
+                    details=dict(
+                        self.backlog(), confidence="unknown", reason="incomplete_rounds_evicted"
+                    ),
+                )
+            )
+
+    def _retire_round(self, key):
+        _, comm, seq = key
+        self._discarded_rounds += 1
+        self._retired_through[comm] = max(seq, self._retired_through.get(comm, -1))
+        self._forget_round_keys(key)
+
+    def _forget_round_keys(self, key):
+        for kind in (
+            "collective_missing_enter",
+            "collective_missing_exit",
+            "collective_all_ranks_stuck",
+            "delayed_collective_enter",
+            "collective_signature_mismatch",
+        ):
+            self._reported.pop((kind, *key), None)
 
     def incident_ranks(self, finding):
         """Translate communicator-local ranks to the global ranks used by recorders."""
@@ -183,6 +292,12 @@ class TraceAnalyzer:
             return False
 
         event_type = event.get("event")
+        if event_type in ("process_start", "probe_status") and "producer_finished" in event:
+            source = (_as_int(event.get("rank"), default=-1), _as_int(event.get("pid"), default=-1))
+            if event["producer_finished"] is True:
+                self.unfinished_probes.discard(source)
+            else:
+                self.unfinished_probes.add(source)
         if event_type == "process_start":
             rank = _as_int(event.get("rank"), default=-1)
             if rank < 0:
@@ -271,7 +386,11 @@ class TraceAnalyzer:
             return False
 
         key = (self.run_id, comm_hash, comm_seq)
-        collective = self._rounds.get(key)
+        collective = self._restore_round(key)
+        if collective is None and comm_seq <= self._retired_through.get(comm_hash, -1):
+            # A late peer alone must not become a new reverse missing-rank alarm.
+            self._open_calls.pop(call_key, None)
+            return True
         if collective is None:
             collective = _CollectiveRound(
                 run_id=self.run_id,
@@ -309,7 +428,7 @@ class TraceAnalyzer:
         comm_rank = _as_int(event.get("comm_rank"), default=-1)
         if not comm_hash or comm_seq < 0 or comm_rank < 0:
             return True
-        collective = self._rounds.get((self.run_id, comm_hash, comm_seq))
+        collective = self._restore_round((self.run_id, comm_hash, comm_seq))
         if collective is not None:
             collective.exits.setdefault(comm_rank, event)
         return True
@@ -336,6 +455,11 @@ class TraceAnalyzer:
             inspector=inspector,
             output=findings,
         )
+        # A burst can overflow the active window before a timeout is due.
+        # Recheck parked rounds at their original deadlines, or on any late event.
+        for key, due in list(self._late_due.items()):
+            if now_monotonic_s >= due:
+                self._restore_round(key)
         completed_rounds: list[tuple[str, str, int]] = []
         for key, collective in list(self._rounds.items()):
             detection_phase = self._collective_detection_phase(collective)
@@ -365,6 +489,7 @@ class TraceAnalyzer:
                     now_unix_ns=now_unix_ns,
                     hardware_health=hardware_health,
                     inspector=inspector,
+                    trace_source_issues=trace_source_issues,
                 )
                 emitted = self._emit_once(
                     (
@@ -397,6 +522,8 @@ class TraceAnalyzer:
 
         for key in completed_rounds:
             self._rounds.pop(key, None)
+            self._forget_round_keys(key)
+        self._limit_rounds(now_unix_ns, findings)
 
         p2p_findings: list[Finding] = []
         self._scan_p2p(
@@ -411,6 +538,7 @@ class TraceAnalyzer:
             hardware_health=hardware_health,
             inspector=inspector,
             output=findings,
+            trace_source_issues=trace_source_issues,
         )
         return findings
 
@@ -452,6 +580,32 @@ class TraceAnalyzer:
                 self._emit_hardware_hypothesis(finding, output)
             self._error_exits.pop(call_key, None)
 
+    def _exit_coverage(self, events, trace_source_issues):
+        """An enter is direct evidence. An absent exit depends on its own source."""
+        gaps = {}
+        for event in events:
+            rank, pid, _ = _call_key(event)
+            status = self._probe_status.get(rank, {})
+            issues = []
+            if status and _as_int(status.get("pid"), default=pid) != pid:
+                issues.append("probe_status_pid_mismatch")
+            for name in ("write_errors", "sync_errors", "dropped_events"):
+                if _as_int(status.get(name), default=0) > 0:
+                    issues.append(name)
+            if trace_source_issues is not None:
+                issues.extend(trace_source_issues.get((rank, pid), ("trace_file_not_observed",)))
+            if issues:
+                gaps[str(rank)] = sorted(set(issues))
+        if not gaps:
+            return {"reason": "nccl_api_entered_but_did_not_return", "confidence": "observed"}
+        return {
+            "trace_source_coverage": "insufficient",
+            "trace_event_loss_possible": True,
+            "trace_source_issues_by_rank": gaps,
+            "reason": "exit_not_observed_incomplete_trace",
+            "confidence": "unknown",
+        }
+
     def _detect_collective_missing_exit(
         self,
         collective: _CollectiveRound,
@@ -460,6 +614,7 @@ class TraceAnalyzer:
         now_unix_ns: int,
         hardware_health: Any | None,
         inspector: Any | None,
+        trace_source_issues,
     ) -> Finding | None:
         missing_ranks = sorted(set(collective.enters) - set(collective.exits))
         if not missing_ranks:
@@ -535,8 +690,9 @@ class TraceAnalyzer:
                 "gpu_hardware_by_comm_rank": hardware_by_rank,
                 "inspector_evidence_by_comm_rank": inspector_by_rank,
                 **root_inspector,
-                "reason": "nccl_api_entered_but_did_not_return",
-                "confidence": "observed",
+                **self._exit_coverage(
+                    (collective.enters[rank] for rank in missing_ranks), trace_source_issues
+                ),
                 "root_cause_status": "unknown",
             },
         )
@@ -549,6 +705,7 @@ class TraceAnalyzer:
         hardware_health: Any | None,
         inspector: Any | None,
         output: list[Finding],
+        trace_source_issues,
     ) -> None:
         for call_key, call in list(self._open_calls.items()):
             event = call.enter
@@ -587,8 +744,7 @@ class TraceAnalyzer:
                     "stuck_duration_s": max(0.0, age_s),
                     "last_record": _call_summary(event),
                     "process_liveness": self._process_liveness(event, now_monotonic_s),
-                    "reason": "nccl_api_entered_but_did_not_return",
-                    "confidence": "observed",
+                    **self._exit_coverage([event], trace_source_issues),
                     "root_cause_status": "unknown",
                     **hardware,
                     **inspector_evidence,
@@ -657,7 +813,7 @@ class TraceAnalyzer:
 
     def _emit_hardware_hypothesis(self, source: Finding, output: list[Finding]) -> None:
         health = str(source.details.get("gpu_device_health", "not_collected"))
-        if health not in {"warning", "unhealthy"}:
+        if source.details.get("confidence") == "unknown" or health not in {"warning", "unhealthy"}:
             return
         rank = _as_int(source.details.get("rank"), default=-1)
         if rank < 0:
@@ -1465,6 +1621,10 @@ class TraceAnalyzer:
             probe_status.get("dropped_events") if probe_status else 0,
             default=0,
         )
+        if probe_status:
+            for name in ("write_errors", "sync_errors"):
+                if _as_int(probe_status.get(name), default=0) > 0:
+                    issues.append(name)
         unavailable_issues = {
             "process_start_not_observed",
             "probe_status_not_observed",
@@ -1531,7 +1691,9 @@ class TraceAnalyzer:
     ) -> bool:
         if finding is None or dedupe_key in self._reported:
             return False
-        self._reported.add(dedupe_key)
+        self._reported[dedupe_key] = None
+        if len(self._reported) > 65536:
+            self._reported.popitem(last=False)
         output.append(finding)
         return True
 

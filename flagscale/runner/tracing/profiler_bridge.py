@@ -156,6 +156,8 @@ def bridge_evidence(event: dict, records: tuple[dict, ...]) -> dict:
                 inspector_correlation="ambiguous",
                 inspector_correlation_reason="mapping_identity_conflict",
             )
+        if row.get("timing_invalid") is True:
+            return dict(result, inspector_correlation_reason="invalid_device_timing")
         if row.get("graph_captured") is not False:
             return dict(result, inspector_correlation_reason="graph_replay_identity_unavailable")
         if row.get("invalid") is not False:

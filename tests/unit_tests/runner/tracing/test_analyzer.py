@@ -894,3 +894,81 @@ def test_unique_inspector_completion_is_only_positive_completion_evidence():
     assert findings[0].details["inspector_correlation"] == "unique"
     assert findings[0].details["kernel_execution_status"] == "completed"
     assert findings[0].details["root_cause_status"] == "unknown"
+
+
+def test_missing_enter_does_not_blame_worker_when_writer_failed():
+    for counter in ("write_errors", "sync_errors"):
+        a = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=1)
+        _ingest_probe_source(a, 1)
+        _ingest(a, _event("comm_init", rank=1, comm_rank=1))
+        _ingest(a, _event("heartbeat", rank=1))
+        _ingest(a, _event("probe_status", rank=1, **{counter: 1}))
+        _ingest(a, _event("nccl_call"))
+        (finding,) = a.scan(now_monotonic_s=3, now_unix_ns=3_000_000_000)
+        assert finding.details["confidence"] == "unknown"
+        assert counter in finding.details["missing_rank_status"][0]["trace_source"]["issues"]
+
+
+def test_incomplete_exit_evidence_is_scoped_to_affected_worker():
+    for api in ("ncclAllReduce", "ncclGroupEnd"):
+        for affected in (0, 1):
+            a = TraceAnalyzer(run_id=RUN_ID, missing_exit_timeout_s=1)
+            _ingest(a, _event("nccl_call", api=api, comm_nranks=1))
+            (f,) = a.scan(
+                now_monotonic_s=3,
+                now_unix_ns=3_000_000_000,
+                trace_source_issues={(0, 10): (), (affected, 10): ("retention_evidence_gap",)},
+            )
+            assert f.details["confidence"] == ("unknown" if affected == 0 else "observed")
+
+
+def test_backlog_is_bounded_and_recovers_late_peer_without_reverse_alarms():
+    a = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=1, max_active_rounds=4)
+
+    def replay(rank):
+        for seq in range(200):
+            for phase in ("enter", "exit"):
+                _ingest(
+                    a,
+                    _event(
+                        "nccl_call",
+                        phase=phase,
+                        rank=rank,
+                        pid=10 + rank,
+                        comm_rank=rank,
+                        comm_seq=seq,
+                        call_seq=seq,
+                    ),
+                )
+
+    replay(0)
+    assert len(a.scan(now_monotonic_s=3, now_unix_ns=3_000_000_000)) == 200
+    assert a.backlog()["active_rounds"] == 4
+    assert a.backlog()["compressed_rounds"] == 196
+    assert not a.scan(now_monotonic_s=86400, now_unix_ns=86400_000_000_000)
+    replay(1)
+    assert not a.scan(now_monotonic_s=86401, now_unix_ns=86401_000_000_000)
+    assert not a._reported and not a._open_calls and not any(a.backlog().values())
+
+
+def test_capacity_loss_is_explicit_and_cannot_blame_late_arrival():
+    a = TraceAnalyzer(run_id=RUN_ID, max_active_rounds=1, late_round_bytes=1)
+    for n in (1, 2):
+        _ingest(a, _event("nccl_call", comm_seq=n, call_seq=n))
+    findings = a.scan(now_monotonic_s=70, now_unix_ns=70_000_000_000)
+    assert any(f.hang_type == "trace_backlog_limit" for f in findings)
+    assert a.backlog()["discarded_rounds"] == 1
+    _ingest(a, _event("nccl_call", comm_seq=1, rank=1, comm_rank=1))
+    assert not a.scan(now_monotonic_s=140, now_unix_ns=140_000_000_000)
+
+
+def test_overflow_before_timeout_preserves_late_data_and_original_deadlines():
+    a = TraceAnalyzer(run_id=RUN_ID, collective_timeout_s=5, max_active_rounds=1)
+    for seq in range(3):
+        _ingest(a, _event("nccl_call", comm_seq=seq, call_seq=seq))
+    assert not a.scan(now_monotonic_s=2, now_unix_ns=2_000_000_000)
+    assert a.backlog()["compressed_rounds"] == 2
+    _ingest(a, _event("nccl_call", rank=1, comm_rank=1, comm_seq=0), observed=3)
+    results = a.scan(now_monotonic_s=6, now_unix_ns=6_000_000_000)
+    assert {f.comm_seq for f in results} == {1, 2}
+    assert not a.backlog()["discarded_rounds"]

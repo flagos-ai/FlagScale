@@ -14,6 +14,7 @@
 
 #include <nccl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -310,7 +311,8 @@ class Runtime {
     if (!enabled_) return;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
-      if (queue_size_ == kQueueCapacity) {
+      if (planned_cutoff_) return;
+      if (stopping_.load() || queue_size_ == kQueueCapacity) {
         dropped_events_.fetch_add(1, std::memory_order_relaxed);
         return;
       }
@@ -351,7 +353,12 @@ class Runtime {
       // activation flag. They also inherit RANK and LD_PRELOAD, and would otherwise
       // create empty per-rank trace files even though they never call NCCL.
       (void)::unsetenv("FLAGSCALE_TRACE_ENABLE");
+      owner_ = ::getpid();
       worker_ = std::thread(&Runtime::WorkerLoop, this);
+      // Use a process-exit hook, never a blocking static destructor. A forked
+      // helper has no writer and may have inherited a locked queue.
+      if (std::atexit([] { Runtime::Instance().DrainAtExit(); }) != 0)
+        std::fprintf(stderr, "FlagScale trace exit hook unavailable\n");
     } catch (...) {
       // Tracing is diagnostic-only. Failure to allocate or start its worker must not
       // prevent the training process from loading.
@@ -359,11 +366,19 @@ class Runtime {
     }
   }
 
-  ~Runtime() {
-    if (!enabled_) return;
+  void DrainAtExit() noexcept {
+    if (!enabled_ || ::getpid() != owner_) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     stopping_.store(true);
-    queue_cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    queue_cv_.notify_one();
+    // The worker may be blocked on a shared filesystem or a stalled recorder.
+    // Never join it here. A missing final status is visible to the reader.
+    while (!writer_done_.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      queue_cv_.notify_one();
+    }
+    if (!writer_done_.load())
+      std::fprintf(stderr, "FlagScale probe exit deadline exceeded; trace may be incomplete\n");
   }
 
   Event MakeProcessStart() const {
@@ -380,6 +395,7 @@ class Runtime {
     } catch (...) {
       // Never let a logging/allocation exception terminate the training process.
     }
+    writer_done_.store(true);
   }
 
   void WorkerLoopImpl() {
@@ -401,11 +417,19 @@ class Runtime {
     batch.reserve(kMaxBatchSize);
     uint64_t reported_drops = 0;
 
+    flagscale_trace::DrainRequest drain;
     while (!stopping_.load()) {
+      if (drain.requested()) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        planned_cutoff_ = true;
+        stopping_.store(true);
+        break;
+      }
       batch.clear();
       {
         std::unique_lock<std::mutex> lock(queue_mutex_);
-        queue_cv_.wait_until(lock, next_sync, [this] { return queue_size_ > 0 || stopping_.load(); });
+        queue_cv_.wait_until(lock, std::min(next_sync, drain.next()),
+                             [this] { return queue_size_ > 0 || stopping_.load(); });
         while (queue_size_ > 0 && batch.size() < kMaxBatchSize) {
           batch.push_back(queue_[queue_head_]);
           queue_head_ = (queue_head_ + 1) % kQueueCapacity;
@@ -439,6 +463,8 @@ class Runtime {
       for (const Event& event : batch) WriteEvent(fd, event);
     }
     Publish(fd);
+    WriteProbeStatus(fd, dropped_events_.load(), true);
+    if (planned_cutoff_) ::shutdown(fd, SHUT_WR);
     ::close(fd);
   }
 
@@ -476,6 +502,7 @@ class Runtime {
       cursor += written;
       remaining -= static_cast<std::size_t>(written);
     }
+    ++written_rows_;
   }
 
   std::string CommonJsonPrefix(const char* event_name, uint64_t unix_ns,
@@ -492,10 +519,14 @@ class Runtime {
     return line;
   }
 
-  void WriteProbeStatus(int fd, uint64_t dropped_events) const {
+  void WriteProbeStatus(int fd, uint64_t dropped_events, bool finished = false) const {
     const uint64_t unix_ns = clock_ns(CLOCK_REALTIME);
     const uint64_t mono_ns = clock_ns(CLOCK_MONOTONIC);
     std::string line = CommonJsonPrefix("probe_status", unix_ns, mono_ns);
+    line += finished ? ",\"producer_finished\":true" : ",\"producer_finished\":false";
+    if (finished && planned_cutoff_) {
+      line += ",\"planned_cutoff\":true,\"rows\":" + std::to_string(written_rows_);
+    }
     line += ",\"dropped_events\":" + std::to_string(dropped_events);
     line += ",\"write_errors\":" + std::to_string(write_errors_);
     line += ",\"sync_errors\":" + std::to_string(sync_errors_);
@@ -513,7 +544,9 @@ class Runtime {
 
     std::string line =
         CommonJsonPrefix(event_name, event.timestamp_unix_ns, event.timestamp_mono_ns);
-    if (event.kind != EventKind::kProcessStart) {
+    if (event.kind == EventKind::kProcessStart) {
+      line += ",\"producer_finished\":false";
+    } else {
       line += ",\"api\":" + json_string(event.api);
       line += ",\"phase\":" + json_string(event.phase);
       line += ",\"comm_uid_hash\":" + json_string(event.comm_uid_hash);
@@ -550,6 +583,7 @@ class Runtime {
   // Accessed exclusively by the background writer.
   bool streaming_ = false;
   mutable bool dirty_ = false;
+  mutable uint64_t written_rows_ = 0;
   mutable uint64_t write_errors_ = 0;
   mutable int last_write_errno_ = 0;
   uint64_t sync_errors_ = 0;
@@ -564,15 +598,19 @@ class Runtime {
   std::string hostname_;
 
   CommRegistry comms_;
+  pid_t owner_ = 0;
+  std::atomic<bool> writer_done_{false};
   std::atomic<bool> stopping_{false};
   std::thread worker_;
   std::atomic<uint64_t> next_call_sequence_{0};
   std::atomic<uint64_t> next_group_id_{0};
   std::atomic<uint64_t> dropped_events_{0};
 
+  bool planned_cutoff_ = false;  // Set by the writer while holding queue_mutex_.
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  Event queue_[kQueueCapacity]{};
+  // Event initializes all fields. Extra braces make GCC 11 expand 16K initializers.
+  Event queue_[kQueueCapacity];
   std::size_t queue_head_ = 0;
   std::size_t queue_tail_ = 0;
   std::size_t queue_size_ = 0;

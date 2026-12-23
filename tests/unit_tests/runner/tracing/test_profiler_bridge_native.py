@@ -6,7 +6,10 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -75,6 +78,21 @@ int main(int argc,char** argv) {
   current_call=0;ncclProfilerEventDescr_v5_t no_identity={};no_identity.type=ncclProfileCollApi;
   no_identity.collApi.func="AllReduce";no_identity.collApi.count=16;
   void* missing=nullptr;CHECK(plugin->startEvent(context,&missing,&no_identity)==ncclSuccess && !missing);
+  if (std::getenv("BRIDGE_TEST_TIMING_INPUTS")) {
+    task.coll.nChannels=1;
+    for (int i=0;i<2;i++) {
+      void* ht=nullptr;CHECK(plugin->startEvent(context,&ht,&task)==ncclSuccess && ht);
+      ncclProfilerEventDescr_v5_t d={};d.type=ncclProfileKernelCh;d.parentObj=ht;
+      d.kernelCh.channelId=0;d.kernelCh.pTimer=i ? 200 : 0;
+      void* hc=nullptr;CHECK(plugin->startEvent(context,&hc,&d)==ncclSuccess && hc);
+      ncclProfilerEventStateArgs_v5_t a={};a.kernelCh.pTimer=i ? 100 : 0;
+      CHECK(plugin->recordEventState(hc,ncclProfilerKernelChStop,&a)==ncclSuccess);
+      CHECK(plugin->stopEvent(hc)==ncclSuccess);
+      CHECK(plugin->stopEvent(ht)==ncclSuccess);
+    }
+    CHECK(plugin->finalize(context)==ncclSuccess);
+    return 0;
+  }
   // Preserve an unfinished task with only one observed channel at finalization.
   void* unfinished=nullptr;
   CHECK(plugin->startEvent(context,&unfinished,&task)==ncclSuccess && unfinished);
@@ -82,6 +100,16 @@ int main(int argc,char** argv) {
   partial.parentObj=unfinished;partial.kernelCh.channelId=0;partial.kernelCh.pTimer=300;
   void* partial_channel=nullptr;
   CHECK(plugin->startEvent(context,&partial_channel,&partial)==ncclSuccess);
+  if (std::getenv("BRIDGE_TEST_PLANNED_STOP")) {
+    std::puts("ready");
+    std::fflush(stdout);
+    if (std::getchar()!='g') return 2;
+    // After the marker new activity must not extend the confirmed prefix.
+    void* late=nullptr;
+    CHECK(plugin->startEvent(context,&late,&task)==ncclSuccess && !late);
+    CHECK(plugin->finalize(context)==ncclSuccess);
+    return 0;
+  }
   if (std::getenv("BRIDGE_TEST_TERMINATE_PARTIAL")) {
     char hostname[256] = {};
     CHECK(gethostname(hostname, sizeof(hostname)-1)==0);
@@ -131,6 +159,20 @@ def _read_bridge_rows(tmp_path):
         for path in tmp_path.glob("bridge*.jsonl")
         for line in path.read_text().splitlines()
     ]
+
+
+def test_native_bridge_records_original_abi_timers(tmp_path, native_bridge_harness):
+    subprocess.run(
+        native_bridge_harness,
+        check=True,
+        timeout=30,
+        env=dict(os.environ, BRIDGE_TEST_TIMING_INPUTS="1"),
+    )
+    rows = [row for row in _read_bridge_rows(tmp_path) if row.get("timing_invalid")]
+    assert len(rows) == 2
+    channels = [row["channels"][0] for row in rows]
+    assert all(channel["timing_invalid"] for channel in channels)
+    assert [(ch["begin"], ch["end"]) for ch in channels] == [(0, 0), (200, 100)]
 
 
 def test_native_bridge_reclaims_state_and_keeps_delayed_identity(tmp_path, native_bridge_harness):
@@ -212,3 +254,53 @@ ssize_t write(int fd, const void* buf, size_t count) {
         timeout=2,
     )
     assert "final publication timed out" in result.stderr
+
+
+def test_native_bridge_planned_stop_is_ordered_and_scoped(native_bridge_harness):
+    token = "d" * 32
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as wd,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
+    ):
+        root = Path(wd)
+        (root / "worker-0").mkdir()
+        (root / ("drain-" + "e" * 32)).touch()
+        server.bind(str(root / "worker-0" / "events"))
+        server.listen()
+        server.settimeout(5)
+        env = dict(
+            os.environ,
+            BRIDGE_TEST_PLANNED_STOP="1",
+            LOCAL_RANK="0",
+            FLAGSCALE_TRACE_DRAIN_WORKERS="1",
+            FLAGSCALE_TRACE_WORKER_SOCKET_DIR=wd,
+            FLAGSCALE_TRAINING_PROCESS_TOKEN=token,
+        )
+        with subprocess.Popen(
+            native_bridge_harness, env=env, stdout=subprocess.PIPE, stdin=subprocess.PIPE
+        ) as child:
+            try:
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(5)
+                    assert child.stdout.readline() == b"ready\n"
+                    (root / ("drain-" + token)).touch()
+                    data = b"".join(iter(lambda: conn.recv(65536), b""))
+                rows = [json.loads(line) for line in data.splitlines()]
+                marker = rows.pop()
+                assert marker == dict(
+                    record_type="flagscale_bridge_drain_v1",
+                    hostname=socket.gethostname(),
+                    pid=child.pid,
+                    rows=len(rows),
+                )
+                assert rows[-1]["channels"] == [dict(channel_id=0, begin=300, end=0)]
+                assert rows[-1]["observation"] in {
+                    "planned_stop_snapshot",
+                    "periodic_partial_snapshot",
+                }
+                child.communicate(input=b"g", timeout=5)
+                assert child.returncode == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()

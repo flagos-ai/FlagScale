@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -44,10 +45,14 @@ struct Event {
   std::string api, datatype;
   int peer = -1, expected = 0;
   bool captured = false, stopped = false, invalid = false;
-  struct Channel { uint64_t begin = 0, end = 0; };
+  struct Channel {
+    uint64_t begin = 0, end = 0;
+    bool end_observed = false;
+  };
   std::unordered_map<unsigned, Channel> channels;
   std::shared_ptr<Event> task;
   unsigned channel = 0;
+  uint64_t input_begin = 0;
 };
 using Clock = std::chrono::steady_clock;
 constexpr auto kSnapshotInterval = std::chrono::milliseconds(50);
@@ -62,6 +67,8 @@ struct BridgeState {
   // CUDA callbacks enqueue without taking the NCCL event lock.
   std::mutex queue_mutex;
   bool snapshot_requested = false;
+  // Transition under both locks. Readers hold either mutex or queue_mutex.
+  bool cutoff = false;
   std::condition_variable changed;
   std::deque<std::string> pending;
   size_t pending_bytes = 0, pending_rows = 0, contexts = 0;
@@ -113,14 +120,14 @@ void schedule_snapshot() {
   bridge.snapshot_requested = true;
   bridge.changed.notify_all();
 }
-void write_line(std::string line) {
+bool write_line(std::string line) {
   std::lock_guard<std::mutex> guard(bridge.queue_mutex);
-  if (bridge.fd < 0 || broken) return;
+  if (bridge.fd < 0 || broken || bridge.cutoff) return false;
   line += '\n';
   if (line.size() > kMaxPendingBytes - bridge.pending_bytes ||
       bridge.pending_rows == kMaxPendingRows) {
     invalidate_locked("publisher_queue_full");
-    return;
+    return false;
   }
   const size_t size = line.size();
   bridge.pending.push_back(std::move(line));
@@ -128,6 +135,7 @@ void write_line(std::string line) {
   ++bridge.pending_rows;
   ++bridge.submitted;
   bridge.changed.notify_all();
+  return true;
 }
 std::shared_ptr<Event> lookup(void* handle) {
   if (reinterpret_cast<uintptr_t>(handle) & kApiTag) return nullptr;
@@ -151,14 +159,20 @@ void emit(const std::shared_ptr<Event>& e, const char* observation = nullptr) {
       << ",\"peer\":" << e->peer << ",\"expected_channels\":" << e->expected
       << ",\"graph_captured\":" << (e->captured ? "true" : "false")
       << ",\"invalid\":" << (e->invalid ? "true" : "false") << ",\"channels\":[";
-  bool first = true;
+  bool first = true, invalid_timing = false;
   for (const auto& pair : e->channels) {
+    const auto& ch = pair.second;
+    if (ch.end_observed && (!ch.begin || ch.end < ch.begin)) invalid_timing = true;
     if (!first) out << ',';
     first = false;
     out << "{\"channel_id\":" << pair.first << ",\"begin\":" << pair.second.begin
-        << ",\"end\":" << pair.second.end << '}';
+        << ",\"end\":" << ch.end;
+    if (ch.end_observed && (!ch.begin || ch.end < ch.begin))
+      out << ",\"timing_invalid\":true";
+    out << '}';
   }
   out << "]";
+  if (invalid_timing) out << ",\"timing_invalid\":true";
   if (observation) out << ",\"observation\":" << quoted(observation);
   out << "}";
   write_line(out.str());
@@ -166,7 +180,9 @@ void emit(const std::shared_ptr<Event>& e, const char* observation = nullptr) {
 bool finished(const std::shared_ptr<Event>& e) {
   if (e->expected <= 0 || e->channels.size() != size_t(e->expected)) return false;
   for (const auto& p : e->channels)
-    if (!p.second.begin || p.second.end < p.second.begin) return false;
+    // Retire callback handles even when their timers cannot measure duration.
+    // The reader independently verifies device completion and graph identity.
+    if (!p.second.end_observed) return false;
   return true;
 }
 
@@ -184,12 +200,46 @@ bool write_all(int fd, const std::string& line) {
   return true;
 }
 
+// The publisher owns the send order. Close admission under the event lock,
+// then cover all dirty snapshots before publishing the cutoff marker.
+// Graph rows linearize under queue_mutex; no device synchronization is needed.
+void prepare_drain() {
+  std::lock_guard<std::mutex> guard(mutex);
+  for (auto id : bridge.dirty) {
+    auto it = events.find(id);
+    if (it != events.end()) emit(it->second, "planned_stop_snapshot");
+    if (broken) return;
+  }
+  bridge.dirty.clear();
+  std::lock_guard<std::mutex> lock(bridge.queue_mutex);
+  bridge.cutoff = true;
+  bridge.snapshot_requested = false;
+}
+
 void publish() noexcept {
   try {
+    flagscale_trace::DrainRequest drain;
     std::deque<std::string> batch;
     std::unique_lock<std::mutex> lock(bridge.queue_mutex);
     auto next_snapshot = Clock::now() + kSnapshotInterval;
     while (!broken) {
+      if (!bridge.cutoff && Clock::now() >= drain.next()) {
+        lock.unlock();
+        if (drain.requested()) prepare_drain();
+        lock.lock();
+        if (broken) break;
+      }
+      if (bridge.cutoff && bridge.pending.empty()) {
+        // Only a marker read on this same stream can attest to earlier sends.
+        const auto rows = bridge.published;
+        lock.unlock();
+        const std::string marker =
+            "{\"record_type\":\"flagscale_bridge_drain_v1\",\"hostname\":" + quoted(hostname)
+            + ",\"pid\":" + std::to_string(getpid()) + ",\"rows\":" + std::to_string(rows) + "}\n";
+        if (!write_all(bridge.fd, marker)) invalidate("drain_marker_write_failed");
+        ::shutdown(bridge.fd, SHUT_WR);
+        return;
+      }
       if (bridge.snapshot_requested && Clock::now() >= next_snapshot) {
         bridge.snapshot_requested = false;
         lock.unlock();
@@ -208,8 +258,9 @@ void publish() noexcept {
       }
       if (broken) break;
       if (bridge.pending.empty()) {
-        if (bridge.snapshot_requested) bridge.changed.wait_until(lock, next_snapshot);
-        else bridge.changed.wait(lock);
+        const auto wake = bridge.snapshot_requested ? std::min(next_snapshot, drain.next()) : drain.next();
+        if (wake == Clock::time_point::max()) bridge.changed.wait(lock);
+        else bridge.changed.wait_until(lock, wake);
         continue;
       }
       batch.swap(bridge.pending);
@@ -303,7 +354,7 @@ ncclResult_t init(void** context, uint64_t comm, int* mask, const char* name,
 ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* descr) {
   std::lock_guard<std::mutex> guard(mutex);
   *handle = nullptr;
-  if (!context || broken) return ncclSuccess;
+  if (!context || broken || bridge.cutoff) return ncclSuccess;
   try {
     if (descr->type == ncclProfileCollApi || descr->type == ncclProfileP2pApi) {
       const bool coll = descr->type == ncclProfileCollApi;
@@ -347,6 +398,7 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
         // Probe API, including NCCL's byte encoding for copy collectives.
       }
       if (e->type == ncclProfileKernelCh) {
+        e->input_begin = descr->kernelCh.pTimer;
         e->task = lookup(descr->parentObj); e->channel = descr->kernelCh.channelId;
         if (e->task) {
           auto& channels = e->task->channels;
@@ -375,6 +427,7 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
 }
 ncclResult_t stop(void* handle) {
   std::lock_guard<std::mutex> guard(mutex);
+  if (bridge.cutoff) return ncclSuccess;
   auto e = lookup(handle);
   if (!e) return ncclSuccess;
   auto result = e->delegate ? delegate->stopEvent(e->delegate) : ncclSuccess;
@@ -386,12 +439,19 @@ ncclResult_t stop(void* handle) {
 ncclResult_t state(void* handle, ncclProfilerEventState_v5_t state,
                    ncclProfilerEventStateArgs_v5_t* args) {
   std::lock_guard<std::mutex> guard(mutex);
+  if (bridge.cutoff) return ncclSuccess;
   auto e = lookup(handle);
   if (!e) return ncclSuccess;
+  const bool channel_stop = e->type == ncclProfileKernelCh && args &&
+                            state == ncclProfilerKernelChStop;
+  const uint64_t input_end = channel_stop ? args->kernelCh.pTimer : 0;
   auto result = e->delegate ? delegate->recordEventState(e->delegate, state, args) : ncclSuccess;
   try {
-    if (e->task && args && state == ncclProfilerKernelChStop) {
-      e->task->channels[e->channel].end = args->kernelCh.pTimer;
+    if (channel_stop && e->task) {
+      auto& channel = e->task->channels.at(e->channel);
+      if (channel.end_observed || channel.begin != e->input_begin) e->task->invalid = true;
+      channel.end = input_end;
+      channel.end_observed = true;
       const bool complete = finished(e->task);
       if (complete || e->task->invalid) {
         bridge.dirty.erase(e->task->id);
@@ -417,7 +477,7 @@ ncclResult_t finalize(void* context) {
     size_t incomplete = 0;
     for (const auto& item : events) {
       const auto& e = item.second;
-      if (e->context == c && (e->type == ncclProfileColl || e->type == ncclProfileP2p) &&
+      if (!bridge.cutoff && e->context == c && (e->type == ncclProfileColl || e->type == ncclProfileP2p) &&
           !finished(e)) {
         emit(e, "context_finalize");
         ++incomplete;

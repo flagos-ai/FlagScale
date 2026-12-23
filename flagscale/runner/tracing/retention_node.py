@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .retention import NodeEvidence, incident_snapshot
+from .stop_evidence import stop_requested
 
 
 def socket_path(directory, run_id, node):
@@ -112,10 +113,28 @@ class Ingest(socketserver.StreamRequestHandler):
         with node.condition:
             node.active += 1
         try:
+            marker = None
+            stream = None
+            rows = 0
             for line in iter(lambda: self.rfile.readline(1024 * 1024 + 1), b""):
+                if marker is not None:
+                    raise ValueError("payload after trace cutoff")
                 if not line.endswith(b"\n") or len(line) > 1024 * 1024:
                     raise ValueError("truncated or oversized native record")
-                node.evidence.add(line)
+                row = node.evidence.add(line)
+                identity = (row["hostname"], row["pid"], "record_type" in row)
+                if stream is None:
+                    stream = identity
+                elif stream != identity:
+                    raise ValueError("source changed on native stream")
+                if row.get("record_type") == "flagscale_bridge_drain_v1" or (
+                    row.get("event") == "probe_status" and row.get("planned_cutoff") is True
+                ):
+                    marker = row
+                else:
+                    rows += 1
+            if marker is not None:
+                node.evidence.confirm_cutoff(marker, rows)
         except (OSError, ValueError, KeyError, TypeError):
             with node.evidence.lock:
                 node.evidence.loss["invalid_input_stream"] += 1
@@ -123,6 +142,15 @@ class Ingest(socketserver.StreamRequestHandler):
             with node.condition:
                 node.active -= 1
                 node.condition.notify_all()
+                last = node.active == 0
+            if last and getattr(node, "local_rank", None) is not None:
+                receipt = node.evidence.drain_receipt()
+                if receipt:
+                    # The launcher's bounded wait uses only this private local directory.
+                    atomic(
+                        Path(node.server_address).parent / "drained.json",
+                        dict(receipt, local_rank=node.local_rank),
+                    )
 
 
 class NodeSocket(socketserver.ThreadingUnixStreamServer):
@@ -203,8 +231,19 @@ class NodeClient:
             if res.status != 200:
                 raise OSError(f"trace query returned HTTP {res.status}")
             return json.loads(res.read())
+        except http.client.HTTPException as exc:
+            # IncompleteRead (and other protocol failures) are not OSErrors.
+            # Retry this recorder from its last committed cursor on the next poll.
+            raise OSError(f"incomplete trace response: {type(exc).__name__}") from exc
         finally:
             conn.close()
+
+
+def _consumed(shared, run_id):
+    try:
+        return json.loads((shared / "consumed").read_text()) == {"run_id": run_id}
+    except (OSError, ValueError):
+        return False
 
 
 def start_workers(args):
@@ -319,6 +358,7 @@ def serve(args):
         )
         evidence = NodeEvidence(args.run_id, args.window_bytes)
         ing = NodeSocket(str(path), Ingest)
+        ing.local_rank = getattr(args, "local_rank", None)
         ing.evidence, ing.condition, ing.active = evidence, threading.Condition(), 0
         api = ThreadingHTTPServer((args.bind, 0), Query)
         api.evidence, api.credential = evidence, secrets.token_urlsafe(32)
@@ -392,12 +432,13 @@ def serve(args):
                     if active:
                         with evidence.lock:
                             evidence.loss["unclosed_producer_stream"] += active
-                    stopped = (Path(args.directory) / "stop.requested").exists()
-                    if (
-                        host_path.with_suffix(".failed").exists()
-                        or (shared / f"failed-{host_node}").exists()
-                        or (evidence.loss and not api.incidents.triggers)
-                    ):
+                    stopped = stop_requested(args.directory, args.run_id)
+                    with evidence.lock:
+                        evidence.training_failed = not stopped and (
+                            host_path.with_suffix(".failed").exists()
+                            or (shared / f"failed-{host_node}").exists()
+                        )
+                    if evidence.training_failed or (evidence.loss and not api.incidents.triggers):
                         # Failure with no online capture still needs the local recent window.
                         atomic(shared / f"node-{args.node}.stop.json", evidence.snapshot(True))
                     if stopped and not active and getattr(args, "heartbeat_dir", None):
@@ -415,7 +456,7 @@ def serve(args):
                     sealed = True
                     seal_time = now
             if sealed and (
-                api.acknowledged.is_set() or (shared / "consumed").exists() or now - seal_time > 300
+                api.acknowledged.is_set() or _consumed(shared, args.run_id) or now - seal_time > 300
             ):
                 finished = True
                 break

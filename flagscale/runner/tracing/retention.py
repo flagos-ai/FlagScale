@@ -50,6 +50,32 @@ class ByteWindow:
         return first, start + len(records) - 1, records
 
 
+def _timing_only_failure(row):
+    """Require an explicit stop callback. A zero in a partial snapshot isn't one."""
+    channels = row.get("channels")
+    if not (
+        row.get("timing_invalid") is True
+        and row.get("invalid") is False
+        and isinstance(channels, list)
+        and len(channels) == row.get("expected_channels")
+    ):
+        return False
+    seen = set()
+    invalid = False
+    for channel in channels:
+        if not isinstance(channel, dict):
+            return False
+        i, start, end = (channel.get(k) for k in ("channel_id", "begin", "end"))
+        if not all(type(v) is int and v >= 0 for v in (i, start, end)) or i in seen:
+            return False
+        seen.add(i)
+        if channel.get("timing_invalid") is True:
+            invalid = True
+        elif not 0 < start <= end:
+            return False
+    return invalid
+
+
 def valid_channels(row):
     expected, channels = row.get("expected_channels"), row.get("channels")
     if type(expected) is not int or expected <= 0 or not isinstance(channels, list):
@@ -64,7 +90,7 @@ def valid_channels(row):
         if ch < 0 or ch in seen or not 0 < begin <= end:
             return False
         seen.add(ch)
-    return len(seen) == expected and row.get("invalid") is False
+    return len(seen) == expected and row.get("invalid") is False and not row.get("timing_invalid")
 
 
 class IncidentWatch:
@@ -103,11 +129,16 @@ class NodeEvidence:
         self.enter_rows = {}
         self.device_calls = Counter()
         self.known = set()
+        self.unfinished_probes = set()
+        self.probe_cutoffs = {}
+        self.bridge_cutoffs = {}
         self.bridged = set()
         self.bridge_errors = set()
         self.bridge_index = {}
         self.graph_pending = {}
+        self.timing_examples = ByteWindow(min(budget, 64 * 1024))
         self.sealed = False
+        self.training_failed = False
         self.forgotten = {}
         self.counts = Counter()
         self.loss = Counter()
@@ -194,6 +225,9 @@ class NodeEvidence:
             raise ValueError("Trace record must be an object")
         with self.lock:
             kind = row.get("record_type")
+            if kind == "flagscale_bridge_drain_v1":
+                # Ingest validates the terminal marker only after EOF.
+                return row
             if kind == GRAPH_SNAPSHOT:
                 self._add_graph(row, raw)
             elif kind == "flagscale_profiler_v5_v1":
@@ -238,15 +272,23 @@ class NodeEvidence:
                         self.loss_sources.add(key[1:3])
                         self.loss["device_revision_conflict"] += 1
                         self._pin(("conflict", *key[1:]), raw)
-                        return
-                if valid_channels(row):
+                        return row
+                timing_only = _timing_only_failure(row)
+                if valid_channels(row) or timing_only:
                     if previous is not None:
                         self.device_calls[call] -= 1
                         if not self.device_calls[call]:
                             del self.device_calls[call]
                             self._release(("api_for_device", *call))
                     self._release(key)
-                    self.counts["device_complete_records"] += 1
+                    if timing_only:
+                        # All callbacks arrived, but unusable timestamps prove
+                        # neither duration nor completion. Bound these separately
+                        # so they cannot displace a truly pending graph replay.
+                        self.counts["device_invalid_timing_records"] += 1
+                        self.timing_examples.append(raw)
+                    else:
+                        self.counts["device_complete_records"] += 1
                 else:
                     self._pin(key, raw)
                     if previous is None and key in self.pins:
@@ -267,6 +309,8 @@ class NodeEvidence:
                 event = row["event"]
                 if event == "process_start":
                     self.known.add((row["rank"], row["pid"], row["hostname"]))
+                    if row.get("producer_finished") is False:
+                        self.unfinished_probes.add((row["rank"], row["pid"]))
                 elif event == "nccl_call":
                     phase = row.get("phase")
                     key = ("cpu", *call_key(row))
@@ -314,12 +358,62 @@ class NodeEvidence:
                             watch.observe(key, raw)
                         self.counts["api_exit"] += 1
                 elif event == "probe_status":
+                    source = (row["rank"], row["pid"])
+                    if row.get("producer_finished") is True:
+                        self.unfinished_probes.discard(source)
+                    elif row.get("producer_finished") is False:
+                        self.unfinished_probes.add(source)
                     for name in ("dropped_events", "write_errors", "sync_errors"):
                         if row.get(name, 0):
                             self.loss_sources.add((row.get("hostname"), row.get("pid")))
                             self.loss[name] = max(self.loss[name], row[name])
             else:
                 raise ValueError("Unexpected run or record type")
+
+        return row
+
+    def confirm_cutoff(self, marker, rows):
+        """Check the count on this connection, excluding the terminal marker."""
+        with self.lock:
+            host, pid = marker["hostname"], marker["pid"]
+            if type(marker["rows"]) is not int or marker["rows"] != rows or rows < 1:
+                raise ValueError("inconsistent drain count")
+            if marker.get("record_type") == "flagscale_bridge_drain_v1":
+                if (host, pid) not in self.bridged or self.bridge_cutoffs:
+                    raise ValueError("inconsistent bridge drain identity")
+                self.bridge_cutoffs[host, pid] = rows
+            else:
+                source = (marker["rank"], pid, host)
+                if (
+                    source not in self.known
+                    or self.probe_cutoffs
+                    or marker.get("producer_finished") is not True
+                ):
+                    raise ValueError("inconsistent probe drain identity")
+                self.probe_cutoffs[source] = rows
+
+    def drain_receipt(self):
+        """Only the observed prefix of both streams, never a process-exit claim."""
+        with self.lock:
+            if self.loss or self.unfinished_probes or len(self.known) != 1:
+                return None
+            (source,) = self.known
+            rank, pid, host = source
+            key = (host, pid)
+            if (
+                source not in self.probe_cutoffs
+                or self.bridged != {key}
+                or key not in self.bridge_cutoffs
+            ):
+                return None
+            return dict(
+                run_id=self.run_id,
+                rank=rank,
+                pid=pid,
+                hostname=host,
+                bridge_rows=self.bridge_cutoffs[key],
+                probe_rows=self.probe_cutoffs[source],
+            )
 
     def _loss_ranks(self):
         if not self.loss:
@@ -345,6 +439,9 @@ class NodeEvidence:
                 loss=dict(self.loss),
                 loss_ranks=self._loss_ranks(),
                 sealed=self.sealed,
+                training_failed=self.training_failed,
+                unfinished_probes=sorted(self.unfinished_probes),
+                trace_drain=self.drain_receipt(),
                 probe_bytes=self.probe.size,
                 bridge_bytes=self.bridge.size,
                 pin_bytes=self.pin_bytes,
@@ -406,6 +503,7 @@ class NodeEvidence:
             return dict(
                 status=self.status(),
                 pending=[json.loads(v) for v in self.pins.values()],
+                invalid_timing_examples=[json.loads(v) for v in self.timing_examples.rows.values()],
                 recent_probe=[json.loads(v) for v in self.probe.rows.values()]
                 if include_recent
                 else [],

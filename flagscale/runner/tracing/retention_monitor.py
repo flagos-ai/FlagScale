@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .retention_node import NodeClient, atomic
+from .stop_evidence import stop_requested
 
 
 class LiveNodes:
@@ -52,20 +53,29 @@ class LiveNodes:
             for node, job in jobs:
                 try:
                     data = job.result()
-                    if data["status"]["last_sequence"] < self.cursor[node]:
+                    status = data["status"]
+                    first, last = data["first"], data["last"]
+                    previous = self.cursor[node]
+                    rows = data["events"]
+                    if not (previous <= last <= status["last_sequence"]):
                         raise ValueError("recorder sequence regressed")
-                    self.gaps[node] += max(0, data["first"] - self.cursor[node] - 1)
-                    self.cursor[node] = data["last"]
-                    status = self.statuses[node] = data["status"]
-                    self.read_errors.pop(node, None)
-                    for rank, pid, host in status["sources"]:
+                    if last - max(first - 1, previous) != len(rows) or not all(
+                        isinstance(row, dict) for row in rows
+                    ):
+                        raise ValueError("inconsistent recorder response")
+                    sources = [(r, p, h) for r, p, h in status["sources"]]
+                    for rank, pid, host in sources:
                         self.owners[(host, pid)] = node
                         if self.worker_collectors:
                             self.rank_owners[rank] = node
-                    events.extend(data["events"])
+                    self.gaps[node] += max(0, first - previous - 1)
+                    self.cursor[node] = last
+                    self.statuses[node] = status
+                    self.read_errors.pop(node, None)
+                    events.extend(rows)
                     if self.cursor[node] < status["last_sequence"]:
                         active.append(node)
-                except (OSError, ValueError, KeyError) as exc:
+                except (OSError, ValueError, KeyError, TypeError) as exc:
                     self.read_errors[node] = str(exc)
             if not active:
                 break
@@ -99,12 +109,17 @@ class LiveNodes:
         sources = {}
         for node, status in self.statuses.items():
             issues = []
-            if self.gaps[node] or status["loss"]:
-                issues.append("retention_evidence_gap")
+            affected = status.get("loss_ranks")
+            unfinished = {tuple(source) for source in status.get("unfinished_probes", ())}
             if node in self.read_errors or self.cursor[node] < status["last_sequence"]:
                 issues.append("retention_node_behind")
             for rank, pid, _ in status["sources"]:
-                sources[(rank, pid)] = tuple(issues)
+                lost = (
+                    (status.get("sealed") and (rank, pid) in unfinished)
+                    or self.gaps[node]
+                    or (status["loss"] and (affected is None or rank in affected))
+                )
+                sources[(rank, pid)] = tuple(issues) + (("retention_evidence_gap",) if lost else ())
         return sources
 
     def for_call(self, event):
@@ -203,26 +218,72 @@ class LiveNodes:
         except FileNotFoundError:
             pass
 
-    def final_status(self):
+    def _saved_status(self, node):
+        saved = json.loads((self.shared / f"node-{node}.final.json").read_text())
+        if not isinstance(saved, dict) or (saved.get("run_id"), saved.get("node")) != (
+            self.run_id,
+            node,
+        ):
+            raise ValueError("invalid seal identity")
+        return saved["status"]
+
+    def _seal_status(self, node, *, last_attempt=False):
+        status = self.statuses.get(node)
+        if status is not None:
+            if status.get("sealed"):
+                return status
+            # A healthy collector publishes the file before reporting sealed.
+            # Opening it while it is still being prepared can cache ENOENT on
+            # NFS. Keep the disk fallback for lost contact and the deadline.
+            if node not in self.read_errors and not last_attempt:
+                return None
+        return self._saved_status(node)
+
+    def all_sealed(self):
+        for node in range(self.count):
+            try:
+                if self._seal_status(node) is None:
+                    return False
+            except (OSError, KeyError, ValueError):
+                return False
+        return True
+
+    def final_status(self, *, last_attempt=False):
         errors, finals = {}, {}
         for n in range(self.count):
             try:
-                if self.statuses.get(n, {}).get("sealed"):
-                    finals[n] = self.statuses[n]
-                    continue
-                saved = json.loads((self.shared / f"node-{n}.final.json").read_text())
-                if (saved["run_id"], saved["node"]) != (self.run_id, n):
-                    raise ValueError("invalid seal identity")
-                finals[n] = saved["status"]
+                status = self._seal_status(n, last_attempt=last_attempt)
+                if status is None:
+                    errors[n] = "collector has not sealed yet"
+                else:
+                    finals[n] = status
             except (OSError, KeyError, ValueError) as exc:
                 errors[n] = str(exc)
         complete = len(finals) == self.count and not self.pending_incidents
+        planned = stop_requested(self.shared.parent, self.run_id)
+        unconfirmed = []
+        missing_drains = set(range(self.count)) if planned and self.worker_collectors else set()
         ranks_seen = set()
         for n, status in finals.items():
             ranks = {r for r, _, _ in status["sources"]}
             ranks_seen.update(ranks)
+            unconfirmed.extend(status.get("unfinished_probes", []))
             expected = set(range(n * self.local_processes, (n + 1) * self.local_processes))
             sources = {(h, p) for _, p, h in status["sources"]}
+            receipt = status.get("trace_drain")
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("run_id") == self.run_id
+                and all(
+                    type(receipt.get(k)) is int and receipt[k] > 0
+                    for k in ("bridge_rows", "probe_rows")
+                )
+                and ranks == {receipt.get("rank")}
+                and sources == {(receipt.get("hostname"), receipt.get("pid"))}
+                and not status.get("unfinished_probes")
+                and not status["loss"]
+            ):
+                missing_drains.discard(n)
             if (
                 (self.worker_collectors and len(ranks) != 1)
                 or (self.local_processes and ranks != expected)
@@ -230,15 +291,21 @@ class LiveNodes:
                 or sources - {tuple(x) for x in status["bridge_sources"]}
                 or self.cursor[n] != status["last_sequence"]
                 or status["loss"]
+                or (not planned and status.get("unfinished_probes"))
                 or self.gaps[n]
             ):
                 complete = False
-        if self.worker_collectors and ranks_seen != set(range(self.count)):
+        if missing_drains or (self.worker_collectors and ranks_seen != set(range(self.count))):
             complete = False
         return dict(
             run_id=self.run_id,
             status="complete" if complete else "incomplete",
             scope="received_probe_stream_and_retained_device_evidence",
+            # SIGTERM can bypass atexit. Never attest to a producer's tail
+            # just because the collector delivered its entire received stream.
+            planned_stop=planned,
+            unconfirmed_probe_exits=sorted(unconfirmed),
+            unconfirmed_drain_collectors=sorted(missing_drains),
             missing_seals=errors,
             incident_capture_errors=dict(self.capture_errors),
             node_status=finals,
@@ -247,7 +314,7 @@ class LiveNodes:
             read_errors=self.read_errors,
         )
 
-    def finish(self, analyzer, timeout):
+    def finish(self, analyzer, timeout, *, scan_before_report=None):
         end = time.monotonic() + timeout
         while True:
             for event in self.poll():
@@ -255,7 +322,10 @@ class LiveNodes:
                     event, observed_monotonic_s=time.monotonic(), observed_unix_ns=time.time_ns()
                 )
             self.capture_gaps(analyzer)
-            result = self.final_status()
+            if scan_before_report is not None:
+                scan_before_report()
+            last_attempt = time.monotonic() >= end
+            result = self.final_status(last_attempt=last_attempt)
             if not result["missing_seals"] and not self.pending_incidents:
                 for node, generation in self.capture_generations.items():
                     try:
@@ -277,10 +347,11 @@ class LiveNodes:
                 )
             ):
                 break
-            if time.monotonic() >= end:
+            if last_attempt:
                 break
-            time.sleep(0.15)
-        if self.capture_errors:
+            time.sleep(min(0.15, max(0, end - time.monotonic())))
+        result["analysis_backlog"] = analyzer.backlog()
+        if self.capture_errors or result["analysis_backlog"]["discarded_rounds"]:
             result["status"] = "incomplete"
         result["incident_capture_errors"] = dict(self.capture_errors)
         atomic(self.shared / "report.json", result)
@@ -292,5 +363,5 @@ class LiveNodes:
                 self._client(n).request(op="consumed")
             except (OSError, ValueError, KeyError):
                 pass
-        atomic(self.shared / "consumed", True)
+        atomic(self.shared / "consumed", {"run_id": self.run_id})
         self.pool.shutdown()
