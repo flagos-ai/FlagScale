@@ -60,6 +60,7 @@ from megatron.core.optimizer.layer_wise_optimizer import (
 from megatron.core.optimizer_param_scheduler import get_canonical_lr_for_logging
 
 from .log_handler import CustomHandler
+from .training_memrift import with_memrift_step
 
 ######### FlagScale Begin #########
 import json
@@ -2082,6 +2083,16 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             peft.load_state_dict_post_hooks(model_module)
     ########## FlagScale End ##########
 
+    # Inject after LoRA has frozen the base, before device transfer and DDP.
+    memrift_enabled = getattr(args, "memrift_enable", False)
+    if memrift_enabled:
+        from flagscale.compress.memrift.train_hooks import (
+            finalize_memrift_injection,
+            inject_memrift_if_configured,
+        )
+
+        inject_memrift_if_configured(model, args, defer_prefetch=True)
+
     # Set tensor model parallel attributes if not set.
     # Only parameters that are already tensor model parallel have these
     # attributes set for them. We should make sure the default attributes
@@ -2203,6 +2214,11 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         if args.data_parallel_random_init:
             for model_module in model:
                 model_module.broadcast_params()
+
+    # Device/dtype conversions and DDP can replace parameters or their storage.
+    # Record final identities before optimizer validation and the first prefetch.
+    if memrift_enabled:
+        finalize_memrift_injection(model)
 
     return model
 
@@ -2390,6 +2406,10 @@ def setup_model_and_optimizer(
             use_gloo_process_groups=args.use_gloo_process_groups,
             dump_param_to_param_group_map=args.dump_param_to_param_group_map,
         )
+        if getattr(args, "memrift_enable", False) and getattr(args, "memrift_weight_enable", False):
+            from flagscale.compress.memrift.train_hooks import validate_memrift_optimizer
+
+            validate_memrift_optimizer(model, optimizer)
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
     one_logger and one_logger.log_metrics({"app_build_optimzer_finish_time": one_logger_utils.get_timestamp_in_ms()})
@@ -2566,6 +2586,7 @@ def dummy_train_step(data_iterator):
             )
 
 
+@with_memrift_step
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
     """Single training step."""
     args = get_args()
