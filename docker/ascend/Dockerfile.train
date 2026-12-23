@@ -1,99 +1,100 @@
-# FlagScale training image for Huawei Ascend NPUs.
-# CANN user-space libraries and torch_npu come from the base image. The host
-# driver is mounted at container runtime; credentials and drivers are never
-# baked into this image.
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-dev/megatron-lm-fl:manual-20260717-ascend-dev
-ARG PKG_MGR=pip
-ARG FLAGSCALE_HOME=/opt/flagscale
-ARG FLAGSCALE_TE_REPO=https://github.com/flagos-ai/TransformerEngine-FL.git
-ARG FLAGSCALE_TE_REF=main
-ARG FLAGSCALE_MEGATRON_REPO=https://github.com/flagos-ai/Megatron-LM-FL.git
-ARG FLAGSCALE_MEGATRON_REF=main
+# Build from the repository root with --target dev or --target test.
+ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c@sha256:31c1774baa9cf98c6ae3838d587cb3d0d7e1a1811f56c488716c845db1305018
+ARG BUILD_BASE_IMAGE=${BASE_IMAGE}
+ARG NPU_WHEEL_URL=https://resource.flagos.net/repository/flagos-pypi-ascend/packages/transformer-engine-npu/2.13.0/transformer_engine_npu-2.13.0-py3-none-any.whl#sha256=37e163ecaf7a1f23d6fda0e1f1fbc0c4564ea0476ecc21e7496e092c2a54e9c2
 
-FROM ${BASE_IMAGE} AS base
+# ---------- base stage ----------
+FROM ${BUILD_BASE_IMAGE} AS base
 
-ARG FLAGSCALE_HOME
-ARG FLAGSCALE_TE_REF
-ARG FLAGSCALE_MEGATRON_REF
+# Bash loads the Runtime's CANN environment and default FlagTree compiler.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV FS_PLATFORM=npu \
+    TE_FL_SKIP_CUDA=1 \
+    NVTE_FRAMEWORK=pytorch \
+    TE_FL_PREFER=flagos \
+    TE_FL_REQUIRE_NPU_VENDOR=1 \
+    UV_PROJECT_ENVIRONMENT=/flagos \
+    PATH="/flagos/bin:/root/.local/bin:${PATH}"
 
-LABEL io.flagscale.transformer-engine-fl.revision=${FLAGSCALE_TE_REF} \
-      io.flagscale.megatron-lm-fl.revision=${FLAGSCALE_MEGATRON_REF}
+# Preserve CI-injected search paths when nested Bash reloads CANN profiles.
+COPY tools/install/ascend/capture_shell_paths.sh /etc/profile.d/00-flagscale-paths.sh
+COPY tools/install/ascend/env.sh /etc/profile.d/zz-flagscale.sh
 
-ENV FLAGSCALE_HOME=${FLAGSCALE_HOME} \
-    FLAGSCALE_DEPS=${FLAGSCALE_HOME}/deps \
-    FLAGSCALE_DOWNLOADS=${FLAGSCALE_HOME}/downloads \
-    FS_PLATFORM=npu \
-    UV_HTTP_TIMEOUT=500 \
-    PATH="${FLAGSCALE_HOME}/venv/bin:/root/.local/bin:${PATH}"
+ARG NPU_WHEEL_URL
+RUN PYTHONPATH=/opt/triton \
+    python -m pip install --no-cache-dir --progress-bar off "${NPU_WHEEL_URL}"
 
-RUN python -m pip install --no-cache-dir ninja==1.13.0
-
-COPY tools/install/ascend/env.sh /etc/profile.d/flagscale-env.sh
 WORKDIR /workspace
 
-FROM base AS deps
+# ---------- dev stage ----------
+FROM base AS dev
 
-ARG PKG_MGR
-ARG FLAGSCALE_HOME
-ARG FLAGSCALE_TE_REPO
-ARG FLAGSCALE_TE_REF
-ARG FLAGSCALE_MEGATRON_REPO
-ARG FLAGSCALE_MEGATRON_REF
-ARG PIP_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL
+# The shared CI framework evaluates GitHub workflow expressions with Node.js.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
 
-ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
-    PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL} \
-    FLAGSCALE_TE_REPO=${FLAGSCALE_TE_REPO} \
-    FLAGSCALE_TE_REF=${FLAGSCALE_TE_REF} \
-    FLAGSCALE_MEGATRON_REPO=${FLAGSCALE_MEGATRON_REPO} \
-    FLAGSCALE_MEGATRON_REF=${FLAGSCALE_MEGATRON_REF}
+COPY requirements/ascend /workspace/requirements/ascend
 
-COPY tools/install /workspace/tools/install
-COPY requirements /workspace/requirements
+# Public CI prepares Megatron and TE-FL from the selected source revisions.
+# Preserve Runtime NumPy/psutil and Triton's test requirements. CANN's profiler
+# requires the 1.33.1 exporters. Resolve their protobuf requirements together.
+RUN set -eu; \
+    numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"; \
+    psutil_version="$(python -c 'from importlib.metadata import version; print(version("psutil"))')"; \
+    python -m pip uninstall -y opentelemetry-exporter-otlp-common; \
+    export PIP_PROGRESS_BAR=off; \
+    PYTHONPATH=/opt/triton python -m pip install --no-cache-dir --progress-bar off \
+        -r /workspace/requirements/ascend/train.txt \
+        "numpy==${numpy_version}" \
+        "psutil==${psutil_version}" \
+        pytest==8.3.2 \
+        pytest-xdist==3.6.1 \
+        scipy==1.13.1 \
+        decorator==5.1.1 \
+        expecttest \
+        coverage \
+        pytest-cov \
+        tensorboard \
+        pre-commit \
+        black \
+        isort \
+        flake8 \
+        pylint \
+        pytest-asyncio \
+        pytest-mock \
+        pytest-random-order \
+        'megatron-energon[av_decode]~=7.0' \
+        onnx \
+        onnxscript \
+        nvdlfw-inspect \
+        cloudpickle \
+        loguru \
+        msguard \
+        openpyxl \
+        plotly \
+        tornado \
+        opentelemetry-exporter-otlp-proto-grpc==1.33.1 \
+        opentelemetry-exporter-otlp-proto-http==1.33.1 \
+        'rapidyaml @ https://github.com/biojppm/rapidyaml/releases/download/v0.9.0/rapidyaml-0.9.0-python_src.zip#sha256=9b336d2b0b8b3dc236c1ccc85d351fd73a3f2e3c47490ae48067c7bb6bdef32f'; \
+    command -v python3-config >/dev/null; \
+    python -m pip check
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/opt/flagscale/downloads,sharing=locked \
-    . /etc/profile.d/flagscale-env.sh && \
-    chmod +x /workspace/tools/install/*.sh \
-        /workspace/tools/install/utils/*.sh \
-        /workspace/tools/install/ascend/*.sh && \
-    ./tools/install/install.sh --platform ascend --task train \
-        --pkg-mgr ${PKG_MGR} --no-system --no-base --force-build && \
-    rm -rf /workspace/*
+# ---------- test stage ----------
+FROM base AS test
 
-FROM deps AS dev
-CMD ["/bin/bash"]
-
-FROM base AS release
-
-ARG PKG_MGR
-ARG FLAGSCALE_HOME
-ARG FLAGSCALE_TE_REPO
-ARG FLAGSCALE_TE_REF
-ARG FLAGSCALE_MEGATRON_REPO
-ARG FLAGSCALE_MEGATRON_REF
-ARG PIP_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL
-
-ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
-    PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL} \
-    FLAGSCALE_TE_REPO=${FLAGSCALE_TE_REPO} \
-    FLAGSCALE_TE_REF=${FLAGSCALE_TE_REF} \
-    FLAGSCALE_MEGATRON_REPO=${FLAGSCALE_MEGATRON_REPO} \
-    FLAGSCALE_MEGATRON_REF=${FLAGSCALE_MEGATRON_REF}
-
-COPY tools/install /workspace/tools/install
-COPY requirements /workspace/requirements
-
-RUN --mount=type=cache,target=/root/.cache/pip \
-    . /etc/profile.d/flagscale-env.sh && \
-    chmod +x /workspace/tools/install/*.sh \
-        /workspace/tools/install/utils/*.sh \
-        /workspace/tools/install/ascend/*.sh && \
-    ./tools/install/install.sh --platform ascend --task train \
-        --pkg-mgr ${PKG_MGR} --no-system --no-dev --no-base --force-build && \
-    rm -rf /workspace/*
-
-CMD ["/bin/bash"]
+LABEL description="FlagScale Ascend native TE-NPU validation environment"

@@ -20,10 +20,10 @@
 # Users can modify the following:
 # - functional: Add/remove test case names in the support lists
 #   Example: qwen3: ["0_6b"] -> add or remove items
-# - unit: Add/remove paths or pytest nodeids in include and exclude lists
+# - unit: Add/remove paths or pytest nodeids in include and ignore_test lists
 #   Example: include: "*" or ["test_basic.py", "runner/*"]
-#            exclude: [] or ["tests/unit_tests/test_spiky_loss_detector.py"]
-#            exclude exact cases with nodeids like ["tests/unit_tests/test_cli.py::TestFoo::test_bar"]
+#            ignore_test: [] or ["tests/unit_tests/test_spiky_loss_detector.py"]
+#            use nodeids for specific cases like ["tests/unit_tests/test_cli.py::TestFoo::test_bar"]
 
 # Define device types available for this platform
 device_types:
@@ -44,8 +44,8 @@ c550:
       nproc_per_node: 2
       # Include patterns: "*" for all, or list specific paths
       include: "*"
-      # Exclude paths use pytest --ignore; nodeids use pytest --deselect.
-      exclude:
+      # Paths use pytest --ignore and node IDs use --deselect.
+      ignore_test:
         # MetaX CI: path/hostfile tests are not stable under multi-process torchrun.
         - tests/unit_tests/runner/test_parse_hostfile.py
         - tests/unit_tests/runner/test_path_utils.py::TestResolvePath::test_check_exists_warns_on_missing

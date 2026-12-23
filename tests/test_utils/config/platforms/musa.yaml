@@ -30,7 +30,7 @@ s5000:
     unit:
       nproc_per_node: 2
       include: "*"
-      exclude:
+      ignore_test:
         - tests/unit_tests/runner/test_parse_hostfile.py
         - tests/unit_tests/runner/test_path_utils.py::TestResolvePath::test_check_exists_warns_on_missing
         - tests/unit_tests/runner/test_path_utils.py::TestResolvePath::test_check_exists_no_warning_for_existing
