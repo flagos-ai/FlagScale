@@ -1,0 +1,9 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0.
+
+name: metax
+folded_gqa: ${oc.env:KERV_METAX_FOLDED_GQA,false}
+fused_swiglu: ${oc.env:KERV_METAX_FUSED_SWIGLU,false}
+metax_w8a16: ${oc.env:KERV_METAX_W8A16,false}
+musa_vision_graph: false
+musa_resident_kv: false

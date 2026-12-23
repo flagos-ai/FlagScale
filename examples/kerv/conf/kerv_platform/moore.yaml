@@ -1,0 +1,9 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0.
+
+name: moore
+folded_gqa: false
+fused_swiglu: false
+metax_w8a16: false
+musa_vision_graph: ${oc.env:KERV_MUSA_VISION_GRAPH,false}
+musa_resident_kv: ${oc.env:KERV_MUSA_RESIDENT_KV,false}

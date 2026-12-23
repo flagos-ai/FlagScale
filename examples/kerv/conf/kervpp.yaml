@@ -1,0 +1,27 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0.
+
+defaults:
+  - _self_
+  - inference: ${oc.env:KERV_MODEL}
+  - kerv_platform: ${oc.env:KERV_PLATFORM}
+
+experiment:
+  exp_name: kervpp_${oc.env:KERV_MODEL}_${kerv_platform.name}
+  exp_dir: ${oc.env:KERV_OUTPUT_ROOT,outputs}/${experiment.exp_name}
+  task:
+    type: inference
+    backend: vllm
+    entrypoint: flagscale/inference/inference_kerv.py
+  runner:
+    hostfile: null
+    nproc_per_node: 1
+  envs:
+    LIBERO_CONFIG_PATH: ${oc.env:LIBERO_CONFIG_PATH,./.libero}
+    PYOPENGL_PLATFORM: ${oc.env:PYOPENGL_PLATFORM,osmesa}
+    MUJOCO_GL: ${oc.env:MUJOCO_GL,osmesa}
+
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra

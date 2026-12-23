@@ -11,6 +11,10 @@ optimized runtime is bundled under `flagscale/models/kerv/ops`; model
 definitions, weights, and datasets remain in their upstream projects and are
 selected through reproducible FlagScale configurations.
 
+For OpenVLA or UniVLA on Ascend, MetaX and Moore Threads, follow the
+[KERV++ accelerator guide](KERVPP.md). It uses a separate composition and
+leaves the original training and inference profiles below unchanged.
+
 ## Components
 
 | Stage | Entrypoint | Purpose |

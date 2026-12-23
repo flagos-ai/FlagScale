@@ -1,0 +1,32 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0.
+
+kerv:
+  stage: inference
+  source_root: ${oc.env:KERV_EXAMPLE_ROOT,./examples/kerv}
+  entrypoint: run_univla.py
+  launcher: python
+  work_dir: .
+  arguments:
+    platform: ${kerv_platform.name}
+    device_index: ${oc.env:KERV_DEVICE_INDEX,0}
+    source_root: ${oc.env:UNIVLA_SOURCE_ROOT,./UniVLA}
+    checkpoint: ${oc.env:KERV_BASE_CHECKPOINT,./checkpoints/UNIVLA_LIBERO_IMG_BS192_8K}
+    vision_tokenizer: ${oc.env:UNIVLA_VISION_TOKENIZER,./checkpoints/Emu3-VisionTokenizer}
+    draft_checkpoint: ${oc.env:KERV_DRAFT_CHECKPOINT,./checkpoints/goal-runtime-bf16.pt}
+    output_dir: ${experiment.exp_dir}/rollout
+    mode: ${oc.env:KERV_MODE,kerv++}
+    task_suite: ${oc.env:KERV_TASK_SUITE,libero_goal}
+    task_id: ${oc.env:KERV_TASK_ID,0}
+    episode_index: ${oc.env:KERV_EPISODE_INDEX,0}
+    max_steps: ${oc.env:KERV_MAX_EPISODE_STEPS,300}
+    seed: ${oc.env:KERV_SEED,0}
+    render_backend: ${experiment.envs.MUJOCO_GL}
+    attn_implementation: sdpa
+    lookahead: 12
+    min_coefficients: 49
+    base_tolerance: 0.025
+    max_tolerance: 0.05
+    metax_folded_gqa: ${kerv_platform.folded_gqa}
+    metax_fused_swiglu: ${kerv_platform.fused_swiglu}
+    metax_w8a16: ${kerv_platform.metax_w8a16}
