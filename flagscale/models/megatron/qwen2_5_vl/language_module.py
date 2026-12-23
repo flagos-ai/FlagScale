@@ -11,6 +11,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core import tensor_parallel
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
+from megatron.core.models.common.embeddings.rope_utils import get_pos_emb_on_this_cp_rank
 
 
 class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
@@ -49,7 +50,8 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
         image_input_mask: Tensor = None,
         video_input_mask: Tensor = None,
         image_embeds: Tensor = None,
-        video_embeds: Tensor = None
+        video_embeds: Tensor = None,
+        cp_group = None,
     ) -> Tensor:
         """Forward pass of the embedding module.
 
@@ -67,6 +69,11 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
             and image_embeds is None and video_embeds is None
             and not self.add_position_embedding and self.tokentype_embeddings is None
         )
+        if cp_group is not None and cp_group.size() > 1:
+            if reduce_scatter:
+                raise NotImplementedError("Multimodal CP splits embeddings before TP sequence scatter")
+            if input_ids.shape[1] % (2 * cp_group.size()):
+                raise ValueError("Multimodal CP requires sequence length divisible by 2 * CP")
         if reduce_scatter and not self.reduce_scatter_embeddings:
             word_embeddings = self.word_embeddings(input_ids, reduce_scatter_embeddings=True)
         else:
@@ -101,6 +108,8 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
                     embeddings[image_input_mask] = image_embeds.to(embeddings.device, embeddings.dtype)
                 if video_embeds is not None:
                     embeddings[video_input_mask] = video_embeds.to(embeddings.device, embeddings.dtype)
+                if cp_group is not None and cp_group.size() > 1:
+                    embeddings = get_pos_emb_on_this_cp_rank(embeddings, 0, cp_group)
                 embeddings = tensor_parallel.scatter_to_sequence_parallel_region(embeddings)
             # `scatter_to_sequence_parallel_region` returns a view, which prevents
             # the original tensor from being garbage collected. Clone to facilitate GC.
@@ -115,6 +124,8 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
                 embeddings[image_input_mask] = image_embeds.to(embeddings.device, embeddings.dtype)
             if video_embeds is not None:
                 embeddings[video_input_mask] = video_embeds.to(embeddings.device, embeddings.dtype)
+            if cp_group is not None and cp_group.size() > 1:
+                embeddings = get_pos_emb_on_this_cp_rank(embeddings, 0, cp_group)
             embeddings = self.embedding_dropout(embeddings)
 
         return embeddings

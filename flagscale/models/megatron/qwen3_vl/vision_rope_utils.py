@@ -164,10 +164,9 @@ def _apply_rotary_pos_emb_thd(
         Tensor: Shape [t, h, d]. The input tensor after applying RoPE.
     """
 
-    if cp_group is None:
-        raise ValueError("cp_group must be provided for THD format RoPE")
-    cp_size = cp_group.size()
-    cp_rank = cp_group.rank()
+    # An unpartitioned vision encoder may coexist with language CP groups.
+    cp_size = 1 if cp_group is None else cp_group.size()
+    cp_rank = 0 if cp_group is None else cp_group.rank()
     cu_seqlens = cu_seqlens // cp_size
     seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
 
@@ -199,8 +198,10 @@ def apply_rotary_pos_emb(
     """
     global fused_apply_rotary_pos_emb, fused_apply_rotary_pos_emb_thd
 
-    # Keep for backward compatibility. Will deprecate in the future.
-    if cp_group is None:
+    # Vision CP can be disabled even when the language CP group is populated.
+    if config.context_parallel_size == 1:
+        cp_group = None
+    elif cp_group is None:
         cp_group = parallel_state.get_context_parallel_group()
 
     if config.apply_rope_fusion:
@@ -225,7 +226,9 @@ def apply_rotary_pos_emb(
         else:
             assert fused_apply_rotary_pos_emb_thd is not None, "apply_rope_fusion is not available."
             return fused_apply_rotary_pos_emb_thd(
-                t, cu_seqlens, freqs, cp_size=cp_group.size(), cp_rank=cp_group.rank()
+                t, cu_seqlens, freqs,
+                cp_size=1 if cp_group is None else cp_group.size(),
+                cp_rank=0 if cp_group is None else cp_group.rank(),
             )
     else:
         if cu_seqlens is None:
