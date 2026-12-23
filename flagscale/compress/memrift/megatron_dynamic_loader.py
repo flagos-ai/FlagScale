@@ -13,9 +13,7 @@ Note: This version only supports TP=1 (tensor_model_parallel_size=1).
 """
 
 import concurrent.futures as fut
-import json
 import os
-import struct
 import threading
 import time
 import weakref
@@ -26,6 +24,9 @@ from typing import Any, Optional
 import numpy as np
 import torch
 import torch.nn as nn
+
+from flagscale.compress.memrift.async_compressor import retain_host_until_ready
+from flagscale.compress.memrift.format import load_index, read_compressed_weight
 
 try:
     import zstandard as zstd
@@ -138,46 +139,39 @@ class CompressedParam(nn.Parameter):
         # Async prefetch
         self._prefetch_future = None
 
-    def materialize(self, sync: bool = True):
-        """Decompress and materialize the full tensor."""
-        if self._bf16 is not None:
-            return self._bf16
+    def _consume(self, sync: bool) -> torch.Tensor:
+        """Order this consumer before any cast, concatenation or parameter binding."""
+        weight = self._bf16
+        stream = torch.cuda.current_stream(weight.device)
+        if self._CtoD_evt is not None:
+            if sync and not _DEEP_ASYNC:
+                self._CtoD_evt.synchronize()
+            else:
+                stream.wait_event(self._CtoD_evt)
+        weight.record_stream(stream)
+        return weight
 
-        # Consume async prefetch if present (demo-style: wait for async, never decompress on main thread).
-        # When prefetch was submitted, we always wait for it so decompress stays in thread pool and GPU
-        # can stay busy with merge on h2d_stream while main thread blocks in result().
+    def materialize(self, sync: bool = True):
+        """Return a full tensor safe to use on the calling CUDA stream."""
+        if self._bf16 is not None:
+            return self._consume(sync)
+
         if self._prefetch_future is not None:
             pref = self._prefetch_future
             self._prefetch_future = None
             try:
-                if not pref.done():
-                    _trace(
-                        f"materialize: prefetch not ready (layer={self.layer_idx}), wait for async (demo-style)"
-                    )
                 pref_out = pref.result()
-                if isinstance(pref_out, tuple) and len(pref_out) == 3:
-                    # (bf16, evt, cpu_exp): thread exited without GPU sync.
-                    # cpu_exp must stay alive until the merge DMA completes.
-                    self._bf16, self._CtoD_evt, self._exp_host = pref_out
-                elif isinstance(pref_out, tuple) and len(pref_out) == 2:
-                    self._bf16, self._CtoD_evt = pref_out
+            except fut.CancelledError:
+                pass  # A cancelled prefetch must be materialized on demand.
+            else:
+                if isinstance(pref_out, tuple):
+                    self._bf16, self._CtoD_evt = pref_out[:2]
+                    self._exp_host = pref_out[2] if len(pref_out) == 3 else None
                 else:
                     self._bf16 = pref_out
                 self._ready_event.set()
                 _trace(f"materialize: consumed prefetched tensor (layer={self.layer_idx})")
-                if sync and self._CtoD_evt is not None and not _DEEP_ASYNC:
-                    # Non-deep-async: CPU-side sync; safe to free cpu_exp after this.
-                    self._CtoD_evt.synchronize()
-                    if self._exp_host is not None:
-                        del self._exp_host
-                        self._exp_host = None
-                # _DEEP_ASYNC path: _exp_host freed in cp.release() after use.
-                return self._bf16
-            except fut.CancelledError:
-                pass  # fall through to sync path below
-            except Exception as e:
-                _trace(f"materialize: prefetch failed (layer={self.layer_idx}): {type(e).__name__}")
-                # fall through to sync path
+                return self._consume(sync)
 
         # Import CUDA extension
         try:
@@ -202,12 +196,14 @@ class CompressedParam(nn.Parameter):
         with dctx.stream_reader(memoryview(self.exp_mv)) as reader:
             view = memoryview(self._exp_host.numpy())
             nread = reader.readinto(view)
-            assert nread == numel, f"decompress size mismatch: {nread} vs {numel}"
+            if nread != numel:
+                raise ValueError(f"decompress size mismatch: {nread} vs {numel}")
 
         # Merge on GPU: sm is already resident on GPU
         strides = _c_contiguous_strides(self.orig_shape)
-        stream = torch.cuda.current_stream()
+        stream = torch.cuda.current_stream(self._sm_gpu.device)
         with torch.cuda.stream(stream):
+            self._sm_gpu.record_stream(stream)
             self._bf16 = fs_sp.merge(
                 self._exp_host,
                 self._sm_gpu,
@@ -217,68 +213,31 @@ class CompressedParam(nn.Parameter):
                 self._dtype,
                 stream.cuda_stream,
             )
-        ev = stream.record_event()
-        self._CtoD_evt = ev
+        self._CtoD_evt = stream.record_event()
+        if _DEEP_ASYNC or not sync:
+            retain_host_until_ready(self._CtoD_evt, self._exp_host)
         self._ready_event.set()
-
-        if sync and not _DEEP_ASYNC:
-            ev.synchronize()
-
-        return self._bf16
+        return self._consume(sync)
 
     def wait_ready(self):
-        """Wait for materialization to complete."""
+        """Order the calling stream after a completed materialization submission."""
         self._ready_event.wait()
-        if self._CtoD_evt and not _DEEP_ASYNC:
-            self._CtoD_evt.synchronize()
+        self._consume(sync=True)
 
     def release(self):
-        """Release the materialized tensor to free GPU memory."""
-        # Drain a dangling prefetch future so its pinned/GPU buffers are not orphaned.
-        # Non-blocking: cancel if not started; free the result only if already done.
-        fut_obj = self._prefetch_future
-        if fut_obj is not None:
+        """Drop ownership without recycling storage still in use by another stream."""
+        if self._prefetch_future is not None:
+            # Running workers retain their own pinned inputs through completion.
+            # An unconsumed output is freed on its producing stream by PyTorch.
+            self._prefetch_future.cancel()
             self._prefetch_future = None
-            try:
-                if not fut_obj.cancel() and fut_obj.done():
-                    res = fut_obj.result()
-                    if isinstance(res, tuple):
-                        bf16 = res[0]
-                        evt = res[1] if len(res) >= 2 else None
-                        # Ensure the h2d_stream merge kernel has finished writing into
-                        # bf16 before returning it to the pool, else it could be
-                        # recycled mid-write. res (and its cpu_exp) stays referenced
-                        # until the sync completes.
-                        if evt is not None:
-                            evt.synchronize()
-                    else:
-                        bf16 = res
-                    if bf16 is not None:
-                        from flagscale.compress.memrift import ops as fs_sp
 
-                        if fs_sp.is_available():
-                            fs_sp.release_cuda(bf16)
-            except Exception:
-                pass
-
-        if self._bf16 is None:
-            return
-
-        try:
-            from flagscale.compress.memrift import ops as fs_sp
-
-            if fs_sp.is_available():
-                fs_sp.release_cuda(self._bf16)
-        except:
-            pass
-
+        # The extension's manual pool tracks only the releasing stream. Let
+        # PyTorch honor all record_stream calls and any outstanding views instead.
         self._bf16 = None
         self._ready_event.clear()
         self._CtoD_evt = None
-
-        if self._exp_host is not None:
-            del self._exp_host
-            self._exp_host = None
+        self._exp_host = None
 
     def release_compressed(self):
         """Release compressed data (when no longer needed)."""
@@ -307,6 +266,10 @@ class MergedWeightGroup:
     hidden_size: int | None = None
     kv_channels: int | None = None
     group_query_attention: bool = False
+    # Includes any concatenation or cast after the component merge kernels.
+    ready_event: torch.cuda.Event | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
 
     def is_complete(self) -> bool:
         """Check if all components are present."""
@@ -340,92 +303,70 @@ def get_group_by_tensor_ptr(ptr: int) -> MergedWeightGroup | None:
     return _PTR2GROUP.get(int(ptr))
 
 
-def _expand_qkv_to_target_rows(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    target_rows: int | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Expand K/V rows when the Megatron target is dense QKV but HF stores GQA K/V."""
-    if target_rows is None:
-        return q, k, v
-
-    merged_rows = int(q.shape[0] + k.shape[0] + v.shape[0])
-    if merged_rows == target_rows:
-        return q, k, v
-
-    q_rows = int(q.shape[0])
-    kv_rows_total = target_rows - q_rows
-    if kv_rows_total <= 0 or kv_rows_total % 2 != 0:
-        raise RuntimeError(
-            f"QKV row mismatch cannot be adapted: target_rows={target_rows}, "
-            f"q={q.shape[0]}, k={k.shape[0]}, v={v.shape[0]}"
-        )
-
-    expect_k_rows = kv_rows_total // 2
-    expect_v_rows = kv_rows_total // 2
-    rk_ok = expect_k_rows % int(k.shape[0]) == 0
-    rv_ok = expect_v_rows % int(v.shape[0]) == 0
-    if not (rk_ok and rv_ok):
-        raise RuntimeError(
-            f"QKV row mismatch cannot be adapted: target_rows={target_rows}, "
-            f"q={q.shape[0]}, k={k.shape[0]}, v={v.shape[0]}"
-        )
-
-    rk = expect_k_rows // int(k.shape[0])
-    rv = expect_v_rows // int(v.shape[0])
-    if rk > 1:
-        k = k.repeat_interleave(rk, dim=0)
-    if rv > 1:
-        v = v.repeat_interleave(rv, dim=0)
-    return q, k, v
-
-
 def _materialize_qkv_megatron_order(
     group: MergedWeightGroup,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
 ) -> torch.Tensor:
-    """Assemble HF q/k/v tensors into Megatron-Core linear_qkv row order."""
-    hidden_size = int(group.hidden_size or q.shape[1])
-    num_attention_heads = int(group.num_attention_heads or 0)
-    if num_attention_heads <= 0:
+    """Assemble HF projections in Megatron's [Q heads, K head, V head] group order."""
+    heads = int(group.num_attention_heads or 0)
+    # Megatron leaves the CLI default num_query_groups=1 in args even when
+    # grouped attention is off. Ordinary multi-head attention uses one KV per head.
+    groups = heads
+    if group.group_query_attention and group.num_query_groups is not None:
+        groups = int(group.num_query_groups)
+    if heads <= 0 or groups <= 0 or heads % groups:
+        raise RuntimeError(f"Invalid QKV attention configuration: heads={heads}, groups={groups}")
+    if q.ndim != 2 or k.ndim != 2 or k.shape != v.shape or q.shape[1] != k.shape[1]:
+        raise RuntimeError(f"Incompatible QKV shapes: q={q.shape}, k={k.shape}, v={v.shape}")
+
+    hidden = int(group.hidden_size or q.shape[1])
+    channels = int(group.kv_channels if group.kv_channels is not None else hidden // heads)
+    if channels <= 0 or q.shape != (heads * channels, hidden) or k.shape[0] % channels:
         raise RuntimeError(
-            "MemRift QKV materialization needs num_attention_heads to match Megatron order"
+            f"Invalid QKV head dimensions: q={q.shape}, k={k.shape}, "
+            f"heads={heads}, kv_channels={channels}, hidden_size={hidden}"
+        )
+    source_groups = k.shape[0] // channels
+    expected = ((heads + 2 * groups) * channels, hidden)
+    if source_groups == 0 or groups % source_groups:
+        raise RuntimeError(f"Cannot expand {source_groups} KV heads to {groups} query groups")
+    if group.target_shape is not None and tuple(group.target_shape) != expected:
+        raise RuntimeError(
+            f"QKV target shape mismatch: expected={expected}, model={group.target_shape}"
         )
 
-    kv_channels = int(group.kv_channels or (hidden_size // num_attention_heads))
-    if kv_channels <= 0:
-        raise RuntimeError(
-            f"Invalid kv_channels={kv_channels} for hidden_size={hidden_size}, "
-            f"num_attention_heads={num_attention_heads}"
-        )
+    q = q.reshape(groups, -1, hidden)
+    k = k.reshape(source_groups, channels, hidden)
+    v = v.reshape(source_groups, channels, hidden)
+    if source_groups != groups:
+        # Each KV head consists of 'channels' consecutive rows. Repeating
+        # individual rows would permute features within the expanded heads.
+        repeat = groups // source_groups
+        k = k.repeat_interleave(repeat, dim=0)
+        v = v.repeat_interleave(repeat, dim=0)
+    return torch.cat([q, k, v], dim=1).reshape(expected)
 
-    configured_query_groups = int(group.num_query_groups or num_attention_heads)
-    effective_gqa = bool(group.group_query_attention) or (
-        configured_query_groups != num_attention_heads
-    )
-    num_query_groups = configured_query_groups if effective_gqa else num_attention_heads
 
-    target_rows = None
-    if group.target_shape is not None and len(group.target_shape) >= 1:
-        target_rows = int(group.target_shape[0])
-    q, k, v = _expand_qkv_to_target_rows(q, k, v, target_rows)
+def _bind_group_weight(group: MergedWeightGroup, param: nn.Parameter, weight: torch.Tensor) -> None:
+    """Publish the final weight after all component waits and layout conversions."""
+    with torch.no_grad():
+        param.data = weight.to(device=param.device, dtype=param.dtype)
+    if param.is_cuda:
+        group.ready_event = torch.cuda.current_stream(param.device).record_event()
+    _PTR2GROUP[int(param.data_ptr())] = group
 
-    try:
-        q = q.reshape((num_query_groups, -1, kv_channels, hidden_size))
-        k = k.reshape((num_query_groups, -1, kv_channels, hidden_size))
-        v = v.reshape((num_query_groups, -1, kv_channels, hidden_size))
-    except RuntimeError as exc:
-        raise RuntimeError(
-            "Failed to reshape QKV into Megatron grouped order: "
-            f"ng={num_query_groups}, nh={num_attention_heads}, "
-            f"kv_channels={kv_channels}, hidden_size={hidden_size}, "
-            f"q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}"
-        ) from exc
 
-    return torch.cat([q, k, v], dim=1).reshape((-1, hidden_size))
+def _resident_weight(group: MergedWeightGroup, param: nn.Parameter) -> torch.Tensor:
+    """A later forward or backward may consume an already bound weight on another stream."""
+    weight = param.data
+    if weight.is_cuda:
+        stream = torch.cuda.current_stream(weight.device)
+        if group.ready_event is not None:
+            stream.wait_event(group.ready_event)
+        weight.record_stream(stream)
+    return weight
 
 
 def _materialize_group_tensor(group: MergedWeightGroup, sync: bool = True) -> torch.Tensor:
@@ -446,7 +387,7 @@ def _materialize_group_tensor(group: MergedWeightGroup, sync: bool = True) -> to
     if group.target_module is not None:
         _param = getattr(group.target_module, group.target_attr, None)
         if _param is not None and _param.data.numel() > 0:
-            return _param.data
+            return _resident_weight(group, _param)
 
     if "linear_qkv" in group.megatron_target:
         q_cp = group.components.get("q")
@@ -454,54 +395,32 @@ def _materialize_group_tensor(group: MergedWeightGroup, sync: bool = True) -> to
         v_cp = group.components.get("v")
         if q_cp is None or k_cp is None or v_cp is None:
             raise RuntimeError(f"Incomplete QKV group: {list(group.components.keys())}")
-        q = q_cp.materialize(sync=sync)
-        k = k_cp.materialize(sync=sync)
-        v = v_cp.materialize(sync=sync)
-        if sync and not _DEEP_ASYNC:
-            q_cp.wait_ready()
-            k_cp.wait_ready()
-            v_cp.wait_ready()
-        else:
-            # DEEP_ASYNC / event-based: make compute stream wait for h2d_stream
-            # before torch.cat so the merge DMA is visible on the compute stream.
-            cur = torch.cuda.current_stream()
-            for _cp in (q_cp, k_cp, v_cp):
-                if _cp._CtoD_evt is not None:
-                    cur.wait_event(_cp._CtoD_evt)
-        merged = _materialize_qkv_megatron_order(group, q, k, v)
-        # Release component tensors immediately to avoid 2x peak memory.
-        q_cp.release()
-        k_cp.release()
-        v_cp.release()
-        return merged
+        try:
+            q = q_cp.materialize(sync=sync)
+            k = k_cp.materialize(sync=sync)
+            v = v_cp.materialize(sync=sync)
+            return _materialize_qkv_megatron_order(group, q, k, v)
+        finally:
+            for cp in (q_cp, k_cp, v_cp):
+                cp.release()
 
     if "linear_fc1" in group.megatron_target:
         gate_cp = group.components.get("gate")
         up_cp = group.components.get("up")
         if gate_cp is None or up_cp is None:
             raise RuntimeError(f"Incomplete FC1 group: {list(group.components.keys())}")
-        gate = gate_cp.materialize(sync=sync)
-        up = up_cp.materialize(sync=sync)
-        if sync and not _DEEP_ASYNC:
-            gate_cp.wait_ready()
-            up_cp.wait_ready()
-        else:
-            cur = torch.cuda.current_stream()
-            for _cp in (gate_cp, up_cp):
-                if _cp._CtoD_evt is not None:
-                    cur.wait_event(_cp._CtoD_evt)
-        merged = torch.cat([gate, up], dim=0)
-        gate_cp.release()
-        up_cp.release()
-        return merged
+        try:
+            gate = gate_cp.materialize(sync=sync)
+            up = up_cp.materialize(sync=sync)
+            return torch.cat([gate, up], dim=0)
+        finally:
+            gate_cp.release()
+            up_cp.release()
 
     cp = group.components.get("single")
     if cp is None:
         cp = next(iter(group.components.values()))
-    weight = cp.materialize(sync=sync)
-    if sync and not _DEEP_ASYNC:
-        cp.wait_ready()
-    return weight
+    return cp.materialize(sync=sync)
 
 
 def ensure_group_param_materialized(group: MergedWeightGroup) -> torch.Tensor | None:
@@ -511,14 +430,10 @@ def ensure_group_param_materialized(group: MergedWeightGroup) -> torch.Tensor | 
     param = getattr(group.target_module, group.target_attr, None)
     if param is None:
         return None
-    if param.data.numel() == 0:
-        weight = _materialize_group_tensor(group, sync=True)
-        with torch.no_grad():
-            if weight.device == param.device and weight.dtype == param.dtype:
-                param.data = weight
-            else:
-                param.data = weight.to(device=param.device, dtype=param.dtype)
-        _PTR2GROUP[int(param.data_ptr())] = group
+    if param.numel() > 0:
+        return _resident_weight(group, param)
+    weight = _materialize_group_tensor(group, sync=True)
+    _bind_group_weight(group, param, weight)
     return param.data
 
 
@@ -549,6 +464,7 @@ def _clear_param_group(group: "MergedWeightGroup") -> None:
             with torch.no_grad():
                 param.data = torch.empty(0, dtype=param.dtype, device=param.device)
             _PTR2GROUP.pop(old_ptr, None)
+    group.ready_event = None
     for cp in group.components.values():
         cp.release()
 
@@ -582,15 +498,11 @@ def unpack_weight_for_backward(group: "MergedWeightGroup") -> torch.Tensor:
     if group.target_module is None:
         return torch.empty(0)
     param = getattr(group.target_module, group.target_attr, None)
-    if param is not None and param.data.numel() > 0:
-        weight = param.data
-    else:
-        if param is None:
-            return torch.empty(0)
+    if param is not None and param.numel() == 0:
         _BWD_REMATERIALIZE_COUNT[0] += 1
-        weight = ensure_group_param_materialized(group)
-        if weight is None:
-            return torch.empty(0)
+    weight = ensure_group_param_materialized(group)
+    if weight is None:
+        return torch.empty(0)
 
     L = group.layer_idx
     if L >= 0:
@@ -673,6 +585,7 @@ class MegatronDynamicLoader:
         ],
         "post_attention_layernorm.weight": [
             "mlp.linear_fc1.layer_norm_weight",  # TE fused
+            "pre_mlp_layernorm.weight",  # Megatron-Core local transformer layer
             "post_attention_layernorm.weight",  # non-TE
         ],
     }
@@ -717,17 +630,13 @@ class MegatronDynamicLoader:
         self.kv_channels = kv_channels
         self.group_query_attention = group_query_attention
 
-        _idx_path = os.path.join(comp_dir, "index.json")
-
         # Relax hook-side hard sync to reduce main-thread stalls.
         strict_sync = os.environ.get("MEMRIFT_WEIGHT_SYNC", "0") == "1"
         if os.environ.get("MEMRIFT_WEIGHT_RELAX_SYNC", "") == "1":
             strict_sync = False
         self._hook_materialize_sync = strict_sync
 
-        # Load index from the effective (rank-specific) directory
-        with open(_idx_path) as f:
-            self.index = json.load(f)
+        self.index = load_index(comp_dir)
 
         if print_debug:
             print(f"[MemRift] Init: single_gpu mode=HF dir={comp_dir}")
@@ -859,8 +768,8 @@ class MegatronDynamicLoader:
             layer_idx = self._get_layer_idx(hf_name)
             megatron_target, merge_key = self._map_hf_to_megatron(hf_name)
 
-            file_path = os.path.join(self.comp_dir, entry["file"])
-            cp = self._read_compressed_file(file_path, entry)
+            sm, exp, dtype = read_compressed_weight(self.comp_dir, entry, self.device)
+            cp = CompressedParam(entry["shape"], sm, exp, dtype, self.device)
             cp.hf_name = hf_name
             cp.megatron_target = megatron_target or ""
             cp.merge_key = merge_key
@@ -905,17 +814,6 @@ class MegatronDynamicLoader:
 
         if self.print_debug:
             print(f"[MemRift] Loaded {len(self.all_cps)} compressed params")
-
-    def _read_compressed_file(self, file_path: str, entry: dict) -> "CompressedParam":
-        """Read one split_zstd file and return an unbound CompressedParam."""
-        with open(file_path, "rb") as f:
-            numel = struct.unpack("<Q", f.read(8))[0]
-            sm_size = numel * (1 if entry["dtype"] == "bfloat16" else 3)
-            sm_bytes = np.frombuffer(f.read(sm_size), dtype=np.uint8)
-            exp_bytes = f.read()
-        sm_gpu = torch.tensor(sm_bytes, dtype=torch.uint8, device=self.device)
-        dtype = torch.bfloat16 if entry["dtype"] == "bfloat16" else torch.float32
-        return CompressedParam(entry["shape"], sm_gpu, exp_bytes, dtype, self.device)
 
     def build_param_mapping(self):
         """
@@ -1101,14 +999,7 @@ class MegatronDynamicLoader:
         return _materialize_group_tensor(group, sync=sync)
 
     def _set_param(self, group: MergedWeightGroup, weight: torch.Tensor):
-        """
-        Write materialized weight back to the model parameter.
-
-        Forward/backward use the parameter's .data; replacing param.data ensures
-        the next forward/backward on this layer uses the decompressed weight.
-
-        Avoids .to() when device/dtype already match to prevent an extra copy.
-        """
+        """Bind using the same stream ordering as on-demand backward materialization."""
         if group.target_module is None:
             return
         param = getattr(group.target_module, group.target_attr, None)
@@ -1116,25 +1007,7 @@ class MegatronDynamicLoader:
             if self.print_debug:
                 print(f"[MemRift] set_param skip: no param at {group.target_attr}")
             return
-        with torch.no_grad():
-            if weight.is_cuda:
-                # Tell the caching allocator this tensor is now used on the compute
-                # stream so it won't be reclaimed for h2d_stream allocations while
-                # forward/backward kernels are still reading it.  Mirrors demo's
-                # set_param(): self._bf16.record_stream(current_stream).
-                weight.record_stream(torch.cuda.current_stream(weight.device))
-            if weight.device == param.device and weight.dtype == param.dtype:
-                param.data = weight
-            else:
-                param.data = weight.to(device=param.device, dtype=param.dtype)
-        # Avoid host blocking: always attach producer events to current stream.
-        # This is a no-op when tensors are already ready, and preserves correctness
-        # for relaxed-sync mode without forcing synchronize() on host.
-        cur_stream = torch.cuda.current_stream(param.device)
-        for cp in group.components.values():
-            if cp._CtoD_evt is not None:
-                cur_stream.wait_event(cp._CtoD_evt)
-        _PTR2GROUP[int(param.data_ptr())] = group
+        _bind_group_weight(group, param, weight)
         if self.print_debug:
             print(
                 f"[MemRift] set_param: layer {group.layer_idx} / {group.megatron_target} shape={weight.shape}"
@@ -1142,24 +1015,9 @@ class MegatronDynamicLoader:
 
     def _clear_param(self, group: MergedWeightGroup):
         """Clear parameter data to free memory."""
-        if group.target_module is not None:
-            param = getattr(group.target_module, group.target_attr, None)
-            if param is not None:
-                old_ptr = int(param.data_ptr()) if param.data.numel() > 0 else -1
-                dtype = param.dtype
-                device = param.device
-                with torch.no_grad():
-                    param.data = torch.empty(0, dtype=dtype, device=device)
-                if old_ptr >= 0:
-                    _PTR2GROUP.pop(old_ptr, None)
-                if self.print_debug:
-                    print(
-                        f"[MemRift] clear_param: layer {group.layer_idx} / {group.megatron_target}"
-                    )
-
-        # Also release component cps
-        for cp in group.components.values():
-            cp.release()
+        _clear_param_group(group)
+        if self.print_debug:
+            print(f"[MemRift] clear_param: layer {group.layer_idx} / {group.megatron_target}")
 
     def _materialize_and_set_layer(self, layer_name: str):
         """Materialize all groups in a layer and set params."""
@@ -1305,13 +1163,9 @@ class MegatronDynamicLoader:
                     f"compressed={tuple(weight.shape)}, model={tuple(target.shape)}"
                 )
 
-            # Permanent non-layer weights must not alias CompressedParam's pooled
-            # materialization buffer, which is returned to the CUDA pool below.
-            restored = weight.to(device=target.device, dtype=target.dtype)
-            if restored.data_ptr() == weight.data_ptr():
-                restored = restored.clone()
+            # The model retains its own reference when the component is released.
             with torch.no_grad():
-                target.data = restored
+                target.data = weight.to(device=target.device, dtype=target.dtype)
 
             self.compressed_source_param_ids.add(id(target))
             self.materialized_non_layer_names.add(cp.hf_name)

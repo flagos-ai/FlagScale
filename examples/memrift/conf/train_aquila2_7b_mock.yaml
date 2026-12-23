@@ -1,16 +1,14 @@
-# Aquila2-7B MemRift metric training entry.
-# The metric scripts override data_path to Alpaca and can switch between pure LoRA
-# and MemRift+LoRA with Hydra overrides.
-
+# Single-GPU Aquila2-7B LoRA smoke test with synthetic tokens.
+# Set MEMRIFT_COMPRESSED_WEIGHT_DIR to the output of offline_comp.prepare_weight.
 defaults:
-  - train/aquila2_7b_lora_memrift_mock
+  - train: aquila2_7b_lora_memrift_mock
   - _self_
 
 experiment:
+  disable_checkpoint_save: true
   envs:
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
     TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-  cmds:
-    before_start: export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   exp_name: memrift_metric_aquila2_7b
   exp_dir: ./outputs/${experiment.exp_name}
   task:
@@ -18,7 +16,6 @@ experiment:
     backend: megatron
     entrypoint: flagscale/train/megatron/train_memrift.py
   runner:
-    type: torchrun
     nnodes: 1
     nproc_per_node: 1
 

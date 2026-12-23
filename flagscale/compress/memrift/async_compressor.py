@@ -20,6 +20,37 @@ except ImportError:
 _tls = threading.local()
 
 
+# The merge kernel reads mapped host memory directly, bypassing PyTorch's
+# non-blocking copy machinery. A stream wait orders GPU work but cannot keep
+# that CPU allocation alive. Own the reference independently of the caller's
+# Future, including when a running prefetch is abandoned.
+_host_reclaimer = fut.ThreadPoolExecutor(max_workers=1, thread_name_prefix="memrift-host")
+_host_slots = threading.BoundedSemaphore(16)
+
+
+def _wait_for_host_read(event: torch.cuda.Event, buffer: torch.Tensor) -> None:
+    try:
+        event.synchronize()
+    finally:
+        del buffer
+        _host_slots.release()
+
+
+def retain_host_until_ready(event: torch.cuda.Event, buffer: torch.Tensor) -> None:
+    """Keep pinned storage alive until its last GPU read, with bounded backlog."""
+    if event.query():
+        return
+    if not _host_slots.acquire(blocking=False):
+        # Apply backpressure only to this producer when the queue is full.
+        event.synchronize()
+        return
+    try:
+        _host_reclaimer.submit(_wait_for_host_read, event, buffer)
+    except RuntimeError:
+        # The executor may be shutting down while a prefetch worker finishes.
+        _wait_for_host_read(event, buffer)
+
+
 def get_compression_ctx(level: int = 18):
     """Get thread-local zstd compression context."""
     if not hasattr(_tls, "cctx") or _tls.cctx_level != level:
@@ -122,6 +153,8 @@ class AsyncCompressor:
         # concurrency_limit 允许环境变量覆盖:默认沿用调用方传入值(通常4,保守,控解压显存峰值);
         # 真实场景显存吃紧时保持小值,显存富余时可调大 MEMRIFT_DECODE_CONCURRENCY 提高解压并发。
         concurrency_limit = int(os.getenv("MEMRIFT_DECODE_CONCURRENCY", str(concurrency_limit)))
+        if concurrency_limit < 1:
+            raise ValueError("MemRift decode concurrency must be positive")
         self.act_split_path = os.getenv("MEMRIFT_ACT_SPLIT_PATH", "copy").strip().lower()
         if self.act_split_path not in {"mapped", "copy"}:
             raise ValueError(
@@ -448,65 +481,43 @@ class AsyncCompressor:
                 strides[i] = running
             return tuple(strides)
 
-        def _materialize():
-            semaphore.acquire()
-            cpu_exp = None
-            _sem_released = False
-            _success = False
-            try:
-                numel = int(np.prod(orig_shape))
+        # Record on the submitting thread: a worker's current stream may
+        # differ from the stream that produced the sign/mantissa tensor.
+        sm_ready = torch.cuda.current_stream(sm_gpu.device).record_event()
 
-                # Decompress exponent into pinned CPU buffer
+        def _materialize():
+            with semaphore:
+                numel = int(np.prod(orig_shape))
                 cpu_exp = torch.empty(numel, dtype=torch.uint8, pin_memory=True)
                 dctx = get_decompression_ctx()
                 with dctx.stream_reader(memoryview(exp_mv)) as reader:
-                    view = memoryview(cpu_exp.numpy())
-                    nread = reader.readinto(view)
-                    assert nread == numel, "decompress size mismatch"
+                    nread = reader.readinto(memoryview(cpu_exp.numpy()))
+                    if nread != numel:
+                        raise ValueError(f"decompress size mismatch: {nread} vs {numel}")
 
-                # Submit merge kernel on dedicated h2d_stream (async).
-                # sm_gpu is already on GPU (transferred by caller on main thread).
-                strides = _c_contiguous_strides(orig_shape)
-                with torch.cuda.stream(h2d_stream):
+                with self._h2d_lock, torch.cuda.stream(h2d_stream):
+                    h2d_stream.wait_event(sm_ready)
+                    sm_gpu.record_stream(h2d_stream)
                     bf16 = fs_sp.merge(
                         cpu_exp,
                         sm_gpu,
                         list(orig_shape),
-                        list(strides),
+                        list(_c_contiguous_strides(orig_shape)),
                         0,
                         dtype,
                         h2d_stream.cuda_stream,
                     )
-                    sm_gpu.record_stream(h2d_stream)  # keep sm_gpu alive until stream completes
-                evt = h2d_stream.record_event()
+                    evt = h2d_stream.record_event()
 
-                # Release semaphore immediately after submitting the GPU kernel
-                # so other workers can begin CPU decompression right away.
-                semaphore.release()
-                _sem_released = True
-                _success = True
+            if callback is not None:
+                evt.synchronize()
+                bf16.record_stream(torch.cuda.current_stream(bf16.device))
+                callback(bf16)
+                return bf16
 
-                if callback:
-                    # Callback path: synchronize in thread for backward compat.
-                    evt.synchronize()
-                    del cpu_exp
-                    _success = False  # prevent double-free in finally
-                    callback(bf16)
-                    return bf16
-
-                # Non-callback (prefetch) path: exit thread immediately without
-                # waiting for GPU.  Return a 3-tuple so the consumer can:
-                #   - synchronize evt on the GPU stream (stream.wait_event)  OR
-                #   - synchronize on CPU (evt.synchronize) before using bf16.
-                # cpu_exp is included in the tuple to keep it alive until the
-                # merge DMA completes; the consumer frees it after synchronization.
-                return (bf16, evt, cpu_exp)
-
-            finally:
-                if not _sem_released:
-                    semaphore.release()
-                # Only free cpu_exp on failure; on success it travels in the tuple.
-                if not _success and cpu_exp is not None:
-                    del cpu_exp
+            # Register ownership before publishing the result. Dropping a
+            # running Future must not recycle the mapped exponent buffer.
+            retain_host_until_ready(evt, cpu_exp)
+            return bf16, evt, cpu_exp
 
         return self.decode_pool.submit(_materialize)

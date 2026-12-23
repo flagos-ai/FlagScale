@@ -16,7 +16,7 @@ setup(
         CUDAExtension(
             "flagscale.compress.memrift._float_split_stride_pin",
             [str(Path(__file__).resolve().with_name("float_split_stride_pin.cu"))],
-            extra_cuda_cflags=["-O3", "-lineinfo"],
+            extra_compile_args={"nvcc": ["-O3", "-lineinfo"]},
         )
     ],
     cmdclass={"build_ext": BuildExtension},

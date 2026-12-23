@@ -87,10 +87,10 @@ def read_compressed_weight(
             sm_size = numel * (1 if dtype_str == "bfloat16" else 3)
 
             # Read sm bytes
-            sm_payload = f.read(sm_size)
-            if len(sm_payload) != sm_size:
+            # Own writable storage on CPU and avoid a second full-size copy.
+            sm_bytes = np.empty(sm_size, dtype=np.uint8)
+            if f.readinto(sm_bytes) != sm_size:
                 raise ValueError(f"Truncated sign/mantissa payload in {file_path}")
-            sm_bytes = np.frombuffer(sm_payload, dtype=np.uint8)
             sm_gpu = torch.as_tensor(sm_bytes, dtype=torch.uint8, device=device)
 
             # Read remaining as compressed exponent
@@ -99,7 +99,7 @@ def read_compressed_weight(
         return sm_gpu, exp_bytes, dtype
 
     elif entry["scheme"] == "raw_torch":
-        tensor = torch.load(file_path, map_location=device)
+        tensor = torch.load(file_path, map_location=device, weights_only=True)
         return tensor, None, dtype
     else:
         raise ValueError(f"Unknown scheme: {entry['scheme']}")

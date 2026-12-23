@@ -1,0 +1,17 @@
+defaults:
+  - _memrift_mock
+  - _self_
+
+model:
+  ffn_hidden_size: 14336
+  group_query_attention: true
+  num_query_groups: 8
+  max_position_embeddings: 131072
+  rotary_base: 500000
+  use_rope_scaling: true
+  rope_scaling_factor: 8.0
+  memrift_compressed_weight_dir: ${oc.env:MEMRIFT_COMPRESSED_WEIGHT_DIR,./memrift_weights/llama31_8b}
+
+data:
+  tokenizer:
+    vocab_size: 128256

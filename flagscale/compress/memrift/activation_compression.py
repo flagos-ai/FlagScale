@@ -19,7 +19,9 @@ _pack_diag_other = [0]
 
 
 def _should_compress_activation(t: torch.Tensor, skip_storage_ptrs: set[int] | None = None) -> bool:
-    if not t.is_cuda or t.numel() == 0:
+    # The CUDA indexer can represent at most four dimensions. Let autograd
+    # retain unsupported views unchanged instead of failing during forward.
+    if not t.is_cuda or t.numel() == 0 or t.dim() > 4:
         return False
     if t.dtype not in (torch.float32, torch.bfloat16):
         return False
@@ -108,6 +110,16 @@ class DecoderLayerWrapper(nn.Module):
         self.register_full_backward_pre_hook(self._bwd_pre_hook)
         self.register_full_backward_hook(self._bwd_hook)
 
+    def __getattr__(self, name: str):
+        # Megatron reads attributes such as layer_number and self_attention
+        # directly on each entry of decoder.layers, including during saves.
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name == "layer":
+                raise
+            return getattr(super().__getattr__("layer"), name)
+
     def _state_dict_post_hook(
         self,
         _module: nn.Module,
@@ -138,21 +150,16 @@ class DecoderLayerWrapper(nn.Module):
     ):
         """Map checkpoint keys for the original layer into this wrapper's layer."""
         layer_prefix = prefix + "layer."
-        streamed_weight_suffixes = (
-            "self_attention.linear_qkv.weight",
-            "self_attention.linear_proj.weight",
-            "mlp.linear_fc1.weight",
-            "mlp.linear_fc2.weight",
-        )
-        for key in list(state_dict.keys()):
+        # Do not infer streaming from parameter names. Activation-only models
+        # must restore every weight. The weight-streaming entry point rejects
+        # checkpoint resume and uses the compressed directory as its source.
+        for key in list(state_dict):
             if not key.startswith(prefix) or key.startswith(layer_prefix):
                 continue
-            suffix = key[len(prefix) :]
-            if suffix.endswith(streamed_weight_suffixes):
-                continue
-            new_key = layer_prefix + suffix
-            if new_key not in state_dict:
-                state_dict[new_key] = state_dict[key]
+            new_key = layer_prefix + key[len(prefix) :]
+            if new_key in state_dict:
+                raise RuntimeError(f"MemRift checkpoint key collision: {key!r} -> {new_key!r}")
+            state_dict[new_key] = state_dict.pop(key)
 
     def sharded_state_dict(self, *args, **kwargs):
         """Delegate distributed-checkpoint layout to the original Megatron layer."""

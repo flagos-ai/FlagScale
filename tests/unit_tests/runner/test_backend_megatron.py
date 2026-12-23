@@ -17,9 +17,11 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from omegaconf import OmegaConf
 
 from flagscale.runner.backend.backend_megatron import MegatronBackend
+from flagscale.runner.runner_train import _generate_run_script_train
 
 
 def _config(tmp_path: Path, action: str):
@@ -196,3 +198,32 @@ def test_stop_without_active_run_id_still_stops_worker(tmp_path):
     assert "flagscale.runner.heartbeat.monitor" not in script
     assert "pkill -P $pid" in script
     assert "pkill -f 'torchrun'" in script
+
+
+@pytest.mark.parametrize("section", ["system", "model"])
+@pytest.mark.parametrize("load", [None, "explicit"])
+def test_memrift_weight_source_preserves_only_explicit_load(tmp_path, section, load):
+    config = _config(tmp_path, "run")
+    config.train[section].update({"memrift_enable": True, "memrift_weight_enable": True})
+    checkpoint = config.train.system.checkpoint
+    checkpoint.load = str(tmp_path / load) if load else None
+
+    backend = MegatronBackend(config)
+    if load:
+        assert backend.user_args[backend.user_args.index("--load") + 1] == str(tmp_path / load)
+    else:
+        assert "--load" not in backend.user_args
+        assert "--save" in backend.user_args
+        for generate in (backend.generate_run_script, _generate_run_script_train):
+            script = generate(config, "localhost", 0, "python train.py", pkg_dir=str(tmp_path))
+            assert "mkdir -p None" not in Path(script).read_text()
+
+
+@pytest.mark.parametrize("enabled, weight", [(False, False), (False, True), (True, False)])
+def test_non_streaming_training_keeps_default_checkpoint_load(tmp_path, enabled, weight):
+    config = _config(tmp_path, "run")
+    config.train.model.update({"memrift_enable": enabled, "memrift_weight_enable": weight})
+    del config.train.system.checkpoint.load
+
+    args = MegatronBackend(config).user_args
+    assert args[args.index("--load") + 1] == str(tmp_path / "checkpoints")

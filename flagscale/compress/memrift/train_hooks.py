@@ -15,7 +15,6 @@ forward; tokens/futures are cleared in that layer's backward_hook.
 """
 
 import os
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -158,6 +157,8 @@ def _check_zstandard():
 def inject_memrift_if_configured(
     model: nn.Module | list[nn.Module],
     args: Any,
+    *,
+    defer_prefetch: bool = False,
 ) -> None:
     """
     Inject MemRift if configured in args.
@@ -168,6 +169,8 @@ def inject_memrift_if_configured(
     Args:
         model: Model or list of model chunks (for virtual pipeline)
         args: Training arguments (from get_args())
+        defer_prefetch: Call finalize_memrift_injection after moving the model
+            to its final device and dtype and constructing any DDP wrappers.
 
     Configuration (via args):
         memrift_enable: bool - Master enable switch
@@ -191,13 +194,14 @@ def inject_memrift_if_configured(
         return
 
     # Get configuration
+    inference = getattr(args, "memrift_inference", False)
     weight_enable = getattr(args, "memrift_weight_enable", False)
     activation_enable = getattr(args, "memrift_activation_enable", False)
     compressed_weight_dir = getattr(args, "memrift_compressed_weight_dir", None)
     act_zstd_level = getattr(args, "memrift_act_zstd_level", 3)
     prefetch_layers = max(0, int(getattr(args, "memrift_prefetch_layers", 4)))
-    weight_async = getattr(args, "memrift_weight_async", False)
-    act_async = getattr(args, "memrift_act_async", True)
+    weight_async = weight_enable and getattr(args, "memrift_weight_async", False)
+    act_async = activation_enable and getattr(args, "memrift_act_async", True)
     decode_workers = getattr(args, "memrift_decode_pool_workers", 16)
     compress_workers = getattr(args, "memrift_compress_pool_workers", 8)
     print_debug = getattr(args, "memrift_print_debug", False)
@@ -207,7 +211,12 @@ def inject_memrift_if_configured(
             "memrift_enable=True requires memrift_weight_enable or memrift_activation_enable"
         )
 
-    if weight_enable:
+    if inference and (not weight_enable or activation_enable):
+        raise ValueError(
+            "MemRift generation requires weight streaming without activation compression"
+        )
+
+    if weight_enable and not inference:
         peft_type = getattr(args, "peft_type", None)
         normalized_peft_type = str(peft_type).strip().lower() if peft_type is not None else None
         if normalized_peft_type != "lora":
@@ -222,14 +231,6 @@ def inject_memrift_if_configured(
     # Both weight and activation compression use the split/merge kernels.
     if weight_enable or activation_enable:
         _check_cuda_extension()
-
-    # Patch TE autograd Functions to release ctx-pinned weights after backward.
-    # Explicitly enabled MemRift must fail rather than continue after a partial setup.
-    from flagscale.compress.memrift.te_ctx_patch import patch_te_ctx_release
-
-    n = patch_te_ctx_release()
-    if getattr(args, "rank", 0) == 0:
-        print(f"[MemRift] TE ctx-weight release patch applied to {n} TE Function classes")
 
     # Validate configuration
     if weight_enable and not compressed_weight_dir:
@@ -289,6 +290,16 @@ def inject_memrift_if_configured(
         model_chunks = model
 
     rank = getattr(args, "rank", 0)
+    if inference:
+        # The generation entry point loads a frozen base model without LoRA.
+        for chunk in model_chunks:
+            chunk.requires_grad_(False)
+    else:
+        from flagscale.compress.memrift.te_ctx_patch import patch_te_ctx_release
+
+        n = patch_te_ctx_release()
+        if print_debug and rank == 0:
+            print(f"[MemRift] TE ctx-weight release patch applied to {n} TE Function classes")
     if print_debug:
         print(f"[MemRift][rank{rank}] Initializing with:")
         print(f"  weight_enable={weight_enable}")
@@ -324,11 +335,17 @@ def inject_memrift_if_configured(
             model_chunks=model_chunks,
             compressed_weight_dir=compressed_weight_dir,
             prefetch_layers=prefetch_layers,
-            async_compressor=async_compressor,
+            async_compressor=async_compressor if weight_async else None,
+            defer_prefetch=defer_prefetch,
             print_debug=print_debug,
             args=args,
             rank=rank,
         )
+
+    if inference:
+        # Inference keeps the original Megatron decoder interface and has no
+        # autograd-saved tensors. Only weight materialization hooks are needed.
+        return
 
     # Inject activation compression (or weight placeholder hooks if only weight enabled).
     # When weight_enable is True we MUST install DecoderLayerWrapper even without
@@ -372,6 +389,7 @@ def _inject_weight_compression(
     model_chunks: list[nn.Module],
     compressed_weight_dir: str,
     prefetch_layers: int,
+    defer_prefetch: bool,
     async_compressor: Any | None,
     print_debug: bool,
     args: Any,
@@ -422,7 +440,8 @@ def _inject_weight_compression(
         loader.validate_compressed_source_coverage()
         loader.release_original_weights()
         loader.install_hooks(async_compressor=async_compressor)
-        loader.prefetch_initial_layers()
+        if not defer_prefetch:
+            loader.prefetch_initial_layers()
 
         _LOADERS.append(loader)
 
@@ -433,6 +452,33 @@ def _inject_weight_compression(
             print(f"  exp_cpu (compressed): {stats['exp_cpu_mb']:.1f} MB")
             print(f"  cuda_allocated: {stats['cuda_allocated_mb']:.1f} MB")
             print(f"  layers: {stats['num_layers']}, weight_groups: {stats['num_weight_groups']}")
+
+
+def finalize_memrift_injection(model: nn.Module | list[nn.Module]) -> None:
+    """Rebind storage identities after .to(), dtype conversion and DDP setup."""
+    from flagscale.compress.memrift.activation_compression import DecoderLayerWrapper
+
+    chunks = model if isinstance(model, list) else [model]
+    modules = {id(module): module for chunk in chunks for module in chunk.modules()}
+    trainable = {
+        param.untyped_storage().data_ptr()
+        for chunk in chunks
+        for param in chunk.parameters()
+        if param.requires_grad
+    }
+    for module in modules.values():
+        if isinstance(module, DecoderLayerWrapper):
+            module.skip_storage_ptrs = trainable
+
+    for loader in _LOADERS:
+        if id(loader.model) not in modules:
+            continue
+        loader.released_params = {
+            id(getattr(group.target_module, group.target_attr))
+            for groups in loader.layer2groups.values()
+            for group in groups
+        }
+        loader.prefetch_initial_layers()
 
 
 def _get_decoder_layers(module: nn.Module):
@@ -462,8 +508,6 @@ def _inject_activation_compression(
     Each decoder layer is wrapped in DecoderLayerWrapper: saved_tensors_hooks run
     only inside that layer's forward; tokens/futures are stored on the wrapper and
     cleared in backward_hook. backward_pre_hook decompresses before the layer's backward.
-    The training loop still uses _memrift_activation_context; we set it to a no-op
-    so no global saved_tensors_hooks are applied.
     """
     from flagscale.compress.memrift.activation_compression import DecoderLayerWrapper
 
@@ -514,7 +558,7 @@ def _inject_activation_compression(
                 use_async=act_async,
                 release_after_unpack=True,
                 skip_storage_ptrs=skip_storage_ptrs if skip_storage_ptrs else None,
-                do_empty=(i % empty_cache_interval == 1),
+                do_empty=(empty_cache_interval > 0 and i % empty_cache_interval == 1),
                 compress_activations=compress_activations,
             )
             decoder_layers[i] = wrapper
@@ -522,14 +566,6 @@ def _inject_activation_compression(
 
     if wrapped_count == 0:
         raise RuntimeError("MemRift did not install any decoder-layer wrappers")
-
-    # No-op context: compression is per-layer now; train_step still calls
-    # _get_memrift_activation_context(model) and must get a valid context.
-    def _noop_context():
-        return nullcontext()
-
-    for chunk in model_chunks:
-        chunk._memrift_activation_context = _noop_context
 
     if print_debug and rank == 0:
         print(

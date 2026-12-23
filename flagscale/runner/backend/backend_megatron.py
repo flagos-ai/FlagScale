@@ -162,7 +162,8 @@ class MegatronBackend(BackendBase):
         with open(host_run_script_file, "w") as f:
             f.write("#!/bin/bash\n\n")
             f.write(f"{before_start}\n")
-            f.write(f"mkdir -p {system_config.checkpoint.load}\n")
+            if system_config.checkpoint.get("load"):
+                f.write(f"mkdir -p {system_config.checkpoint.load}\n")
             f.write(f"mkdir -p {system_config.checkpoint.save}\n")
             f.write(f"mkdir -p {system_config.logging.log_dir}\n")
             f.write(f"mkdir -p {system_config.logging.pids_dir}\n")

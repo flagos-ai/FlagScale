@@ -2,22 +2,22 @@
 MemRift-enabled Megatron GPT text generation.
 
 Layer-by-layer weight streaming: decompress one layer at a time (CPU → GPU),
-run forward, release. GPU peak memory ≈ 1 layer (~400 MB) vs 13.5 GB full load.
+run forward, then release the materialized weights.
 
 Usage example (Mistral-7B):
   torchrun --nnodes 1 --nproc_per_node 1 flagscale/train/generate_gpt.py \\
     --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 \\
-    --use-flash-attn --bf16 --disable-bias-linear \\
+    --bf16 --disable-bias-linear --no-gradient-accumulation-fusion \\
     --transformer-impl transformer_engine \\
     --num-layers 32 --hidden-size 4096 --ffn-hidden-size 14336 \\
-    --num-attention-heads 32 --num-query-groups 8 \\
+    --num-attention-heads 32 --group-query-attention --num-query-groups 8 \\
     --seq-length 2048 --max-position-embeddings 131072 \\
-    --norm-init-weight 1.0 --use-rotary-position-embeddings \\
-    --rotary-base 1000000 --no-position-embedding \\
+    --position-embedding-type rope \\
+    --rotary-base 1000000 \\
     --normalization RMSNorm --norm-epsilon 1e-05 --swiglu \\
     --untie-embeddings-and-output-weights --make-vocab-size-divisible-by 64 \\
     --tokenizer-type HuggingFaceTokenizer \\
-    --tokenizer-path /path/to/model --tokenizer-model /path/to/model \\
+    --tokenizer-model /path/to/model \\
     --memrift-enable --memrift-weight-enable \\
     --memrift-compressed-weight-dir /path/to/compressed_weights \\
     --memrift-zstd-level 3 --memrift-prefetch-layers 1 \\
@@ -25,24 +25,25 @@ Usage example (Mistral-7B):
     --prompt "Once upon a time" --max-new-tokens 50 --greedy
 """
 
-import os
 import sys
 import time
 from functools import partial
+from pathlib import Path
 
 import torch
 
-# ── path: make flagscale/train importable (same as train_gpt.py) ──
-_train_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _train_dir)
-sys.path.insert(0, os.path.dirname(os.path.dirname(_train_dir)))
+# When launched as a script, make the local FlagScale training package and
+# the external megatron.core namespace visible just as in train_gpt.py.
+_train_dir = Path(__file__).resolve().parent
+sys.path[:0] = [str(_train_dir), str(_train_dir.parents[1])]
 
-from gpt_builders import gpt_builder
-from model_provider import model_provider
-
-from megatron.core import InferenceParams  # = StaticInferenceContext
 from megatron.core.enums import ModelType
-from megatron.training import get_args, get_model, get_tokenizer, print_rank_0
+from megatron.core.inference.contexts import StaticInferenceContext
+from megatron.gpt_builders import gpt_builder
+from megatron.model_provider import model_provider
+from megatron.training import get_model, get_tokenizer, print_rank_0
+from megatron.training.arguments import parse_and_validate_args
+from megatron.training.checkpointing import load_checkpoint
 from megatron.training.initialize import initialize_megatron
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -51,6 +52,16 @@ from megatron.training.initialize import initialize_megatron
 
 
 def _extra_args(parser):
+    parser.set_defaults(
+        tokenizer_type="HuggingFaceTokenizer",
+        train_iters=1,
+        eval_iters=0,
+        micro_batch_size=1,
+        global_batch_size=1,
+        no_load_optim=True,
+        no_load_rng=True,
+        exit_on_missing_checkpoint=True,
+    )
     group = parser.add_argument_group("MemRift Generate")
     group.add_argument(
         "--prompt",
@@ -74,8 +85,7 @@ def _extra_args(parser):
     group.add_argument(
         "--kv-quant-8bit",
         action="store_true",
-        help="Store the KV cache in int8 (per-token asymmetric, KIVI-style) to halve "
-        "KV memory and extend max context. Near-lossless.",
+        help="Unsupported by the Megatron static KV cache. Passing this option raises an error.",
     )
     group.add_argument(
         "--temperature",
@@ -98,22 +108,6 @@ def _extra_args(parser):
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Attention mask helpers
-# ════════════════════════════════════════════════════════════════════════════
-
-
-def _causal_mask(seq_len: int, device) -> torch.Tensor:
-    """Lower-triangular causal mask [1, 1, seq_len, seq_len]; True = masked."""
-    m = torch.tril(torch.ones(seq_len, seq_len, device=device))
-    return (m < 0.5).unsqueeze(0).unsqueeze(0)  # [1, 1, s, s] bool
-
-
-def _decode_mask(seq_len: int, device) -> torch.Tensor:
-    """Decode-step mask [1, 1, 1, seq_len]; all False = new token attends to all."""
-    return torch.zeros(1, 1, 1, seq_len, dtype=torch.bool, device=device)
-
-
-# ════════════════════════════════════════════════════════════════════════════
 # Sampling
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -124,7 +118,7 @@ def _sample(logits: torch.Tensor, args) -> torch.Tensor:
         return logits.argmax(dim=-1, keepdim=True)
     logits = logits / max(args.temperature, 1e-5)
     if getattr(args, "top_k", 0) > 0:
-        v, _ = torch.topk(logits, args.top_k)
+        v, _ = torch.topk(logits, min(args.top_k, logits.size(-1)))
         logits[logits < v[:, -1:]] = float("-inf")
     probs = torch.softmax(logits, dim=-1)
     return torch.multinomial(probs, num_samples=1)
@@ -143,8 +137,7 @@ def generate(model, tokenizer, args):
     Phase 1 – Prefill : forward entire prompt at once, collect logits for next token.
     Phase 2 – Decode  : forward one token per step, reusing KV cache.
 
-    With MemRift hooks, each forward pass decompresses exactly the layers being
-    computed and releases them immediately after, keeping GPU peak ~1 layer.
+    Weight streaming releases materialized decoder weights after each layer.
     """
     device = torch.cuda.current_device()
 
@@ -163,15 +156,18 @@ def generate(model, tokenizer, args):
         return
     prompt_len = len(prompt_tokens)
     max_seq = prompt_len + args.max_new_tokens
+    if max_seq > args.max_position_embeddings:
+        raise ValueError("Prompt plus requested output exceeds --max-position-embeddings")
 
     tokens = torch.tensor(prompt_tokens, dtype=torch.long, device=device).unsqueeze(0)
 
     # ── StaticInferenceContext (KV cache) ──
-    ctx = InferenceParams(max_batch_size=1, max_sequence_length=max_seq)
+    ctx = StaticInferenceContext(max_batch_size=1, max_sequence_length=max_seq)
     ctx.enable_prefill_mode()
 
     print_rank_0(f"\nPrompt ({prompt_len} tokens): {args.prompt!r}")
     print_rank_0("Generating …")
+    torch.cuda.synchronize(device)
     t_start = time.perf_counter()
 
     # ── Phase 1: Prefill ──
@@ -187,10 +183,13 @@ def generate(model, tokenizer, args):
 
     ctx.sequence_len_offset = prompt_len
     ctx.enable_decode_mode()
+    torch.cuda.synchronize(device)
     ttft = time.perf_counter() - t_start  # time to first token
 
     # ── Phase 2: Decode ──
-    for step in range(args.max_new_tokens - 1):
+    for _ in range(args.max_new_tokens - 1):
+        if next_id.item() == tokenizer.eod:
+            break
         cur_pos = ctx.sequence_len_offset  # 0-indexed position of new token
         cur_tok = tokens[:, -1:]  # [1, 1]
         pos_single = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
@@ -200,17 +199,17 @@ def generate(model, tokenizer, args):
         tokens = torch.cat([tokens, next_id], dim=-1)
         ctx.sequence_len_offset += 1
 
-        # Stop at EOS
-        if next_id.item() == tokenizer.eod:
-            break
-
     # ── Report ──
+    torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - t_start
     new_tokens = tokens.shape[1] - prompt_len
+    token_ids = tokens[0, prompt_len:].tolist()
+    if args.memrift_print_debug:
+        print_rank_0(f"[generate] token IDs: {token_ids}")
     try:
-        generated_text = tokenizer.detokenize(tokens[0, prompt_len:].tolist())
+        generated_text = tokenizer.detokenize(token_ids)
     except Exception:
-        generated_text = str(tokens[0, prompt_len:].tolist())
+        generated_text = str(token_ids)
 
     peak_gb = torch.cuda.max_memory_allocated(device) / 1024**3
 
@@ -227,42 +226,46 @@ def generate(model, tokenizer, args):
 # main
 # ════════════════════════════════════════════════════════════════════════════
 
-if __name__ == "__main__":
-    initialize_megatron(
-        extra_args_provider=_extra_args,
-        args_defaults={
-            # Tokeniser default
-            "tokenizer_type": "HuggingFaceTokenizer",
-            # Training-specific required-but-unused defaults
-            "train_iters": 1,
-            "eval_iters": 0,
-            "micro_batch_size": 1,
-            "global_batch_size": 1,
-            "lr": 1e-4,
-            "min_lr": 1e-5,
-            "lr_decay_style": "cosine",
-            "lr_warmup_iters": 0,
-            "mock_data": True,
-            "split": "1,0,0",
-            "no_load_optim": True,
-            "no_load_rng": True,
-        },
-    )
 
-    args = get_args()
-    tokenizer = get_tokenizer()
+def main():
+    args = parse_and_validate_args(extra_args_provider=_extra_args)
+    if args.max_new_tokens < 1 or args.prompt_tokens < 0:
+        raise ValueError("Use --max-new-tokens >= 1 and --prompt-tokens >= 0")
+    if args.kv_quant_8bit:
+        raise ValueError("The Megatron static KV cache does not support --kv-quant-8bit")
+    if args.memrift_enable:
+        if not args.memrift_weight_enable or not args.memrift_compressed_weight_dir:
+            raise ValueError(
+                "Generation requires --memrift-weight-enable and a compressed directory"
+            )
+        if args.load or args.pretrained_checkpoint or args.peft_type:
+            raise ValueError("Use only compressed base weights for MemRift generation")
+        args.memrift_inference = True
+    elif not (args.load or args.pretrained_checkpoint):
+        raise ValueError("Specify a Megatron checkpoint or enable MemRift weight streaming")
 
-    # ── Build model ──
+    initialize_megatron()
     model_list = get_model(
         partial(model_provider, gpt_builder),
         ModelType.encoder_or_decoder,
         wrap_with_ddp=False,
     )
-    model = model_list[0]
-    model.eval()
+    if args.memrift_enable:
+        from flagscale.compress.memrift.train_hooks import _memrift_loaders_for_model
 
-    torch.cuda.empty_cache()
+        # Fail closed if the training integration did not install its loaders.
+        _memrift_loaders_for_model(model_list)
+    else:
+        load_checkpoint(model_list, None, None)
+
+    model = model_list[0].eval()
     torch.cuda.reset_peak_memory_stats()
+    generate(model, get_tokenizer(), args)
 
-    # ── Generate ──
-    generate(model, tokenizer, args)
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
