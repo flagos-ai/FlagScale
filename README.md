@@ -24,6 +24,8 @@
   </a>
 </div>
 
+Have a FlagScale question or want to contribute? [Join the FlagOS Community Slack](https://github.com/flagos-ai/community/blob/main/README.md#slack) and ask in **#community** in English or Chinese.
+
 <!--Begin Announcements.-->
 
 > [!IMPORTANT]
