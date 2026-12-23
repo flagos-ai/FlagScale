@@ -1,0 +1,29 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0.
+
+kerv:
+  stage: inference
+  source_root: ${oc.env:KERV_EXAMPLE_ROOT,./examples/kerv}
+  entrypoint: run_openvla.py
+  launcher: python
+  work_dir: .
+  python_paths:
+    - ${oc.env:KERV_SOURCE_ROOT,./KERV}
+    - ${oc.env:KERV_SOURCE_ROOT,./KERV}/openvla
+    - ${oc.env:KERV_SOURCE_ROOT,./KERV}/openvla/prismatic
+  arguments:
+    platform: ${kerv_platform.name}
+    device_index: ${oc.env:KERV_DEVICE_INDEX,0}
+    pretrained_checkpoint: ${oc.env:KERV_BASE_CHECKPOINT,./checkpoints/openvla-libero-goal}
+    spec_checkpoint: ${oc.env:KERV_DRAFT_CHECKPOINT,./checkpoints/kerv-drafter}
+    output_dir: ${experiment.exp_dir}/rollout
+    task_suite_name: ${oc.env:KERV_TASK_SUITE,libero_goal}
+    task_id: ${oc.env:KERV_TASK_ID,0}
+    episode_index: ${oc.env:KERV_EPISODE_INDEX,0}
+    max_episode_steps: ${oc.env:KERV_MAX_EPISODE_STEPS,220}
+    kalman_verified_suffix_steps: ${oc.env:KERV_SUFFIX_STEPS,3}
+    quantize: ${oc.env:KERV_QUANTIZE,false}
+    seed: ${oc.env:KERV_SEED,0}
+    musa_vision_graph: ${kerv_platform.musa_vision_graph}
+    musa_resident_kv: ${kerv_platform.musa_resident_kv}
+    env_seed: ${oc.env:KERV_ENV_SEED,0}
