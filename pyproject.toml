@@ -138,5 +138,10 @@ extend-ignore-identifiers-re = [
     "ue\\d+m\\d+", # FP8 scale format ue8m0
 ]
 
+# Public KERV API identifiers in zhengzihaoPKU/KERV at 4abb3df.
+[tool.typos.default.extend-identifiers]
+SpecVLAforActionPrediction = "SpecVLAforActionPrediction"
+topK_genrate = "topK_genrate"
+
 [tool.typos.default.extend-words]
 CANN = "CANN"
