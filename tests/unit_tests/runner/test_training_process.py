@@ -14,9 +14,11 @@
 
 import json
 import os
+import secrets
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -55,8 +57,9 @@ def _start(tmp_path, program):
         start_new_session=True,
     )
     _wait(
-        lambda: state.exists()
-        and json.loads(state.read_text()).get("status") in {"running", "exited"}
+        lambda: (
+            state.exists() and json.loads(state.read_text()).get("status") in {"running", "exited"}
+        )
     )
     return wrapper, state, completed
 
@@ -178,3 +181,123 @@ def test_reused_pid_identity_is_never_signalled(tmp_path):
 def test_invalid_wait_time_is_rejected(value):
     with pytest.raises(ValueError):
         lifecycle._timeouts({"stop_timeout_s": value})
+
+
+def test_drain_waits_for_distinct_owned_workers_on_one_deadline():
+    directory = Path(f"/tmp/flagscale-trace-{os.getuid()}-{secrets.token_hex(12)}")
+    directory.mkdir(mode=0o700)
+    state = dict(trace_dir=str(directory), trace_workers="4", trace_run_id="run", token="a" * 32)
+    request = directory / ("drain-" + state["token"])
+
+    def reply():
+        _wait(request.exists, timeout=1)
+        for local, pid, name in [
+            (0, 10, "run"),
+            (1, 10, "run"),
+            (2, 11, "other"),
+            (3, 12, "run"),
+        ]:
+            lifecycle._write(
+                directory / f"worker-{local}" / "drained.json",
+                dict(pid=pid, run_id=name, local_rank=local, bridge_rows=1, probe_rows=2),
+            )
+
+    thread = threading.Thread(target=reply)
+    try:
+        thread.start()
+        result = lifecycle._drain_trace(state, [dict(pid=10), dict(pid=11)], 0.25)
+        assert result["status"] == "timeout"
+        assert result["confirmed_pids"] == {0: 10}
+        assert result["missing_local_ranks"] == [1, 2, 3]
+        assert not request.exists()
+    finally:
+        thread.join()
+        for path in directory.glob("worker-*/drained.json"):
+            path.unlink()
+            path.parent.rmdir()
+        directory.rmdir()
+
+
+def test_drain_disabled_or_unexpected_directory_is_safe(tmp_path):
+    targets = [dict(pid=10)]
+    assert lifecycle._drain_trace({}, targets, 0.1) is None
+    state = dict(trace_dir=str(tmp_path), trace_workers="1", trace_run_id="run", token="b" * 32)
+    assert lifecycle._drain_trace(state, targets, 0.1)["status"] == "unavailable"
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_drain_accepts_only_new_receipts(stale):
+    directory = Path(f"/tmp/flagscale-trace-{os.getuid()}-{secrets.token_hex(12)}")
+    directory.mkdir(mode=0o700)
+    state = dict(trace_dir=str(directory), trace_workers="1", trace_run_id="run", token="c" * 32)
+    request = directory / ("drain-" + state["token"])
+    receipt = directory / "worker-0" / "drained.json"
+
+    def reply():
+        if not stale:
+            _wait(request.exists, timeout=2)
+        lifecycle._write(
+            receipt, dict(pid=10, run_id="run", local_rank=0, bridge_rows=1, probe_rows=1)
+        )
+
+    thread = threading.Thread(target=reply)
+    try:
+        if stale:
+            reply()
+        else:
+            thread.start()
+        result = lifecycle._drain_trace(state, [dict(pid=10)], 1)
+        assert result["status"] == ("unavailable" if stale else "confirmed")
+        assert result["confirmed_pids"] == ({} if stale else {0: 10})
+        assert not request.exists()
+    finally:
+        if thread.ident:
+            thread.join()
+        if receipt.exists():
+            receipt.unlink()
+            receipt.parent.rmdir()
+        directory.rmdir()
+
+
+def test_stop_confirms_worker_before_term_and_keeps_receipt_on_retry(tmp_path, monkeypatch):
+    root = Path(f"/tmp/flagscale-trace-{os.getuid()}-{secrets.token_hex(12)}")
+    root.mkdir(mode=0o700)
+    receipt = root / "worker-0" / "drained.json"
+    receipt.parent.mkdir()
+    ready = tmp_path / "ready"
+    monkeypatch.setenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR", str(root))
+    monkeypatch.setenv("FLAGSCALE_TRACE_DRAIN_WORKERS", "1")
+    monkeypatch.setenv("FLAGSCALE_TRACE_RUN_ID", "test")
+    program = f"""
+import os, json, time
+from pathlib import Path
+request = Path({str(root)!r}) / ("drain-" + os.environ["FLAGSCALE_TRAINING_PROCESS_TOKEN"])
+Path({str(ready)!r}).touch()
+while not request.exists():
+    time.sleep(0.005)
+Path({str(receipt)!r}).write_text(json.dumps(dict(run_id="test", pid=os.getpid(), local_rank=0, probe_rows=5, bridge_rows=3)))
+time.sleep(60)
+"""
+    wrapper, state, completed = _start(tmp_path, program)
+    try:
+        _wait(ready.exists)
+        assert lifecycle.stop(state, 4, 1) == 0
+        wrapper.wait(timeout=3)
+        result_file = Path(str(state) + ".stop.json")
+        result = json.loads(result_file.read_text())
+        assert result["confirmed_stopped"]
+        assert result["trace_drain"]["status"] == "confirmed"
+        assert result["trace_drain"]["confirmed_pids"] == {
+            "0": json.loads(receipt.read_text())["pid"]
+        }
+        assert completed.read_text().strip() == "143"
+        assert lifecycle.stop(state, 0.2, 1) == 0
+        assert json.loads(result_file.read_text()) == result
+    finally:
+        if wrapper.poll() is None:
+            lifecycle.stop(state, 0.1, 1)
+            wrapper.wait(timeout=3)
+        receipt.unlink(missing_ok=True)
+        receipt.parent.rmdir()
+        root.rmdir()

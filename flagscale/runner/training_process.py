@@ -140,7 +140,6 @@ def run(state_file, command):
         "wrapper": _identity(os.getppid()),
         "status": "starting",
     }
-    _write(state_file, state)
     # Runner commands start with shell-style NAME=value environment assignments.
     # They are passed as argv by the outer diagnostic shell, not as an executable.
     env = dict(os.environ)
@@ -149,6 +148,11 @@ def run(state_file, command):
         name, value = command.pop(0).split("=", 1)
         env[name] = value
     env[_TOKEN_ENV] = token
+    if env.get("FLAGSCALE_TRACE_DRAIN_WORKERS") and env.get("FLAGSCALE_TRACE_WORKER_SOCKET_DIR"):
+        state["trace_dir"] = env["FLAGSCALE_TRACE_WORKER_SOCKET_DIR"]
+        state["trace_workers"] = env["FLAGSCALE_TRACE_DRAIN_WORKERS"]
+        state["trace_run_id"] = env.get("FLAGSCALE_TRACE_RUN_ID")
+    _write(state_file, state)
     try:
         if not command:
             raise FileNotFoundError(
@@ -176,6 +180,91 @@ def run(state_file, command):
     _write(state_file, state)
     launch_lock.close()
     return exit_code
+
+
+def _read_drain_receipt(path):
+    # A damaged receipt (including a FIFO) must not turn the optional drain
+    # into an unbounded wait or allocate arbitrarily large buffers.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        data = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if len(data) > 4096:
+        raise ValueError("oversized drain receipt")
+    return json.loads(data)
+
+
+def _drain_trace(state, targets, budget):
+    """Wait once per host for both native streams, before signalling owned processes."""
+    if "trace_dir" not in state or not targets:
+        return None
+    start = time.monotonic()
+    deadline = start + budget
+    pending = set()
+    confirmed = {}
+    status = "unavailable"
+    try:
+        root = Path(state["trace_dir"])
+        count = int(state["trace_workers"])
+        # Only use the launcher's private, node-local recorder directory. Never
+        # wait for NFS or write to an arbitrary path supplied by a state file.
+        if not re.fullmatch(rf"/tmp/flagscale-trace-{os.getuid()}-[0-9a-f]{{24}}", str(root)):
+            raise ValueError("unexpected recorder directory")
+        if not 0 < count <= 4096 or root.is_symlink() or not state.get("trace_run_id"):
+            raise ValueError("invalid recorder layout")
+        info = root.stat()
+        if not root.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("recorder directory is not private")
+        pending = set(range(count))
+        owned = {entry["pid"] for entry in targets}
+        if not re.fullmatch("[0-9a-f]{32}", state["token"]):
+            raise ValueError("invalid drain token")
+        request = root / ("drain-" + state["token"])
+        if any(
+            (root / f"worker-{local}").is_symlink()
+            or (root / f"worker-{local}" / "drained.json").exists()
+            for local in pending
+        ):
+            raise ValueError("pre-existing drain receipt")
+        request.touch(mode=0o600, exist_ok=False)
+        try:
+            while pending and time.monotonic() < deadline:
+                for local in list(pending):
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        receipt = _read_drain_receipt(root / f"worker-{local}" / "drained.json")
+                    except (OSError, ValueError, RecursionError):
+                        continue
+                    if (
+                        isinstance(receipt, dict)
+                        and type(receipt.get("pid")) is int
+                        and receipt["pid"] in owned
+                        and receipt["pid"] not in confirmed.values()
+                        and type(receipt.get("local_rank")) is int
+                        and receipt["local_rank"] == local
+                        and type(receipt.get("bridge_rows")) is int
+                        and receipt["bridge_rows"] > 0
+                        and type(receipt.get("probe_rows")) is int
+                        and receipt["probe_rows"] > 0
+                        and receipt.get("run_id") == state.get("trace_run_id")
+                    ):
+                        confirmed[local] = receipt["pid"]
+                        pending.remove(local)
+                if pending:
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+            status = "timeout" if pending else "confirmed"
+        finally:
+            request.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Trace drain unavailable: {error}", file=sys.stderr)
+    return dict(
+        status=status,
+        confirmed_pids=confirmed,
+        missing_local_ranks=sorted(pending),
+        elapsed_s=round(time.monotonic() - start, 3),
+    )
 
 
 def stop(state_file, term_timeout_s=30.0, kill_timeout_s=5.0):
@@ -215,9 +304,12 @@ def stop(state_file, term_timeout_s=30.0, kill_timeout_s=5.0):
             return 0
 
     targets = _owned(token)
+    deadline = time.monotonic() + term_timeout_s
+    trace_drain = _drain_trace(state, targets, min(1.0, term_timeout_s / 4))
+    if trace_drain is not None:
+        targets = _owned(token)
     for identity in targets:
         _signal(identity, signal.SIGTERM)
-    deadline = time.monotonic() + term_timeout_s
     while remaining() and time.monotonic() < deadline:
         time.sleep(0.1)
     forced = remaining()
@@ -245,6 +337,8 @@ def stop(state_file, term_timeout_s=30.0, kill_timeout_s=5.0):
         "forced_targets": forced,
         "remaining": survivors,
     }
+    if trace_drain is not None:
+        result["trace_drain"] = trace_drain
     _write(result_file, result)
     print(json.dumps(result), flush=True)
     return int(bool(survivors))
