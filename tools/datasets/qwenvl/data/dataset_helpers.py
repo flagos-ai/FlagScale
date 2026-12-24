@@ -80,6 +80,7 @@ class VQATaskBatch(Batch):
     # (n, seq_len)
     target: torch.Tensor
     seq_lengths: torch.Tensor | None = None
+    media_counts: torch.Tensor | None = None
 
 
 class InternalWarning(Warning): ...
@@ -795,6 +796,14 @@ class TaskEncoder(
                 if pack_vl
                 else None
             ),
+            media_counts=(
+                torch.tensor(
+                    [[len(s.image_thw_grids), len(s.video_thw_grids)] for s in samples],
+                    dtype=torch.long,
+                )
+                if getattr(self.args, "vl_micro_batch_tokens", None)
+                else None
+            ),
         )
 
         return batch
@@ -804,6 +813,8 @@ class TaskEncoder(
         del raw["__subflavors__"]
         if raw["seq_lengths"] is None:
             del raw["seq_lengths"]
+        if raw["media_counts"] is None:
+            del raw["media_counts"]
         return raw
 
 

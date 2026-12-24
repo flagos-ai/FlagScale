@@ -436,7 +436,23 @@ model:
 
 继续使用原有 WebDataset、分片顺序及消息监督规则。每条样本先独立计算三维 mRoPE 位置，图像和视频特征按样本顺序写入。语言模型使用与纯文本 SFT 相同的 THD 边界，保留原有的下一 token 标签。开启序列并行时，包尾最多补齐 `TP - 1` 个无监督位置。
 
-`micro_batch_size` 和 `global_batch_size` 仍按原始样本数计。`seq_length` 是单条样本上限，一个包的长度可能达到 `micro_batch_size × seq_length`。请按最长组合预留显存。无需启用纯文本的 `sft_online_packing` 或重建数据。当前支持 PP=1、CP=1、关闭 TP 通信重叠和确定性模式的配置。对比吞吐时，保持样本顺序、全局 batch 和训练步数一致，按样本数或非填充 token 数统计。
+`micro_batch_size` 和 `global_batch_size` 仍按原始样本数计。`max_padding_length` 是单条样本的截断上限，一个包的长度可能达到 `micro_batch_size × max_padding_length`。请按最长组合预留显存。无需启用纯文本的 `sft_online_packing` 或重建数据。当前支持 PP=1、CP=1、关闭 TP 通信重叠和确定性模式的配置。对比吞吐时，保持样本顺序、全局 batch 和训练步数一致，按样本数或非填充 token 数统计。
+
+### 按 token 预算拆分训练 microbatch
+
+启用去填充后，可选用 `model.vl_micro_batch_tokens`（命令行 `--vl-micro-batch-tokens`）限制单次模型前向的包长。例如在上面的配置中加入以下设置。
+
+```yaml
+system:
+  calculate_per_token_loss: true
+model:
+  vl_padding_free: true
+  max_padding_length: 8192
+  micro_batch_size: 32
+  vl_micro_batch_tokens: 12288
+```
+
+数据加载器仍按 32 条读取。各 DP 副本在每个训练步开始时同步拆包数量，按原顺序在样本边界拆分，尽量缩短最长的包。一次 optimizer step 的样本数和学习率进度保持不变。训练以真实监督 token 数归一化，拆包会改变浮点规约顺序。开启序列并行时，预算需为 TP 的整数倍，且不能小于单条截断上限。预算只限制语言序列长度，图像分辨率、视觉特征和优化器状态也会影响显存。此设置仅适用于训练路径。
 
 ## 纯文本 SFT 的消息级监督
 

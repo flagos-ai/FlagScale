@@ -164,6 +164,13 @@ def model_provider(
         vision_model_spec = None
         vision_projector_spec = None
 
+    budget = getattr(args, "vl_micro_batch_tokens", None)
+    if budget is not None:
+        if not args.vl_padding_free or not args.calculate_per_token_loss:
+            raise ValueError("VL token budgeting requires --vl-padding-free and --calculate-per-token-loss")
+        alignment = args.tensor_model_parallel_size if args.sequence_parallel else 1
+        if budget < args.max_padding_length or budget % alignment:
+            raise ValueError("VL token budget must cover max-padding-length and respect TP alignment")
     if args.vl_padding_free:
         if not enable_vision or args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
             raise ValueError("VL padding-free training requires vision, CP=1 and PP=1")
@@ -708,6 +715,8 @@ def add_qwen35_extra_args(parser):
     group.add_argument("--max-padding-length", type=int, default=2048)
     group.add_argument("--vl-padding-free", action="store_true",
                        help="Pack the current Energon microbatch into a single THD sequence.")
+    group.add_argument("--vl-micro-batch-tokens", type=int, default=None,
+                       help="Split VL training microbatches at sample boundaries to fit this token budget.")
     group.add_argument("--enable-variable-seq-lengths", action="store_true", default=False)
     group.add_argument("--vision-root", type=str, default=None)
     group.add_argument("--max-samples-per-sequence", type=int, default=2**31 - 1)

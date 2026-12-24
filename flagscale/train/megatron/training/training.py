@@ -2652,11 +2652,23 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             profile_cuda=profile_cuda,
         ):
         ########## FlagScale End ##########
+            step_iterator = data_iterator
+            step_microbatches = get_num_microbatches()
+            if getattr(args, "vl_micro_batch_tokens", None) is not None:
+                from megatron.training.datasets.qwenvl_packing import prepare_vl_microbatches
+
+                # Only the no-pipeline schedule sees the extra backward passes.
+                # Sample accounting and the LR schedule still use the logical batch.
+                step_iterator, step_microbatches = prepare_vl_microbatches(
+                    data_iterator, step_microbatches, args.vl_micro_batch_tokens,
+                    mpu.get_tensor_model_parallel_rank() == 0, cur_platform.current_device(),
+                )
+                args.vl_step_microbatches = step_microbatches
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
-                data_iterator=data_iterator,
+                data_iterator=step_iterator,
                 model=model,
-                num_microbatches=get_num_microbatches(),
+                num_microbatches=step_microbatches,
                 seq_length=args.seq_length,
                 micro_batch_size=args.micro_batch_size,
                 decoder_seq_length=args.decoder_seq_length,
@@ -3119,7 +3131,7 @@ def training_log(
 
     # Log MTP metrics.
     if args.mtp_num_layers is not None:
-        mtp_loss_scale = 1 / get_num_microbatches()
+        mtp_loss_scale = 1 / getattr(args, "vl_step_microbatches", get_num_microbatches())
         MTPLossLoggingHelper.track_mtp_metrics(
             mtp_loss_scale, iteration, writer, wandb_writer, total_loss_dict
         )
