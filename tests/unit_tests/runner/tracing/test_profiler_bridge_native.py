@@ -35,7 +35,7 @@ static ncclResult_t stop(void*) {return ncclSuccess;}
 static ncclResult_t state(void*,ncclProfilerEventState_v5_t,ncclProfilerEventStateArgs_v5_t*) {return ncclSuccess;}
 extern "C" {ncclProfiler_v5_t ncclProfiler_v5={"test delegate",init,start,stop,state,stop};}
 #else
-static uint64_t current_call=0;
+static thread_local uint64_t current_call=0;
 extern "C" uint64_t flagscale_trace_profiler_call_v1(const char*,uint64_t,uint64_t* token) {
   *token=999;return current_call;
 }
@@ -50,6 +50,68 @@ int main(int argc,char** argv) {
   void* context=nullptr;int mask=0;
   CHECK(plugin->init(&context,0x1234,&mask,"test",1,2,0,nullptr)==ncclSuccess);
   CHECK(context && (mask&ncclProfileCollApi));
+  if (std::getenv("BRIDGE_TEST_GROUPS")) {
+    void* other=nullptr;
+    CHECK(plugin->init(&other,0x5678,&mask,"other",1,2,1,nullptr)==ncclSuccess && other);
+    auto run = [&](void* ctx, int worker) {
+      for (int i=0;i<40;i++) {
+        current_call=1000+worker*100+i;
+        bool p2p=i&1;
+        ncclProfilerEventDescr_v5_t group={}; group.type=ncclProfileGroup;
+        void* hg=nullptr; CHECK(plugin->startEvent(ctx,&hg,&group)==ncclSuccess && hg);
+        ncclProfilerEventDescr_v5_t api={};
+        api.type=p2p?ncclProfileP2pApi:ncclProfileCollApi;
+        if(p2p) {
+          api.p2pApi.func="Send";api.p2pApi.count=16;api.p2pApi.graphCaptured=i&2;
+        } else {
+          api.collApi.func="ReduceScatter";api.collApi.count=16;api.collApi.graphCaptured=i&2;
+        }
+        void* ha=nullptr; CHECK(plugin->startEvent(ctx,&ha,&api)==ncclSuccess && ha);
+        CHECK(plugin->stopEvent(ha)==ncclSuccess);
+        ncclProfilerEventDescr_v5_t task={};task.type=p2p?ncclProfileP2p:ncclProfileColl;
+        task.parentObj=ha;
+        if(p2p) {
+          task.p2p.func="Send";task.p2p.count=16;task.p2p.nChannels=24;task.p2p.peer=1;
+          task.p2p.datatype="ncclFloat32";task.p2p.parentGroup=hg;
+        } else {
+          task.coll.func="ReduceScatter";task.coll.count=16;task.coll.nChannels=24;
+          task.coll.datatype="ncclFloat32";task.coll.parentGroup=hg;
+        }
+        void* ht=nullptr; CHECK(plugin->startEvent(ctx,&ht,&task)==ncclSuccess && ht);
+        CHECK(plugin->stopEvent(hg)==ncclSuccess);
+        if(i&4) CHECK(plugin->stopEvent(ht)==ncclSuccess);
+        void* handles[24]={};
+        for(int c=0;c<24;++c) {
+          ncclProfilerEventDescr_v5_t d={};d.type=ncclProfileKernelCh;d.parentObj=ht;
+          d.kernelCh.channelId=c; d.kernelCh.pTimer=current_call*100+c;
+          CHECK(plugin->startEvent(ctx,&handles[c],&d)==ncclSuccess && handles[c]);
+          d.kernelCh.pTimer=0; d.parentObj=nullptr;
+        }
+        for(int c=23;c>=0;--c) {
+          ncclProfilerEventStateArgs_v5_t a={};
+          a.kernelCh.pTimer=current_call*100+c+(i==3 && c==2?-1:7);
+          CHECK(plugin->recordEventState(handles[c],ncclProfilerKernelChStop,&a)==ncclSuccess);
+          a.kernelCh.pTimer=0;
+          CHECK(plugin->stopEvent(handles[c])==ncclSuccess);
+        }
+        if(!(i&4)) CHECK(plugin->stopEvent(ht)==ncclSuccess);
+      }
+      return 0;
+    };
+    int rc[4]={};
+    std::thread workers[4];
+    for(int w=0;w<4;w++) workers[w]=std::thread([&,w]{rc[w]=run(w<2?context:other,w);});
+    workers[0].join();workers[1].join();
+    CHECK(plugin->finalize(context)==ncclSuccess);
+    workers[2].join();workers[3].join();
+    for(int result:rc)CHECK(!result);
+    CHECK(run(other,4)==0);
+    CHECK(plugin->finalize(other)==ncclSuccess);
+    uint64_t created=0;size_t live=0,peak=0;stats(&created,&live,&peak);
+    CHECK(live==0);
+    return 0;
+  }
+
   void* first=nullptr;
   for(uint64_t i=1;i<=300000;++i) {
     current_call=i;ncclProfilerEventDescr_v5_t d={};
@@ -73,7 +135,13 @@ int main(int argc,char** argv) {
     CHECK(plugin->recordEventState(h,ncclProfilerKernelChStop,&args)==ncclSuccess);
     CHECK(plugin->stopEvent(h)==ncclSuccess);
   }
-  stats(&created,&live,&peak);CHECK(live==0 && peak<=3);
+  // In streaming mode the worker retires handles asynchronously.
+  for(int n=0;n<2000;++n) {
+    stats(&created,&live,&peak);
+    if(!live)break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(live==0 && peak<=3);
   // Missing Probe identity produces no candidate and consumes no state.
   current_call=0;ncclProfilerEventDescr_v5_t no_identity={};no_identity.type=ncclProfileCollApi;
   no_identity.collApi.func="AllReduce";no_identity.collApi.count=16;
@@ -304,3 +372,51 @@ def test_native_bridge_planned_stop_is_ordered_and_scoped(native_bridge_harness)
             finally:
                 if child.poll() is None:
                     child.kill()
+
+
+def test_streamed_channels_preserve_parent_timers_and_contexts(native_bridge_harness):
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as wd,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
+    ):
+        path = str(Path(wd) / "events")
+        server.bind(path)
+        server.listen()
+        server.settimeout(10)
+        env = dict(os.environ, BRIDGE_TEST_GROUPS="1", FLAGSCALE_TRACE_COLLECTOR_SOCKET=path)
+        with subprocess.Popen(native_bridge_harness, env=env) as child:
+            try:
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(10)
+                    raw = b"".join(iter(lambda: conn.recv(65536), b""))
+                assert child.wait(timeout=10) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert not any(row.get("reason") for row in rows)
+    final = [r for r in rows if r.get("event") == "context_finalize"]
+    assert [r["incomplete_tasks"] for r in final] == [0, 0]
+    complete = [
+        r for r in rows if len(r.get("channels", [])) == 24 and all(c["end"] for c in r["channels"])
+    ]
+    assert len({r["task_id"] for r in complete}) == len(complete) == 200
+    assert {r["call_seq"] for r in complete} == {
+        1000 + w * 100 + i for w in range(5) for i in range(40)
+    }
+    for row in complete:
+        call = row["call_seq"]
+        worker, i = divmod(call - 1000, 100)
+        assert row["comm_id"] == ("1234" if worker < 2 else "5678")
+        assert row["graph_captured"] is bool(i & 2)
+        assert row["api"] == ("Send" if i & 1 else "ReduceScatter")
+        assert not row["invalid"]
+        assert {ch["channel_id"] for ch in row["channels"]} == set(range(24))
+        for channel in row["channels"]:
+            c = channel["channel_id"]
+            invalid = i == 3 and c == 2
+            assert channel["begin"] == call * 100 + c
+            assert channel["end"] == channel["begin"] + (-1 if invalid else 7)
+            assert channel.get("timing_invalid", False) is invalid

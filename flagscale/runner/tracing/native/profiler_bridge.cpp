@@ -17,13 +17,14 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <sstream>
+#include <charconv>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include "profiler.h"
 #include "retention_socket.h"
+#include "channel_queue.h"
 
 #ifdef FLAGSCALE_TRACE_WITH_CUPTI
 void start_graph_trace(const std::string& hostname) noexcept;
@@ -37,8 +38,17 @@ struct Context {
   uint64_t comm = 0;
   int rank = -1, ranks = 0;
 };
-struct Event {
-  uint64_t type = 0, id = 0, call = 0, token = 0, count = 0;
+struct Event;
+// Streaming channel callbacks need just the parent and original input.
+// The direct delegate also uses this state, embedded in its full Event.
+struct ChannelHandle {
+  uintptr_t id = 0;
+  std::shared_ptr<Event> task;
+  unsigned channel = 0;
+  uint64_t input_begin = 0;
+};
+struct Event : ChannelHandle {
+  uint64_t type = 0, call = 0, token = 0, count = 0;
   uint64_t revision = 0;
   Context* context = nullptr;
   void* delegate = nullptr;
@@ -50,9 +60,6 @@ struct Event {
     bool end_observed = false;
   };
   std::unordered_map<unsigned, Channel> channels;
-  std::shared_ptr<Event> task;
-  unsigned channel = 0;
-  uint64_t input_begin = 0;
 };
 using Clock = std::chrono::steady_clock;
 constexpr auto kSnapshotInterval = std::chrono::milliseconds(50);
@@ -63,6 +70,7 @@ constexpr size_t kSnapshotsPerInterval = 128;
 struct BridgeState {
   std::mutex mutex;
   std::unordered_map<uintptr_t, std::shared_ptr<Event>> events;
+  std::unordered_map<uintptr_t, ChannelHandle> channels;
   std::unordered_set<uintptr_t> dirty;
   // CUDA callbacks enqueue without taking the NCCL event lock.
   std::mutex queue_mutex;
@@ -82,7 +90,7 @@ auto& mutex = bridge.mutex;
 auto& events = bridge.events;
 ncclProfiler_v5_t* delegate = nullptr;
 Getter getter = nullptr;
-uintptr_t serial = 0;
+std::atomic<uintptr_t> serial{0};
 uint64_t process_token = 0;
 size_t peak_events = 0;
 static_assert(sizeof(uintptr_t) == sizeof(uint64_t), "Bridge requires 64-bit opaque handles");
@@ -91,10 +99,16 @@ constexpr uintptr_t kCapturedTag = uintptr_t{1} << 62;
 constexpr uintptr_t kCallMask = kCapturedTag - 1;
 std::atomic<bool> broken{false};
 bool streaming = false;
+using flagscale_trace::ChannelUpdate;
+using Updates = flagscale_trace::ChannelQueue<65536>;
+// Allocated once for socket collection. The direct Inspector delegate retains
+// its original callback thread, synchronous return values and handle lifetime.
+Updates* updates = nullptr;
 char hostname[256] = {};
 // Bound only live task/channel/delegate events. API identities are immutable
 // integer tokens, never dereferenced, and do not allocate retained objects.
 constexpr size_t kMaxEvents = 262144;
+size_t live_events() { return events.size() + bridge.channels.size(); }
 
 std::string quoted(const std::string& text) {
   std::string out = "\"";
@@ -148,34 +162,56 @@ void* original(void* handle) {
 }
 void emit(const std::shared_ptr<Event>& e, const char* observation = nullptr) {
   if (!e || !e->call || broken) return;
-  std::ostringstream out;
-  out << "{\"record_type\":\"flagscale_profiler_v5_v1\",\"hostname\":" << quoted(hostname)
-      << ",\"pid\":" << getpid() << ",\"process_token\":" << e->token
-      << ",\"call_seq\":" << e->call << ",\"task_id\":" << e->id
-      << ",\"revision\":" << ++e->revision << ",\"comm_id\":\"" << std::hex
-      << e->context->comm << std::dec << "\",\"rank\":" << e->context->rank
-      << ",\"nranks\":" << e->context->ranks << ",\"api\":" << quoted(e->api)
-      << ",\"count\":" << e->count << ",\"datatype\":" << quoted(e->datatype)
-      << ",\"peer\":" << e->peer << ",\"expected_channels\":" << e->expected
-      << ",\"graph_captured\":" << (e->captured ? "true" : "false")
-      << ",\"invalid\":" << (e->invalid ? "true" : "false") << ",\"channels\":[";
+  // Formatting holds the same lock as task creation. Reserve once and
+  // append integer fields directly to keep this critical section short.
+  std::string out;
+  out.reserve(512 + 100 * e->channels.size());
+  auto number = [&](const char* field, auto value, int base = 10) {
+    out += field;
+    char digits[32];  // All integer fields fit in 20 decimal or 16 hex digits.
+    auto end = std::to_chars(digits, digits + sizeof(digits), value, base).ptr;
+    out.append(digits, end);
+  };
+  out += "{\"record_type\":\"flagscale_profiler_v5_v1\",\"hostname\":";
+  out += quoted(hostname);
+  number(",\"pid\":", getpid());
+  number(",\"process_token\":", e->token);
+  number(",\"call_seq\":", e->call);
+  number(",\"task_id\":", e->id);
+  number(",\"revision\":", ++e->revision);
+  number(",\"comm_id\":\"", e->context->comm, 16);
+  number("\",\"rank\":", e->context->rank);
+  number(",\"nranks\":", e->context->ranks);
+  out += ",\"api\":";
+  out += quoted(e->api);
+  number(",\"count\":", e->count);
+  out += ",\"datatype\":";
+  out += quoted(e->datatype);
+  number(",\"peer\":", e->peer);
+  number(",\"expected_channels\":", e->expected);
+  out += ",\"graph_captured\":";
+  out += (e->captured ? "true" : "false");
+  out += ",\"invalid\":";
+  out += (e->invalid ? "true" : "false");
+  out += ",\"channels\":[";
   bool first = true, invalid_timing = false;
   for (const auto& pair : e->channels) {
     const auto& ch = pair.second;
     if (ch.end_observed && (!ch.begin || ch.end < ch.begin)) invalid_timing = true;
-    if (!first) out << ',';
+    if (!first) out += ',';
     first = false;
-    out << "{\"channel_id\":" << pair.first << ",\"begin\":" << pair.second.begin
-        << ",\"end\":" << ch.end;
+    number("{\"channel_id\":", pair.first);
+    number(",\"begin\":", pair.second.begin);
+    number(",\"end\":", ch.end);
     if (ch.end_observed && (!ch.begin || ch.end < ch.begin))
-      out << ",\"timing_invalid\":true";
-    out << '}';
+      out += ",\"timing_invalid\":true";
+    out += '}';
   }
-  out << "]";
-  if (invalid_timing) out << ",\"timing_invalid\":true";
-  if (observation) out << ",\"observation\":" << quoted(observation);
-  out << "}";
-  write_line(out.str());
+  out += "]";
+  if (invalid_timing) out += ",\"timing_invalid\":true";
+  if (observation) out += ",\"observation\":" + quoted(observation);
+  out += "}";
+  write_line(std::move(out));
 }
 bool finished(const std::shared_ptr<Event>& e) {
   if (e->expected <= 0 || e->channels.size() != size_t(e->expected)) return false;
@@ -184,6 +220,98 @@ bool finished(const std::shared_ptr<Event>& e) {
     // The reader independently verifies device completion and graph identity.
     if (!p.second.end_observed) return false;
   return true;
+}
+
+void begin_channel(ChannelHandle& e, void* parent, unsigned channel, uint64_t timer) {
+  e.input_begin = timer;
+  e.task = lookup(parent);
+  e.channel = channel;
+  if (e.task) {
+    auto& channels = e.task->channels;
+    auto entry = channels.try_emplace(e.channel);
+    if (!entry.second) e.task->invalid = true;
+    entry.first->second.begin = timer;
+    if (e.task->call && bridge.dirty.insert(e.task->id).second) schedule_snapshot();
+  }
+}
+
+void end_channel(ChannelHandle& e, uint64_t input_end) {
+  if (e.task) {
+    auto& channel = e.task->channels.at(e.channel);
+    if (channel.end_observed || channel.begin != e.input_begin) e.task->invalid = true;
+    channel.end = input_end;
+    channel.end_observed = true;
+    const bool complete = finished(e.task);
+    if (complete || e.task->invalid) {
+      bridge.dirty.erase(e.task->id);
+      emit(e.task);
+    } else if (e.task->call && !broken && bridge.dirty.insert(e.task->id).second) {
+      schedule_snapshot();
+    }
+    if (e.task->stopped && complete) events.erase(e.task->id);
+  }
+}
+
+// Only the channel path uses bit 62 without the API bit. A delayed stop can
+// never match a different task, even after an event has been retired.
+bool queued_channel(void* handle) {
+  return (reinterpret_cast<uintptr_t>(handle) & (kApiTag | kCapturedTag)) == kCapturedTag;
+}
+
+bool post_channel(ChannelUpdate update) {
+  if (broken) return false;
+  try {
+    return updates->push(update, [] { invalidate("channel_queue_full"); });
+  } catch (...) {
+    invalidate("channel_enqueue_failed");
+    return false;
+  }
+}
+
+// All consumers hold the event lock BEFORE taking a batch. Thus a finalizer
+// cannot overtake an already dequeued channel or free its parent mid-update.
+size_t process_channels(uint64_t through) {
+  ChannelUpdate batch[Updates::kBatch];
+  const size_t count = updates->take(batch, Updates::kBatch, through);
+  for (size_t i = 0; i < count && !broken; ++i) {
+    const auto& item = batch[i];
+    if (item.kind == ChannelUpdate::Begin) {
+      if (live_events() >= kMaxEvents) {
+        invalidate("channel_event_limit");
+        break;
+      }
+      auto& handle = bridge.channels[item.handle];
+      handle.id = item.handle;
+      begin_channel(handle, reinterpret_cast<void*>(item.parent), item.channel, item.timer);
+      peak_events = std::max(peak_events, live_events());
+    } else if (item.kind == ChannelUpdate::Release) {
+      bridge.channels.erase(item.handle);
+    } else {
+      auto it = bridge.channels.find(item.handle);
+      if (it != bridge.channels.end()) end_channel(it->second, item.timer);
+    }
+  }
+  return count;
+}
+
+void channel_worker() noexcept {
+  try {
+    while (!broken && updates->wait()) {
+      std::lock_guard<std::mutex> lock(mutex);
+      process_channels(UINT64_MAX);
+    }
+  } catch (...) { invalidate("channel_worker_failed"); }
+}
+
+void drain_channels(bool close, Clock::time_point deadline) {
+  if (!updates || broken) return;
+  const auto target = updates->fence(close);
+  while (!broken && process_channels(target)) {
+    if (Clock::now() >= deadline) {
+      invalidate("channel_flush_timeout");
+      return;
+    }
+  }
 }
 
 bool write_all(int fd, const std::string& line) {
@@ -205,6 +333,8 @@ bool write_all(int fd, const std::string& line) {
 // Graph rows linearize under queue_mutex; no device synchronization is needed.
 void prepare_drain() {
   std::lock_guard<std::mutex> guard(mutex);
+  drain_channels(true, Clock::now() + kFinishTimeout);
+  if (broken) return;
   for (auto id : bridge.dirty) {
     auto it = events.find(id);
     if (it != events.end()) emit(it->second, "planned_stop_snapshot");
@@ -300,6 +430,7 @@ ncclResult_t init(void** context, uint64_t comm, int* mask, const char* name,
                   int nodes, int ranks, int rank, ncclDebugLogger_t logger) {
   std::lock_guard<std::mutex> guard(mutex);
   try {
+    if (broken) { *mask = 0; *context = nullptr; return ncclSuccess; }
     if (bridge.fd < 0) {
       const char* socket = flagscale_trace::collector_path();
       streaming = socket != nullptr;
@@ -326,8 +457,13 @@ ncclResult_t init(void** context, uint64_t comm, int* mask, const char* name,
         *mask = 0; *context = nullptr; return ncclSuccess;
       }
       try {
+        if (streaming) {
+          updates = new Updates;
+          std::thread(channel_worker).detach();
+        }
         std::thread(publish).detach();
       } catch (...) {
+        if (updates) updates->fence(true);
         ::close(bridge.fd);
         bridge.fd = -1;
         delegate = nullptr;
@@ -352,8 +488,17 @@ ncclResult_t init(void** context, uint64_t comm, int* mask, const char* name,
   } catch (...) { invalidate(); *mask = 0; *context = nullptr; return ncclSuccess; }
 }
 ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* descr) {
-  std::lock_guard<std::mutex> guard(mutex);
   *handle = nullptr;
+  if (context && updates && descr->type == ncclProfileKernelCh) {
+    const uintptr_t id = ++serial;
+    if (id > kCallMask) { invalidate("channel_handle_limit"); return ncclSuccess; }
+    const uintptr_t key = id | kCapturedTag;
+    if (post_channel({ChannelUpdate::Begin, key, reinterpret_cast<uintptr_t>(descr->parentObj),
+                      descr->kernelCh.pTimer, descr->kernelCh.channelId}))
+      *handle = reinterpret_cast<void*>(key);
+    return ncclSuccess;
+  }
+  std::lock_guard<std::mutex> guard(mutex);
   if (!context || broken || bridge.cutoff) return ncclSuccess;
   try {
     if (descr->type == ncclProfileCollApi || descr->type == ncclProfileP2pApi) {
@@ -374,7 +519,7 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
       *handle = reinterpret_cast<void*>(kApiTag | (captured ? kCapturedTag : 0) | call);
       return ncclSuccess;
     }
-    if (events.size() >= kMaxEvents || serial >= kCallMask) {
+    if (live_events() >= kMaxEvents || serial >= kCallMask) {
       invalidate(); return ncclSuccess;
     }
     auto e = std::make_shared<Event>();
@@ -397,16 +542,8 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
         // The reader checks these device parameters against the original
         // Probe API, including NCCL's byte encoding for copy collectives.
       }
-      if (e->type == ncclProfileKernelCh) {
-        e->input_begin = descr->kernelCh.pTimer;
-        e->task = lookup(descr->parentObj); e->channel = descr->kernelCh.channelId;
-        if (e->task) {
-          auto& channels = e->task->channels;
-          if (channels.count(e->channel)) e->task->invalid = true;
-          channels[e->channel].begin = descr->kernelCh.pTimer;
-          if (e->task->call && bridge.dirty.insert(e->task->id).second) schedule_snapshot();
-        }
-      }
+      if (e->type == ncclProfileKernelCh)
+        begin_channel(*e, descr->parentObj, descr->kernelCh.channelId, descr->kernelCh.pTimer);
       auto forwarded = *descr;
       forwarded.parentObj = original(descr->parentObj);
       if (e->type == ncclProfileColl) forwarded.coll.parentGroup = original(descr->coll.parentGroup);
@@ -420,12 +557,16 @@ ncclResult_t start(void* context, void** handle, ncclProfilerEventDescr_v5_t* de
     }
     *handle = reinterpret_cast<void*>(e->id);
     events.emplace(e->id, e);
-    if (events.size() > peak_events) peak_events = events.size();
+    if (live_events() > peak_events) peak_events = live_events();
     if (task) emit(e);
     return ncclSuccess;
   } catch (...) { invalidate(); return ncclSuccess; }
 }
 ncclResult_t stop(void* handle) {
+  if (updates && queued_channel(handle)) {
+    post_channel({ChannelUpdate::Release, reinterpret_cast<uintptr_t>(handle), 0, 0, 0});
+    return ncclSuccess;
+  }
   std::lock_guard<std::mutex> guard(mutex);
   if (bridge.cutoff) return ncclSuccess;
   auto e = lookup(handle);
@@ -438,6 +579,11 @@ ncclResult_t stop(void* handle) {
 }
 ncclResult_t state(void* handle, ncclProfilerEventState_v5_t state,
                    ncclProfilerEventStateArgs_v5_t* args) {
+  if (updates && queued_channel(handle)) {
+    if (state == ncclProfilerKernelChStop && args)
+      post_channel({ChannelUpdate::End, reinterpret_cast<uintptr_t>(handle), 0, args->kernelCh.pTimer, 0});
+    return ncclSuccess;
+  }
   std::lock_guard<std::mutex> guard(mutex);
   if (bridge.cutoff) return ncclSuccess;
   auto e = lookup(handle);
@@ -447,20 +593,7 @@ ncclResult_t state(void* handle, ncclProfilerEventState_v5_t state,
   const uint64_t input_end = channel_stop ? args->kernelCh.pTimer : 0;
   auto result = e->delegate ? delegate->recordEventState(e->delegate, state, args) : ncclSuccess;
   try {
-    if (channel_stop && e->task) {
-      auto& channel = e->task->channels.at(e->channel);
-      if (channel.end_observed || channel.begin != e->input_begin) e->task->invalid = true;
-      channel.end = input_end;
-      channel.end_observed = true;
-      const bool complete = finished(e->task);
-      if (complete || e->task->invalid) {
-        bridge.dirty.erase(e->task->id);
-        emit(e->task);
-      } else if (e->task->call && !broken && bridge.dirty.insert(e->task->id).second) {
-        schedule_snapshot();
-      }
-      if (e->task->stopped && complete) events.erase(e->task->id);
-    }
+    if (channel_stop) end_channel(*e, input_end);
   } catch (...) { invalidate(); }
   return result;
 }
@@ -472,8 +605,10 @@ ncclResult_t finalize(void* context) {
 #ifdef FLAGSCALE_TRACE_WITH_CUPTI
   flush_graph_trace();
 #endif
+  const auto deadline = Clock::now() + kFinishTimeout;
   std::unique_lock<std::mutex> guard(mutex);
   try {
+    drain_channels(false, deadline);
     size_t incomplete = 0;
     for (const auto& item : events) {
       const auto& e = item.second;
@@ -497,12 +632,16 @@ ncclResult_t finalize(void* context) {
       ++i;
     }
   }
+  for (auto i = bridge.channels.begin(); i != bridge.channels.end();) {
+    if (!i->second.task || i->second.task->context == c) i = bridge.channels.erase(i);
+    else ++i;
+  }
   delete c;
   if (--bridge.contexts == 0 && !broken) {
     guard.unlock();
     std::unique_lock<std::mutex> queue_lock(bridge.queue_mutex);
     const auto target = bridge.submitted;
-    if (!bridge.changed.wait_for(queue_lock, kFinishTimeout, [target] {
+    if (!bridge.changed.wait_until(queue_lock, deadline, [target] {
           return broken || bridge.published >= target;
         })) {
       const auto pending = target - bridge.published;
@@ -526,7 +665,7 @@ __attribute__((visibility("default"))) void flagscale_profiler_bridge_stats_v1(
     uint64_t* created, size_t* live, size_t* peak) {
   std::lock_guard<std::mutex> guard(mutex);
   if (created) *created = serial;
-  if (live) *live = events.size();
+  if (live) *live = live_events();
   if (peak) *peak = peak_events;
 }
 __attribute__((visibility("default"))) ncclProfiler_v5_t ncclProfiler_v5 = {
