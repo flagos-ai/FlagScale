@@ -131,8 +131,8 @@ def test_stop_reuses_active_run_id_and_stops_monitor_before_worker(tmp_path):
     assert backend.diagnostics_run_id == active_run_id
     assert backend.heartbeat_config.run_id == active_run_id
     assert backend.heartbeat_config.heartbeat_dir.endswith(f"heartbeat/{active_run_id}")
-    assert script.index("flagscale.runner.heartbeat.monitor") < script.index("pkill -P $pid")
-    assert script.index("pkill -P $pid") < script.rindex("diagnostics.active_run_id")
+    assert script.index("flagscale.runner.heartbeat.monitor") < script.index("training_process.py")
+    assert "diagnostics.active_run_id" not in script
 
 
 def test_trace_only_stop_reuses_active_run_id_and_stops_analyzer_before_worker(tmp_path):
@@ -169,8 +169,8 @@ def test_trace_only_stop_reuses_active_run_id_and_stops_analyzer_before_worker(t
     assert backend.heartbeat_config.enabled is False
     assert backend.trace_config.run_id == active_run_id
     assert backend.trace_config.trace_dir.endswith(f"tracing/{active_run_id}")
-    assert stop_script.index("analyzer.pid") < stop_script.index("pkill -P $pid")
-    assert stop_script.index("pkill -P $pid") < stop_script.rindex("diagnostics.active_run_id")
+    assert stop_script.index("analyzer.pid") < stop_script.index("training_process.py")
+    assert "diagnostics.active_run_id" not in stop_script
 
 
 def test_nonzero_node_waits_for_monitor_and_does_not_clear_active_run_id(tmp_path):
@@ -183,7 +183,7 @@ def test_nonzero_node_waits_for_monitor_and_does_not_clear_active_run_id(tmp_pat
     script = Path(script_path).read_text(encoding="utf-8")
 
     assert "[ ! -f" in script
-    assert script.index("monitor.pid") < script.index("pkill -P $pid")
+    assert script.index("monitor.pid") < script.index("training_process.py")
     assert "diagnostics.active_run_id" not in script
 
 
@@ -194,5 +194,5 @@ def test_stop_without_active_run_id_still_stops_worker(tmp_path):
 
     assert backend.heartbeat_config.enabled is False
     assert "flagscale.runner.heartbeat.monitor" not in script
-    assert "pkill -P $pid" in script
-    assert "pkill -f 'torchrun'" in script
+    assert "training_process.py" in script
+    assert "pkill" not in script
