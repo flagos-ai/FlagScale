@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import logging
 
 from flagscale.runner.auto_tuner.utils import beside, compare_by_recompute
@@ -21,6 +22,7 @@ logger = logging.getLogger("FlagScale-AutoTuner")
 
 
 def register(func):
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         return func(*args, **kwargs)
 

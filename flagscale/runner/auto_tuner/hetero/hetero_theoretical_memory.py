@@ -222,7 +222,12 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
     global_moe_pattern = _get_global_moe_pattern(base_args)
 
     mesh_memory_dict = {}
-    num_meshes = len(hetero_meshes)
+    global_pp_size = 0
+    for mesh in hetero_meshes:
+        try:
+            global_pp_size += max(0, int(mesh[4]))
+        except (TypeError, ValueError, IndexError):
+            continue
 
     current_global_layer_idx = 0
     current_stage_offset = 0
@@ -244,8 +249,10 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
 
         # 1. Identify Layers on this Mesh ---
         # Accumulate all layers from all pipeline stages assigned to this mesh
+        stage_start = current_stage_offset
+        stage_end = current_stage_offset + mesh_pp_size
         layer_indices_on_this_mesh = []
-        for stage_k in range(current_stage_offset, current_stage_offset + mesh_pp_size):
+        for stage_k in range(stage_start, stage_end):
             if stage_k < len(hetero_split):
                 num_layers_in_stage = hetero_split[stage_k]
                 indices = list(
@@ -254,7 +261,7 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
                 layer_indices_on_this_mesh.extend(indices)
                 current_global_layer_idx += num_layers_in_stage
 
-        current_stage_offset += mesh_pp_size
+        current_stage_offset = stage_end
 
         # 2. Base Parameter Calculations ---
         # Attention
@@ -343,18 +350,24 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
             attn_params + dense_mlp_params
         ) + num_moe_on_mesh * (attn_params + sparse_mlp_params_all_experts)
 
-        if i == num_meshes - 1:
+        has_first_stage = mesh_pp_size > 0 and stage_start == 0
+        has_last_stage = mesh_pp_size > 0 and stage_end == global_pp_size
+
+        if has_last_stage:
             total_params_on_mesh += 2 * mesh_args.hidden_size
 
-        # Embeddings
+        # Embeddings: stage 0 holds input embeddings; last stage holds output projection
+        # (untied lm_head, or tied copy on last PP stage when PP > 1). On a single PP=1
+        # stage, untie=True holds both input and output weights (2x) while tied holds 1x.
         embedding_size = mesh_args.hidden_size * mesh_args.padded_vocab_size
         untie = getattr(mesh_args, "untie_embeddings_and_output_weights", False)
 
         embedding_params_on_mesh = 0
-        if i == 0:
-            embedding_params_on_mesh += embedding_size * (2 if untie else 1)
-        elif i == num_meshes - 1 and untie:
+        if has_first_stage:
             embedding_params_on_mesh += embedding_size
+        if has_last_stage and (untie or global_pp_size > 1):
+            if not has_first_stage or global_pp_size == 1:
+                embedding_params_on_mesh += embedding_size
 
         # 5. Apply Parallelism Sharding (TP & EP) ---
         sharded_dense_params = (
@@ -362,8 +375,9 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
         ) / mesh_args.tensor_model_parallel_size
         moe_attn_sharded = (num_moe_on_mesh * attn_params) / mesh_args.tensor_model_parallel_size
 
-        expert_tp_size = getattr(
-            mesh_args, "expert_tensor_parallel_size", mesh_args.tensor_model_parallel_size
+        expert_tp_size = (
+            getattr(mesh_args, "expert_tensor_parallel_size", None)
+            or mesh_args.tensor_model_parallel_size
         )
         moe_mlp_sharded = (num_moe_on_mesh * sparse_mlp_params_all_experts) / (
             mesh_args.expert_model_parallel_size * expert_tp_size
@@ -373,7 +387,7 @@ def hetero_compute_weight_and_optimizer_memory(base_args, strategy, config):
         sharded_embedding_params = embedding_params_on_mesh / mesh_args.tensor_model_parallel_size
         sharded_final_norm = (
             (2 * mesh_args.hidden_size / mesh_args.tensor_model_parallel_size)
-            if i == num_meshes - 1
+            if has_last_stage
             else 0
         )
 
@@ -480,9 +494,13 @@ def hetero_compute_activation_memory(base_args, strategy, config):
 
         _NVTE_FLASH = int(os.getenv("NVTE_FLASH_ATTN", "1"))
         if strategy.get("recompute_granularity") == "selective" or _NVTE_FLASH:
-            bass_mem = attn_comps["bass"] / sp_divisor
+            # `bass` (softmax/score O(S^2) terms) lives in `attn_comps["tp_scaled"]`,
+            # which was divided by `tp` above, and applies only to attention activations.
+            bass_mem = attn_comps["bass"] / tp
             attn_act_per_layer -= bass_mem
-            moe_mlp_act_per_layer -= bass_mem
+
+        dense_layer_act = attn_act_per_layer + dense_mlp_act_per_layer
+        moe_layer_act = attn_act_per_layer + moe_mlp_act_per_layer
 
         # Recompute Logic
         recompute_method = strategy.get("recompute_method")
@@ -506,13 +524,13 @@ def hetero_compute_activation_memory(base_args, strategy, config):
                 ratio_moe = num_moe_in_stage / layers_in_stage if layers_in_stage > 0 else 0
                 rem_moe = round(standard_count * ratio_moe)
                 rem_dense = standard_count - rem_moe
-                layers_activation_no_extra += (rem_dense * dense_mlp_act_per_layer) + (
-                    rem_moe * moe_mlp_act_per_layer
+                layers_activation_no_extra += (rem_dense * dense_layer_act) + (
+                    rem_moe * moe_layer_act
                 )
 
         else:
-            layers_activation_no_extra = (num_dense_in_stage * dense_mlp_act_per_layer) + (
-                num_moe_in_stage * moe_mlp_act_per_layer
+            layers_activation_no_extra = (num_dense_in_stage * dense_layer_act) + (
+                num_moe_in_stage * moe_layer_act
             )
 
         # Add Extra Activations

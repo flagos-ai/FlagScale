@@ -90,23 +90,36 @@ class HeteroPruner(Pruner):
                 return self._apply_prune(strategy, reason, status)
 
         # 4. Standard/Homogeneous Heuristics (Type D)
-        # Reuse existing heuristic functions from the registry.
+        # Reuse existing heuristic functions from the registry on history items
+        # sharing the same heterogeneous mesh/split topology and refined-recompute
+        # schedule so homogeneous `beside()` matching cannot cross-contaminate
+        # distinct hetero layouts or crash on incomplete hetero dicts.
+        compatible_history = self._build_compatible_history(strategy, history)
         for func in _HISTORY_BASED_PRUNE_FUNC:
             should_prune = False
 
             # Special handling for Sequence Parallelism in hetero environments
             if func.__name__ == original_prune_by_sp.__name__:
-                if self._corrected_prune_by_sequence_parallel(self.config, strategy, history):
+                if compatible_history and self._corrected_prune_by_sequence_parallel(
+                    self.config, strategy, compatible_history
+                ):
                     should_prune = True
-            else:
-                # Execute standard heuristic
-                if func(self.config, strategy, history):
+            elif compatible_history:
+                # Execute standard heuristic against topology-matched history
+                if func(self.config, strategy, compatible_history):
                     should_prune = True
 
             if should_prune:
                 # Retrieve reason/status potentially set by the heuristic function
                 reason = strategy.get("prune_reason", f"Pruned by heuristic: {func.__name__}")
-                status = strategy.get("max_mem_per_device", "OOM_PREDICTED_HISTORY")
+                is_perf_prune = (
+                    strategy.get("performance") is not None and strategy.get("max_mem") != "OOM"
+                )
+                status = (
+                    None
+                    if is_perf_prune
+                    else (strategy.get("max_mem_per_device") or "OOM_PREDICTED_HISTORY")
+                )
                 return self._apply_prune(strategy, reason, status)
 
         # 5. Valid Strategy
@@ -209,6 +222,115 @@ class HeteroPruner(Pruner):
 
     # Logic: Hetero History Checks
 
+    _REFINED_RECOMPUTE_KEYS = (
+        "recompute_granularity_per_stage_micro_batch",
+        "recompute_method_per_stage_micro_batch",
+        "recompute_num_layers_per_stage_micro_batch",
+    )
+    _REQUIRED_HOMOGENEOUS_KEYS = frozenset(
+        {
+            "micro_batch_size",
+            "use_recompute",
+            "recompute_method",
+            "recompute_granularity",
+            "recompute_num_layers",
+            "sequence_parallel",
+            "tensor_model_parallel_size",
+            "pipeline_model_parallel_size",
+            "use_distributed_optimizer",
+        }
+    )
+
+    @staticmethod
+    def _is_oom_record(item: dict[str, Any]) -> bool:
+        """Detects OOM across both scalar `max_mem` and dict-valued `max_mem_per_device`."""
+        if item.get("max_mem") == "OOM":
+            return True
+        max_mem_per_device = item.get("max_mem_per_device")
+        if max_mem_per_device == "OOM":
+            return True
+        if isinstance(max_mem_per_device, dict):
+            return any(v == "OOM" for v in max_mem_per_device.values())
+        return False
+
+    @staticmethod
+    def _same_hetero_topology(strategy: dict[str, Any], item: dict[str, Any]) -> bool:
+        return (
+            item.get("hetero_process_meshes") == strategy.get("hetero_process_meshes")
+            and item.get("hetero_pipeline_layer_split")
+            == strategy.get("hetero_pipeline_layer_split")
+            and item.get("hetero_device_types") == strategy.get("hetero_device_types")
+        )
+
+    @classmethod
+    def _has_compatible_refined_recompute(
+        cls, strategy: dict[str, Any], item: dict[str, Any]
+    ) -> bool:
+        """Prevents cross-pruning across distinct per-stage refined-recompute schedules."""
+        if not (strategy.get("use_recompute") and item.get("use_recompute")):
+            return True
+        if any(
+            strategy.get(k) is not None or item.get(k) is not None
+            for k in cls._REFINED_RECOMPUTE_KEYS
+        ):
+            return all(strategy.get(k) == item.get(k) for k in cls._REFINED_RECOMPUTE_KEYS)
+        return True
+
+    @staticmethod
+    def _has_scalar_recompute_layers(strategy: dict[str, Any], item: dict[str, Any]) -> bool:
+        """Guards `recompute_num_layers` comparisons in homogeneous heuristics against None/list."""
+        if not (strategy.get("use_recompute") and item.get("use_recompute")):
+            return True
+        s_layers = strategy.get("recompute_num_layers")
+        i_layers = item.get("recompute_num_layers")
+        return (
+            isinstance(s_layers, int)
+            and not isinstance(s_layers, bool)
+            and isinstance(i_layers, int)
+            and not isinstance(i_layers, bool)
+        )
+
+    def _build_compatible_history(
+        self, strategy: dict[str, Any], history: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Filters history to identical hetero topology and normalizes `max_mem` / `performance`."""
+        from flagscale.runner.auto_tuner.search.searcher import BUILT_IN_STRATEGY_DIMS
+
+        if not self._REQUIRED_HOMOGENEOUS_KEYS.issubset(strategy.keys()):
+            return []
+
+        compatible = []
+        for item in history:
+            if not self._same_hetero_topology(strategy, item):
+                continue
+            if not self._REQUIRED_HOMOGENEOUS_KEYS.issubset(item.keys()):
+                continue
+            if any(dim in BUILT_IN_STRATEGY_DIMS and dim not in strategy for dim in item):
+                continue
+            if not self._has_compatible_refined_recompute(strategy, item):
+                continue
+            if not self._has_scalar_recompute_layers(strategy, item):
+                continue
+
+            normalized = dict(item)
+            if self._is_oom_record(normalized):
+                normalized["max_mem"] = "OOM"
+                normalized["performance"] = None
+            elif normalized.get("max_mem") is None:
+                per_dev = normalized.get("max_mem_per_device")
+                if isinstance(per_dev, dict):
+                    numeric = [
+                        v
+                        for v in per_dev.values()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    ]
+                    normalized["max_mem"] = max(numeric) if numeric else None
+                else:
+                    normalized["max_mem"] = per_dev
+            normalized.setdefault("performance", None)
+            compatible.append(normalized)
+        return compatible
+
     def _check_hetero_history_oom(
         self, strategy: dict[str, Any], history: list[dict[str, Any]]
     ) -> bool:
@@ -221,11 +343,24 @@ class HeteroPruner(Pruner):
 
         for item in history:
             # Only look at failed items
-            if item.get("max_mem_per_device") == "OOM" or item.get("max_mem") == "OOM":
-                # Check for identical hardware and batch configuration
+            if self._is_oom_record(item):
+                # Check for identical hardware, layer split, and batch configuration,
+                # and ensure the candidate does not enable memory-saving features
+                # (distributed optimizer / sequence parallel) that were off in the OOM task.
                 if (
-                    item.get("hetero_process_meshes") == current_meshes
+                    self._same_hetero_topology(strategy, item)
                     and item.get("micro_batch_size") == current_mbs
+                    and not (
+                        strategy.get("use_distributed_optimizer")
+                        and not item.get("use_distributed_optimizer")
+                    )
+                    and not (
+                        strategy.get("sequence_parallel") and not item.get("sequence_parallel")
+                    )
+                    and self._has_compatible_refined_recompute(strategy, item)
+                    and self._has_scalar_recompute_layers(strategy, item)
+                    and "use_recompute" in strategy
+                    and "use_recompute" in item
                 ):
                     # Check if the failed item had less or equal recompute usage.
                     # If a strategy with MORE recompute OOM'd, the current one (with less) will definitely OOM.
@@ -241,6 +376,8 @@ class HeteroPruner(Pruner):
         Hetero-aware Sequence Parallel pruning heuristic.
         Replaces the standard homogeneous SP prune which assumes uniform TP.
         """
+        from flagscale.runner.auto_tuner.search.searcher import BUILT_IN_STRATEGY_DIMS
+
         sp = strategy.get("sequence_parallel", False)
         meshes = strategy.get("hetero_process_meshes", [])
 
@@ -249,15 +386,25 @@ class HeteroPruner(Pruner):
         if meshes and all(m[0] == 1 for m in meshes):
             return False
 
+        safe_history = [
+            item
+            for item in history
+            if self._same_hetero_topology(strategy, item)
+            and self._has_compatible_refined_recompute(strategy, item)
+            and not any(
+                dim in BUILT_IN_STRATEGY_DIMS and dim != "sequence_parallel" and dim not in strategy
+                for dim in item
+            )
+        ]
         # Search history for the same configuration but with different SP setting
-        retrieval = beside(["sequence_parallel"], strategy, history)
+        retrieval = beside(["sequence_parallel"], strategy, safe_history)
         if not retrieval:
             return False
 
         for item in retrieval:
             # Heuristic: If SP=True (memory saving) failed OOM, then SP=False (higher memory) will fail.
             if item.get("sequence_parallel") and not sp:
-                if item.get("max_mem") == "OOM" or item.get("max_mem_per_device") == "OOM":
+                if self._is_oom_record(item):
                     strategy["prune_reason"] = (
                         "Pruned by SP history: SP=True OOM'd, implying SP=False will OOM."
                     )

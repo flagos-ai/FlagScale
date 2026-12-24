@@ -92,6 +92,10 @@ class HeteroRecorder(Recorder):
 
         # Update Strategy
         strategy["max_mem_per_device"] = max_mem
+        numeric_mems = [
+            v for v in max_mem.values() if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        strategy["max_mem"] = max(numeric_mems) if numeric_mems else None
         strategy["performance"] = performance
 
         # Handle Errors
@@ -99,6 +103,7 @@ class HeteroRecorder(Recorder):
             # OOM Special Handling
             if "OOM" in errors:
                 strategy["performance"] = None
+                strategy["max_mem"] = "OOM"
                 # Mark all devices as OOM for safety if generic OOM detected
                 strategy["max_mem_per_device"] = {
                     dtype: "OOM" for dtype in strategy.get("hetero_device_types", ["unknown"])
