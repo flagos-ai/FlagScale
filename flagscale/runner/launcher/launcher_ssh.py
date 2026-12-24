@@ -625,6 +625,10 @@ class SshLauncher(LauncherBase):
                 run_local_command(f"bash {host_stop_script_file}")
 
     def stop(self):
+        if self.task_type == "train":
+            prepare_stop = getattr(self.backend, "prepare_stop", None)
+            if prepare_stop is not None:
+                prepare_stop()
         if self.resources is None or self.task_type == "serve":
             self._stop_each("localhost", 0)
             return
