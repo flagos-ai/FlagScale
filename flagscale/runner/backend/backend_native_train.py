@@ -175,9 +175,11 @@ class NativeTrainBackend(BackendBase):
             f.write("#!/bin/bash\n\n")
             for line in stop_shell_lines(host_pid_file, self.config.experiment.runner):
                 f.write(f"{line}\n")
-            for line in self.heartbeat_config.stop_shell_lines(node_rank):
-                f.write(f"{line}\n")
+            # Only a successful worker stop may close diagnostic streams.
+            # Keep the heartbeat monitor alive while Trace publishes its final state.
             for line in self.trace_config.stop_shell_lines(node_rank):
+                f.write(f"{line}\n")
+            for line in self.heartbeat_config.stop_shell_lines(node_rank):
                 f.write(f"{line}\n")
             f.write(f"{after_stop}\n")
             f.flush()

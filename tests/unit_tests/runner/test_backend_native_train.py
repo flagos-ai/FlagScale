@@ -319,6 +319,30 @@ def test_generate_stop_script(mock_config, mock_get_args_native, mock_update_con
             assert "echo 'Stopping'" in content  # after_stop command
 
 
+@pytest.mark.parametrize("stop_rc", [0, 7])
+def test_native_stop_finalizes_diagnostics_only_after_success(
+    tmp_path, mock_config, mock_get_args_native, mock_update_config_train, monkeypatch, stop_rc
+):
+    import subprocess
+    from types import SimpleNamespace
+
+    from flagscale.runner import training_process
+
+    worker = tmp_path / "fake worker.py"
+    worker.write_text(f"print('worker')\nraise SystemExit({stop_rc})\n")
+    monkeypatch.setattr(training_process, "_SCRIPT_PATH", str(worker))
+    mock_config.train.system.logging.scripts_dir = str(tmp_path)
+    mock_config.train.system.logging.pids_dir = str(tmp_path)
+    backend = NativeTrainBackend(mock_config)
+    backend.trace_config = SimpleNamespace(stop_shell_lines=lambda rank: ["echo trace"])
+    backend.heartbeat_config = SimpleNamespace(stop_shell_lines=lambda rank: ["echo heartbeat"])
+    script = backend.generate_stop_script("localhost", 0)
+    result = subprocess.run(["bash", script], text=True, capture_output=True, timeout=5)
+    assert result.returncode == stop_rc
+    expected = ["worker"] if stop_rc else ["worker", "trace", "heartbeat", "Stopping"]
+    assert result.stdout.splitlines() == expected
+
+
 def test_generate_stop_script_no_after_stop(
     mock_config, mock_get_args_native, mock_update_config_train
 ):
