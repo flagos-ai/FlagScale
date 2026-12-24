@@ -79,6 +79,7 @@ class VQATaskBatch(Batch):
     text: torch.Tensor
     # (n, seq_len)
     target: torch.Tensor
+    seq_lengths: torch.Tensor | None = None
 
 
 class InternalWarning(Warning): ...
@@ -740,7 +741,10 @@ class TaskEncoder(
             MAX_IMG_THRESHOLD = image_thw_grids.prod(axis=-1).sum() // 4
             FIRST_MAX_PADDING_FLAG = True
 
-        if not self.args.enable_variable_seq_lengths:
+        pack_vl = getattr(self.args, "vl_padding_free", False)
+        if pack_vl:
+            max_seq_len = min(max(len(s.text) for s in samples), self.seq_len)
+        elif not self.args.enable_variable_seq_lengths:
             max_seq_len = self.seq_len
         else:
             # NOTE: this is a hack to get the max padding length for the first batch to avoid OOM because of cached memory in torch
@@ -786,6 +790,11 @@ class TaskEncoder(
             video_input_mask=torch.from_numpy(video_input_masks),
             text=torch.from_numpy(text_mat),
             target=torch.from_numpy(target_mat),
+            seq_lengths=(
+                torch.tensor([min(len(s.text), self.seq_len) for s in samples], dtype=torch.long)
+                if pack_vl
+                else None
+            ),
         )
 
         return batch
@@ -793,6 +802,8 @@ class TaskEncoder(
     def encode_batch(self, batch: VQATaskBatch) -> dict:
         raw = dataclasses.asdict(batch)
         del raw["__subflavors__"]
+        if raw["seq_lengths"] is None:
+            del raw["seq_lengths"]
         return raw
 
 

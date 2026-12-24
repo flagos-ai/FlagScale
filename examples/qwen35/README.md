@@ -419,6 +419,25 @@ PY
 
 稳定窗口内不保存 checkpoint（`save_interval: 1000`），第 15 步结束后仍会保存最终训练状态。比较结果见 [8 卡吞吐报告](throughput_report.md)。日志吞吐仍是框架语言模型计算量估算除以实际耗时，并非硬件计数器读数；固定长度消除了动态长度造成的口径不一致，但该指标不包含视觉编码器完整 FLOPs，也不等同于有效非 padding token 吞吐。
 
+## 图文 SFT 的批内去填充
+
+在 Qwen3.5 的 Energon 图文训练中，设置 `model.vl_padding_free: true`（命令行 `--vl-padding-free`）可以将一个 microbatch 内的多条样本按原顺序压成一条 THD 序列。此选项默认关闭。以下字段覆盖原有训练配置，其他字段保持原值。
+
+```yaml
+system:
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  tp_comm_overlap: false
+  sequence_parallel: true
+model:
+  vl_padding_free: true
+  micro_batch_size: 2
+```
+
+继续使用原有 WebDataset、分片顺序及消息监督规则。每条样本先独立计算三维 mRoPE 位置，图像和视频特征按样本顺序写入。语言模型使用与纯文本 SFT 相同的 THD 边界，保留原有的下一 token 标签。开启序列并行时，包尾最多补齐 `TP - 1` 个无监督位置。
+
+`micro_batch_size` 和 `global_batch_size` 仍按原始样本数计。`seq_length` 是单条样本上限，一个包的长度可能达到 `micro_batch_size × seq_length`。请按最长组合预留显存。无需启用纯文本的 `sft_online_packing` 或重建数据。当前支持 PP=1、CP=1、关闭 TP 通信重叠和确定性模式的配置。对比吞吐时，保持样本顺序、全局 batch 和训练步数一致，按样本数或非填充 token 数统计。
+
 ## 纯文本 SFT 的消息级监督
 
 已有的纯文本 SFT 配置可以在 `train.data` 下设置 `sft_message_loss_mask: true`，对应命令行参数 `--sft-message-loss-mask`。该开关默认关闭，需要与 `sft: true` 一起使用。选择 `HFTokenizerFS` 时将 `tokenizer_path` 指向原始 HF checkpoint，选择 `SFTTokenizer` 时使用 `tokenizer_model`。开启后使用该 checkpoint 的 Qwen ChatML 模板。

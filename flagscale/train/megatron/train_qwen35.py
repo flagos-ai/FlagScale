@@ -30,7 +30,7 @@ from megatron.core import parallel_state
 from megatron.training.checkpointing import get_checkpoint_name
 from megatron.training.datasets.sft_dataset import packed_position_ids
 from megatron.core.enums import ModelType
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.training.datasets.qwenvl_packing import pack_vl_batch, packed_params
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
 
@@ -164,7 +164,12 @@ def model_provider(
         vision_model_spec = None
         vision_projector_spec = None
 
-    if args.enable_variable_seq_lengths:
+    if args.vl_padding_free:
+        if not enable_vision or args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
+            raise ValueError("VL padding-free training requires vision, CP=1 and PP=1")
+        if args.tp_comm_overlap or args.deterministic_mode:
+            raise ValueError("VL padding-free training requires TP overlap and deterministic mode off")
+    if args.enable_variable_seq_lengths or args.vl_padding_free:
         config.variable_seq_lengths = True
 
     # MTP (Multi-Token Prediction) spec
@@ -324,6 +329,17 @@ def get_batch(
     )
     cur_platform.range_pop()
 
+    packed_seq_params = None
+    if args.vl_padding_free:
+        lengths = broadcast_data(["seq_lengths"], data, torch.long)["seq_lengths"]
+        alignment = args.tensor_model_parallel_size if args.sequence_parallel else 1
+        (tokens, labels, loss_mask, position_ids, image_input_mask, video_input_mask,
+         boundaries, packed_seq_params) = pack_vl_batch(
+            tokens, labels, loss_mask, position_ids, image_input_mask, video_input_mask,
+            lengths, tokenizer.pad_token_id, alignment, IGNORE_IDX,
+        )
+        update_seqlen_stats_from_cu_seqlens(boundaries)
+
     return (
         tokens,
         labels,
@@ -336,6 +352,7 @@ def get_batch(
         video_thw_grids,
         image_input_mask,
         video_input_mask,
+        packed_seq_params,
     )
 
 
@@ -413,6 +430,7 @@ def forward_step(data_iterator, model: Qwen35Model):
             video_thw_grids,
             image_input_mask,
             video_input_mask,
+            packed_seq_params,
         ) = get_batch(data_iterator, model=unwrap_model(model))
     timers('batch-generator').stop()
 
@@ -431,6 +449,7 @@ def forward_step(data_iterator, model: Qwen35Model):
                 video_start_index=image_input_mask.sum().cpu().item(),
                 image_input_mask=image_input_mask,
                 video_input_mask=video_input_mask,
+                packed_seq_params=packed_seq_params,
                 attention_mask=attention_mask,
                 labels=labels,
                 loss_mask=loss_mask,
@@ -501,14 +520,8 @@ def get_batch_text(data_iterator, vp_stage: Optional[int] = None):
         # every stage. For an unpartitioned packed sequence, each example starts at 0.
         if position_ids is None and get_args().context_parallel_size == 1:
             position_ids = packed_position_ids(cu_seqlens_for_params).unsqueeze(0)
-        packed_seq_params = PackedSeqParams(
-            qkv_format="thd",
-            cu_seqlens_q=cu_seqlens_for_params,
-            cu_seqlens_kv=cu_seqlens_for_params,
-            cu_seqlens_q_padded=cu_seqlens_padded,
-            cu_seqlens_kv_padded=cu_seqlens_padded,
-            max_seqlen_q=int(max_seqlen.item()),
-            max_seqlen_kv=int(max_seqlen.item()),
+        packed_seq_params = packed_params(
+            cu_seqlens, cu_seqlens_padded, int(max_seqlen.item()),
             local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
             cp_group=hybrid_cp_group,
         )
@@ -693,6 +706,8 @@ def add_qwen35_extra_args(parser):
     group.add_argument("--temporal-patch-size", type=int, default=2)
     group.add_argument("--patch-size", type=int, default=16)
     group.add_argument("--max-padding-length", type=int, default=2048)
+    group.add_argument("--vl-padding-free", action="store_true",
+                       help="Pack the current Energon microbatch into a single THD sequence.")
     group.add_argument("--enable-variable-seq-lengths", action="store_true", default=False)
     group.add_argument("--vision-root", type=str, default=None)
     group.add_argument("--max-samples-per-sequence", type=int, default=2**31 - 1)
