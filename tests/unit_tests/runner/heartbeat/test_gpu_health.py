@@ -150,3 +150,29 @@ def test_hygon_new_corrected_error_warns_and_uncorrected_error_fails():
     assert unhealthy_gpu["issues"] == [
         {"severity": "unhealthy", "reason": "ras_uncorrected_ecc_present"}
     ]
+
+
+def test_missing_ecc_does_not_create_or_reset_either_baseline():
+    def nvidia(count, baseline):
+        value = "[N/A]" if count is None else str(count)
+        return parse_nvidia_smi_csv(_row(corrected=value), baseline)[0]
+
+    def hygon(count, baseline):
+        return parse_hygon_smi(
+            _hygon_inventory(),
+            "{}" if count is None else _hygon_ras(corrected=count),
+            "HCU[0] : Healthy",
+            baseline,
+        )[0]
+
+    for sample in (nvidia, hygon):
+        for start in (7, 0):
+            baseline = {}
+            assert sample(None, baseline)["volatile_corrected_ecc_delta"] is None
+            assert baseline == {}
+            assert sample(start, baseline)["status"] == "healthy"
+            assert sample(None, baseline)["volatile_corrected_ecc"] is None
+            assert sample(start, baseline)["volatile_corrected_ecc_delta"] == 0
+            increased = sample(start + 1, baseline)
+            assert increased["volatile_corrected_ecc_delta"] == 1
+            assert increased["status"] == "warning"

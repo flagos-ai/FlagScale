@@ -106,6 +106,14 @@ def _recovery_required(value: str) -> bool:
     return value.strip().lower() not in _MISSING_VALUES | {"none"}
 
 
+def _corrected_delta(baseline, uuid, count):
+    # A missing counter is not evidence of a zero counter. Keep a valid baseline
+    # across a temporary sampling failure, including when that baseline is zero.
+    if count is None:
+        return None
+    return max(0, count - baseline.setdefault(uuid, count))
+
+
 def parse_nvidia_smi_csv(
     output: str, corrected_ecc_baseline: dict[str, int] | None = None
 ) -> list[dict[str, Any]]:
@@ -124,10 +132,7 @@ def parse_nvidia_smi_csv(
         uuid = row["uuid"]
         corrected_ecc = _integer(row["ecc.errors.corrected.volatile.total"])
         uncorrected_ecc = _integer(row["ecc.errors.uncorrected.volatile.total"])
-        previous_corrected = baseline.setdefault(uuid, corrected_ecc or 0)
-        corrected_delta = (
-            max(0, corrected_ecc - previous_corrected) if corrected_ecc is not None else None
-        )
+        corrected_delta = _corrected_delta(baseline, uuid, corrected_ecc)
 
         issues: list[dict[str, str]] = []
         if uncorrected_ecc is not None and uncorrected_ecc > 0:
@@ -228,23 +233,20 @@ def parse_hygon_smi(
         uuid = str(fields.get("Unique ID") or card_name)
         pci_bus_id = str(fields.get("PCI Bus") or "").split(" -->", maxsplit=1)[0]
 
-        corrected_ecc = 0
-        uncorrected_ecc = 0
-        card_ras = ras.get(card_name, {})
-        if isinstance(card_ras, dict):
-            for value in card_ras.values():
-                match = _HYGON_RAS_COUNTS_PATTERN.search(str(value))
-                if match:
-                    uncorrected_ecc += int(match.group(1))
-                    corrected_ecc += int(match.group(2))
-
-        previous_corrected = baseline.setdefault(uuid, corrected_ecc)
-        corrected_delta = max(0, corrected_ecc - previous_corrected)
+        card_ras = ras.get(card_name)
+        counts = [
+            (int(match.group(1)), int(match.group(2)))
+            for value in (card_ras.values() if isinstance(card_ras, dict) else ())
+            if (match := _HYGON_RAS_COUNTS_PATTERN.search(str(value)))
+        ]
+        uncorrected_ecc = sum(ue for ue, _ in counts) if counts else None
+        corrected_ecc = sum(ce for _, ce in counts) if counts else None
+        corrected_delta = _corrected_delta(baseline, uuid, corrected_ecc)
         health_status = health_by_index.get(index)
         issues: list[dict[str, str]] = []
-        if uncorrected_ecc > 0:
+        if uncorrected_ecc is not None and uncorrected_ecc > 0:
             issues.append({"severity": "unhealthy", "reason": "ras_uncorrected_ecc_present"})
-        if corrected_delta > 0:
+        if corrected_delta is not None and corrected_delta > 0:
             issues.append({"severity": "warning", "reason": "new_ras_corrected_ecc"})
         if health_status is None:
             issues.append({"severity": "warning", "reason": "hygon_healthcheck_not_reported"})
@@ -283,7 +285,8 @@ def parse_hygon_smi(
                 "volatile_uncorrected_ecc": uncorrected_ecc,
                 "memory_ecc_status": fields.get("Vram memory ECC status"),
                 "vendor_health_status": health_status,
-                "unavailable_metrics": ["utilization_percent", "power_draw_w", "power_limit_w"],
+                "unavailable_metrics": ["utilization_percent", "power_draw_w", "power_limit_w"]
+                + ([] if counts else ["volatile_corrected_ecc", "volatile_uncorrected_ecc"]),
             }
         )
     return gpus
