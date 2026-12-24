@@ -16,6 +16,7 @@ import copy
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -143,9 +144,6 @@ class TrainAutoTuner(AutoTunerBase):
         # History strategy
         self.history = self.recorder.read()
 
-        # resume searcher idx
-        self.searcher.algo.idx = max(0, int(self.find_search_num_value(log_path)) - 1)
-
         # Each task has its own runner
         self.runner = None
 
@@ -164,17 +162,38 @@ class TrainAutoTuner(AutoTunerBase):
         # The start time of tuner, used to control the tuner when stop
         self.start_time = time.time()
 
-        # The history pruned count
-        self.pruner.pruned_count = int(self.find_pruned_num_value(log_path))
+        # Resume search cursor, task id, and pruned count from tuner.log / history.csv
+        search_num = int(self.find_search_num_value(log_path))
+        pruned_num = int(self.find_pruned_num_value(log_path))
 
-        # Task id
-        self.idx = self.searcher.algo.idx - self.pruner.pruned_count
+        if search_num > 0:
+            self.pruner.pruned_count = max(0, min(pruned_num, search_num - 1))
+            last_task_idx = max(0, search_num - self.pruner.pruned_count)
+            recorded_idxs = set()
+            for item in self.history:
+                raw_idx = item.get("idx")
+                if isinstance(raw_idx, (int, float)) and not isinstance(raw_idx, bool):
+                    if math.isfinite(raw_idx):
+                        recorded_idxs.add(int(raw_idx))
+            last_task_recorded = last_task_idx > 0 and last_task_idx in recorded_idxs
 
-        # clear breakpoint task log
-        if self.searcher.algo.idx >= 0:
-            breakpoint_task_path = os.path.join(dir_path, "task_" + str(self.idx + 1))
-            self.clear_log(breakpoint_task_path)
-            self.searcher.algo.idx = self.idx - 1
+            if last_task_recorded:
+                # Last logged task already finished and was persisted to history.csv;
+                # advance to the next strategy without deleting the completed task folder.
+                self.searcher.algo.idx = min(search_num, len(self.searcher.strategies))
+                self.idx = last_task_idx
+            else:
+                # Interrupted mid-task before history.csv was updated; clear the incomplete
+                # task folder and replay the interrupted strategy at index `search_num - 1`.
+                self.searcher.algo.idx = min(search_num - 1, len(self.searcher.strategies))
+                self.idx = max(0, last_task_idx - 1)
+                if last_task_idx > 0:
+                    breakpoint_task_path = os.path.join(dir_path, "task_" + str(last_task_idx))
+                    self.clear_log(breakpoint_task_path)
+        else:
+            self.pruner.pruned_count = 0
+            self.searcher.algo.idx = 0
+            self.idx = 0
 
         # Checkout search mode on the platform
         self.has_checkout = False
@@ -196,18 +215,18 @@ class TrainAutoTuner(AutoTunerBase):
     def find_pruned_num_value(self, file_path):
         try:
             with open(file_path, "r", encoding="utf-8") as file:
-                matches = re.findall(r"Pruned (.*?) strategy", file.read())
+                matches = re.findall(r"Pruned (\d+) strategy", file.read())
                 return matches[-1] if matches else "0"
-        except (OSError, FileNotFoundError, IndexError):
+        except (OSError, IndexError):
             return "0"
 
-    # get serarch num from log
+    # get search num from log
     def find_search_num_value(self, file_path):
         try:
             with open(file_path, "r", encoding="utf-8") as file:
-                matches = re.findall(r"Searching (.*?) /", file.read())
+                matches = re.findall(r"Searching (\d+) /", file.read())
                 return matches[-1] if matches else "0"
-        except (OSError, FileNotFoundError, IndexError):
+        except (OSError, IndexError):
             return "0"
 
     def tune(self):

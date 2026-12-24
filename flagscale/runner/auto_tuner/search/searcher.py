@@ -634,6 +634,9 @@ class ServeSearcher(Searcher):
             ]
 
     def _create_space_aware_nodes(self, space, cards, engine):
+        if not self._nodes_aware_dims[engine]:
+            return space, []
+
         if cards == 1:
             for k in self._nodes_aware_dims[engine]:
                 space[k] = [1]
@@ -686,7 +689,7 @@ class ServeSearcher(Searcher):
 
     def _create_default_space(self, cards, engine):
         space = dict.fromkeys(self._nodes_aware_dims[engine], "auto")
-        space.update(_DEFAULT_SERVE_TUNE_SPACE[engine])
+        space.update(copy.deepcopy(_DEFAULT_SERVE_TUNE_SPACE[engine]))
         return self._create_space_aware_nodes(space, cards, engine)
 
     def _create_space(self, space, cards, engine):
@@ -699,7 +702,7 @@ class ServeSearcher(Searcher):
         for key, value in space.items():
             if value == "auto":
                 if key in _DEFAULT_SERVE_TUNE_SPACE[engine].keys():
-                    space[key] = _DEFAULT_SERVE_TUNE_SPACE[engine][key]
+                    space[key] = copy.deepcopy(_DEFAULT_SERVE_TUNE_SPACE[engine][key])
             else:
                 assert type(OmegaConf.to_object(value)) in [
                     tuple,
@@ -713,8 +716,13 @@ class ServeSearcher(Searcher):
         """
         space_all = {}
         cards = config.experiment.auto_tuner.cards
+        if (
+            "space" not in config.experiment.auto_tuner
+            or config.experiment.auto_tuner.space is None
+        ):
+            config.experiment.auto_tuner.space = {}
         for engine in self.engines:
-            space = getattr(config.experiment.auto_tuner, "space", {}).get(engine, {})
+            space = config.experiment.auto_tuner.space.get(engine) or {}
             if len(space) != 0:
                 self._nodes_aware_dims[engine] = [
                     item for item in space if item in self._nodes_aware_dims[engine]
@@ -722,7 +730,7 @@ class ServeSearcher(Searcher):
             space, nodes_aware_strategies = self._create_space(space, cards, engine)
             self._nodes_aware_strategies[engine] = nodes_aware_strategies
 
-            setattr(config.experiment.auto_tuner.space, engine, space)
+            config.experiment.auto_tuner.space[engine] = space
             space_all[engine] = space
         if "algo" not in self.config.experiment.auto_tuner:
             self.config.experiment.auto_tuner.algo = {"name": "grid", "priority": None}
@@ -749,19 +757,20 @@ class ServeSearcher(Searcher):
                 cartesian_product_values = [
                     tuple(tuple(a) + b) for a, b in cartesian_product_values
                 ]
+                ordered_keys = [*self._nodes_aware_dims[engine], *node_unaware_tune_space.keys()]
             else:
                 # TODO: llama.cpp support multi-instance
                 cartesian_product_values = list(cartesian_product_unaware_values)
+                ordered_keys = list(node_unaware_tune_space.keys())
 
             strategies = [
-                dict(zip(self.space[engine].keys(), combination))
-                for combination in cartesian_product_values
+                dict(zip(ordered_keys, combination)) for combination in cartesian_product_values
             ]
             for i in strategies:
                 i["engine"] = engine
             strategies_all.extend(strategies)
 
         self.logger.info("================== grid search space: ================== \n")
-        self.logger.info(strategies)
+        self.logger.info(strategies_all)
 
         return strategies_all
