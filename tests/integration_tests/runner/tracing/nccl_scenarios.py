@@ -69,6 +69,49 @@ def run(scenario: str) -> None:
             time.sleep(30.0)
         return
 
+    if scenario == "api_mismatch":
+        if rank == 0:
+            dist.all_reduce(tensor)
+        else:
+            dist.broadcast(tensor, src=0)
+        return
+
+    if scenario == "parameter_mismatch":
+        mismatched = torch.ones(4 if rank == 0 else 8, device=f"cuda:{local_rank}")
+        dist.all_reduce(mismatched)
+        return
+
+    if scenario == "p2p_missing":
+        # Complete one matched pair first so ProcessGroupNCCL has initialized its
+        # lazily-created two-rank P2P communicator on both workers.
+        if rank == 0:
+            dist.send(tensor, dst=1)
+        else:
+            dist.recv(tensor, src=0)
+        if rank == 0:
+            dist.send(tensor, dst=1)
+        else:
+            time.sleep(30.0)
+        return
+
+    if scenario == "p2p_multi_target":
+        if rank == 0:
+            operations = [
+                dist.P2POp(dist.isend, tensor, 1),
+                dist.P2POp(dist.isend, tensor, 2),
+            ]
+        else:
+            tensor.zero_()
+            operations = [dist.P2POp(dist.irecv, tensor, 0)]
+        for request in dist.batch_isend_irecv(operations):
+            request.wait()
+        expected = torch.full_like(tensor, float(dist.get_world_size()))
+        if rank != 0 and not torch.equal(tensor, expected):
+            raise AssertionError(f"unexpected P2P result on rank {rank}: {tensor}")
+        dist.barrier()
+        dist.destroy_process_group()
+        return
+
     raise ValueError(f"unknown scenario: {scenario}")
 
 
@@ -77,7 +120,15 @@ def main() -> int:
     parser.add_argument(
         "--scenario",
         required=True,
-        choices=("sanity", "subprocess", "not_enter"),
+        choices=(
+            "sanity",
+            "subprocess",
+            "not_enter",
+            "api_mismatch",
+            "parameter_mismatch",
+            "p2p_missing",
+            "p2p_multi_target",
+        ),
     )
     gpu_heartbeat.initialize_from_env()
     run(parser.parse_args().scenario)

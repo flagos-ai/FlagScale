@@ -134,3 +134,22 @@ def test_checkpoint_end_without_start_does_not_write_transition(tmp_path):
 
     records = [json.loads(line) for line in runtime.path.read_text().splitlines()]
     assert not any(record["event"] == "checkpoint_end" for record in records)
+
+
+def test_bounded_heartbeat_publishes_live_without_duplicate_liveness(tmp_path, monkeypatch):
+    from flagscale.runner.heartbeat.monitor import JsonlTailer
+
+    monkeypatch.setenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR", "/unused")
+    runtime = _runtime(tmp_path)
+    tailer = JsonlTailer(tmp_path)
+    with runtime.path.open("a") as stream:
+        for _ in range(125):
+            runtime._write_record(stream, "heartbeat")
+            assert len(tailer.poll()) == 1
+            assert not tailer.poll()
+        runtime._next_summary = 0
+        runtime._write_record(stream, "heartbeat")
+        assert len(tailer.poll()) == 1
+        runtime._write_record(stream, "process_end")
+        assert [e["event"] for e in tailer.poll()] == ["process_end"]
+    assert len(runtime.path.read_text().splitlines()) == 3

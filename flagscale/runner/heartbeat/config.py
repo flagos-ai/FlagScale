@@ -126,7 +126,14 @@ class HeartbeatLaunchConfig:
             )
         return exit_actions
 
-    def shell_setup_lines(self, node_rank: int) -> list[str]:
+    def shell_setup_lines(
+        self,
+        node_rank: int,
+        *,
+        exit_recorders: int = 0,
+        planned_stop_file: str = "",
+        exit_timeout: float = 30.0,
+    ) -> list[str]:
         if not self.enabled:
             return []
 
@@ -200,6 +207,17 @@ class HeartbeatLaunchConfig:
                 "--nice",
                 str(self.monitor_nice),
             ]
+            if exit_recorders:
+                monitor_cmd.extend(
+                    [
+                        "--exit-recorders",
+                        str(exit_recorders),
+                        "--planned-stop-file",
+                        planned_stop_file,
+                        "--exit-timeout",
+                        str(exit_timeout),
+                    ]
+                )
             if self.hardware_health_enabled:
                 monitor_cmd.extend(
                     [
@@ -220,18 +238,18 @@ class HeartbeatLaunchConfig:
             )
         return lines
 
-    def stop_shell_lines(self, node_rank: int) -> list[str]:
+    def stop_shell_lines(self, node_rank: int, *, defer_monitor: bool = False) -> list[str]:
         if not self.enabled:
             return []
         lines: list[str] = []
-        if node_rank == 0:
+        if node_rank == 0 and not defer_monitor:
             lines.extend(
                 stop_process_shell_lines(
                     self.monitor_pid_file,
                     f"flagscale.runner.heartbeat.monitor --heartbeat-dir {self.heartbeat_dir}",
                 )
             )
-        else:
+        elif not defer_monitor:
             lines.extend(wait_for_file_removal_shell_lines(self.monitor_pid_file))
         if self.hardware_health_enabled:
             lines.extend(

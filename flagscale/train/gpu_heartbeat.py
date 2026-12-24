@@ -94,6 +94,12 @@ class GpuProgressHeartbeat:
         self.cuda_visible_devices = os.getenv("CUDA_VISIBLE_DEVICES", "")
         self.assigned_gpu = _assigned_gpu(self.cuda_visible_devices, self.local_rank)
         self.path = output_dir / f"rank_{rank}_pid_{self.pid}.heartbeat.jsonl"
+        self.compact = bool(
+            os.environ.get("FLAGSCALE_TRACE_WORKER_SOCKET_DIR")
+            or os.environ.get("FLAGSCALE_TRACE_COLLECTOR_SOCKET")
+        )
+        self.latest_path = self.path.with_suffix(".json")
+        self._next_summary = 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._progress_seq = 0
@@ -218,7 +224,18 @@ class GpuProgressHeartbeat:
         file_obj.flush()
 
     def _write_record(self, file_obj, event: str) -> None:
-        self._write_payload(file_obj, self._base_record(event))
+        record = self._base_record(event)
+        if self.compact and event == "heartbeat":
+            # The writer is the only owner of this PID-specific path.
+            tmp = self.latest_path.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8") as latest:
+                self._write_payload(latest, record)
+            os.replace(tmp, self.latest_path)
+            now = time.monotonic()
+            if now < self._next_summary:
+                return
+            self._next_summary = now + 60
+        self._write_payload(file_obj, record)
 
     def _publish_transition(self, event: str) -> bool:
         """Wait briefly until the publisher has flushed a lifecycle event."""

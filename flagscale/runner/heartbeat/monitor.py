@@ -36,6 +36,7 @@ class JsonlTailer:
         self.heartbeat_dir = heartbeat_dir
         self._offsets: dict[Path, int] = {}
         self._remainders: dict[Path, str] = {}
+        self._observed = {}
 
     def poll(self) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -67,7 +68,25 @@ class JsonlTailer:
                     continue
                 if isinstance(event, dict):
                     events.append(event)
-        return events
+        # Lifecycle transitions and minute summaries use the journal. A newer
+        # atomic snapshot delivers every live sample without growing that file.
+        for path in self.heartbeat_dir.glob("rank_*_pid_*.heartbeat.json"):
+            try:
+                event = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(event, dict) and event.get("event") == "heartbeat":
+                events.append(event)
+        fresh = []
+        for event in events:
+            stamp = event.get("timestamp_mono_ns")
+            if type(stamp) is int:
+                key = (event.get("run_id"), event.get("hostname"), event.get("pid"))
+                if stamp <= self._observed.get(key, -1) and event.get("event") == "heartbeat":
+                    continue
+                self._observed[key] = max(stamp, self._observed.get(key, -1))
+            fresh.append(event)
+        return fresh
 
 
 @dataclass
@@ -442,6 +461,12 @@ def run_monitor(args: argparse.Namespace) -> int:
     )
     stopping = False
     failed_seen_s: float | None = None
+    episodes = {}
+    exit_recorders = getattr(args, "exit_recorders", 0)
+    stop_file = Path(args.planned_stop_file) if getattr(args, "planned_stop_file", None) else None
+    if exit_recorders and stop_file is not None:
+        from .final_status import finalize
+        from flagscale.runner.tracing.stop_evidence import stop_requested
 
     def request_stop(_signum, _frame) -> None:
         nonlocal stopping
@@ -455,12 +480,77 @@ def run_monitor(args: argparse.Namespace) -> int:
             now_s = time.monotonic()
             for event in tailer.poll():
                 analyzer.ingest(event, now_s)
+            # A recorder seal is published only after its job-owned workers exit.
+            planned_stop = bool(
+                exit_recorders
+                and stop_file is not None
+                and stop_requested(stop_file.parent, args.run_id)
+            )
+            # In worker mode the finalizer owns receipts. Do not probe
+            # individual paths on NFS until the launcher requests a stop.
+            markers = () if exit_recorders else heartbeat_dir.glob("node-*.heartbeat-exit.json")
+            for marker in markers:
+                try:
+                    seal = json.loads(marker.read_text())
+                except (OSError, ValueError):
+                    continue
+                if seal.get("run_id") == args.run_id:
+                    for rank, pid, host in seal.get("sources", []):
+                        state = analyzer.ranks.get(rank)
+                        if state and (state.start.get("pid"), state.start.get("hostname")) == (
+                            pid,
+                            host,
+                        ):
+                            state.ended = True
             now_unix_ns = time.time_ns()
             hardware_health, hardware_findings = hardware_reader.poll(now_unix_ns)
             findings = hardware_findings + analyzer.scan(now_s, now_unix_ns, hardware_health)
-            _append_findings(output, findings)
-            _write_status(status_file, analyzer.snapshot(now_s, now_unix_ns, hardware_health))
+            for finding in findings:
+                rank = finding.get("rank")
+                state = analyzer.ranks.get(rank)
+                if finding.get("timeout_type"):
+                    last = (state.heartbeat or state.start) if state else {}
+                    finding["last_heartbeat_unix_ns"] = (
+                        last.get("timestamp_unix_ns") if state and state.heartbeat else None
+                    )
+                    episodes[(rank, finding["timeout_type"])] = finding
+            recovered = []
+            for key, finding in list(episodes.items()):
+                rank, kind = key
+                state = analyzer.ranks.get(rank)
+                if state is None or state.ended:
+                    if state and state.ended:
+                        del episodes[key]
+                    continue
+                sample = state.progress if "gpu_progress" in kind else state.heartbeat
+                if sample and (rank, sample.get("pid"), kind) not in analyzer._reported:
+                    recovered.append(
+                        dict(
+                            run_id=args.run_id,
+                            rank=rank,
+                            timeout_type=kind,
+                            event="heartbeat_recovered",
+                            detected_at_unix_ns=now_unix_ns,
+                            first_detected_at_unix_ns=finding["detected_at_unix_ns"],
+                            sample_unix_ns=sample.get("timestamp_unix_ns"),
+                        )
+                    )
+                    del episodes[key]
+            if recovered:
+                with (report_file.parent / "recoveries.jsonl").open("a") as journal:
+                    for event in recovered:
+                        journal.write(json.dumps(event, separators=(",", ":")) + "\n")
+            if not planned_stop:
+                _append_findings(output, findings)
+            snapshot = analyzer.snapshot(now_s, now_unix_ns, hardware_health)
+            if exit_recorders:
+                snapshot["exit_recorders"] = exit_recorders
+            _write_status(status_file, snapshot)
 
+            if planned_stop:
+                # This is the only writer of status_file. No concurrent live
+                # update may overwrite the reconciled shutdown state.
+                return 0 if finalize(status_file, args.run_id, args.exit_timeout) else 2
             exit_code = _completion_exit_code(completion_file)
             if exit_code == 0:
                 break
@@ -475,6 +565,9 @@ def run_monitor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--heartbeat-dir", required=True)
+    parser.add_argument("--planned-stop-file")
+    parser.add_argument("--exit-recorders", type=int, default=0)
+    parser.add_argument("--exit-timeout", type=float, default=30.0)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--expected-world-size", type=int, default=0)
     parser.add_argument("--expected-node-count", type=int, default=0)

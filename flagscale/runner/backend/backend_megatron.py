@@ -186,7 +186,18 @@ class MegatronBackend(BackendBase):
             f.write("\n")
             f.write(f"export PYTHONPATH={pkg_dir}:{megatron_dir}:${{PYTHONPATH}}\n")
             f.write("\n")
-            for line in self.heartbeat_config.shell_setup_lines(node_rank):
+            exit_recorders = 0
+            if self.trace_config.retention_window_bytes:
+                exit_recorders = sum(self.trace_config.processes_per_node) or (
+                    (self.trace_config.expected_nodes or 1)
+                    * (self.trace_config.local_processes or 1)
+                )
+            for line in self.heartbeat_config.shell_setup_lines(
+                node_rank,
+                exit_recorders=exit_recorders,
+                exit_timeout=self.trace_config.shutdown_timeout_s,
+                planned_stop_file=os.path.join(self.trace_config.trace_dir, "stop.requested"),
+            ):
                 f.write(f"{line}\n")
             if self.heartbeat_config.enabled:
                 f.write("\n")
@@ -260,9 +271,11 @@ class MegatronBackend(BackendBase):
             after_stop = ""
         with open(host_stop_script_file, "w") as f:
             f.write("#!/bin/bash\n\n")
-            for line in self.heartbeat_config.stop_shell_lines(node_rank):
+            for line in self.heartbeat_config.stop_shell_lines(
+                node_rank, defer_monitor=bool(self.trace_config.retention_window_bytes)
+            ):
                 f.write(f"{line}\n")
-            for line in self.trace_config.stop_shell_lines(node_rank):
+            for line in self.trace_config.before_worker_stop_lines(node_rank):
                 f.write(f"{line}\n")
             f.write("if [ -f " + host_pid_file + " ]; then\n")
             f.write("    pid=$(cat " + host_pid_file + ")\n")
