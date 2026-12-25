@@ -129,6 +129,8 @@ docstring-code-format = true
 extend-exclude = ["examples/aquila/tokenizer*"]
 
 [tool.typos.default]
+# The activation logger emits this JSON key for tokens per expert.
+extend-ignore-re = ['"tpe":']
 extend-ignore-identifiers-re = [
     "HSA_FORCE_FINE_GRAIN_PCIE",
     "NVML.*",
