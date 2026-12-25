@@ -1,0 +1,119 @@
+# Supplemental workers for planned full Unit jobs. Extended dependencies are opt-in.
+version: 1
+pilots:
+  ppu:
+    devices: [ppu]
+    profiles: [pr, branch, nightly, requested]
+    base: [common, tools, vision, dcp, cuda_transport, transformers4, training, models, processor, image_transforms, kerv, swift, swift_json, runner, distributed, qwen3]
+    extended: [vla, media, jsonl]
+  ascend:
+    devices: [unit-910c]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, training, models, processor, image_transforms, kerv, swift]
+    extended: []
+  cuda:
+    devices: [a100]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, training, models, processor, image_transforms, kerv, swift]
+    extended: []
+  enflame:
+    devices: [s60]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, dcp, cuda_transport, training, models, processor, image_transforms, swift]
+    extended: []
+  hygon:
+    devices: [bw1000]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, training, models, kerv, swift]
+    extended: []
+  iluvatar:
+    devices: [iluvatar]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, training, models, processor, image_transforms, swift]
+    extended: []
+  kunlunxin:
+    devices: [p800]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, training, models, processor, image_transforms, swift]
+    extended: []
+  metax:
+    devices: [c550]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, cuda_transport, transformers4, training, models, swift]
+    extended: [vla]
+  musa:
+    devices: [s5000]
+    profiles: [pr, branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, transformers4, training, models, processor, kerv, swift]
+    extended: []
+suites:
+  tools:
+    paths: [unit/tools/data, unit/tools/weights]
+    requires: [torch, transformers, megatron.energon, PIL, numpy, webdataset, pyarrow, safetensors, sympy]
+  vision:
+    paths: [unit/tools/vision]
+    requires: [torch, transformers, megatron.core]
+  dcp:
+    paths: [unit/tools/dcp]
+    requires: [torch.distributed.checkpoint, safetensors]
+  cuda_transport:
+    paths: [unit/tools/cuda_transport]
+    requires: [torch, megatron.core]
+  transformers4:
+    paths: [unit/tools/transformers4]
+    requires: [torch, transformers, huggingface_hub, tokenizers]
+  common:
+    paths: [unit/common]
+    requires: [omegaconf, hydra, torch, psutil]
+  training:
+    paths: [unit/training/arguments, unit/training/checkpoint, unit/training/dataset, unit/training/schedule]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers]
+  swift:
+    paths: [unit/training/swift]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers]
+  swift_json:
+    paths: [unit/training/swift_json]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers, fsspec, pyarrow]
+  models:
+    paths: [unit/models/attention, unit/models/megatron, unit/models/multimodal]
+    requires: [torch, megatron.core, transformer_engine, megatron.energon]
+  kerv:
+    paths: [unit/models/kerv]
+    requires: [torch, megatron.core, transformer_engine, megatron.energon]
+  image_transforms:
+    paths: [unit/models/image_transforms]
+    requires: [torch, torchvision, PIL]
+  processor:
+    paths: [unit/models/processor]
+    requires: [torch, PIL, safetensors]
+  runner:
+    paths: [integration/runner]
+    requires: [linux, omegaconf]
+  distributed:
+    paths: [integration/platforms/ppu]
+    requires: [torch.distributed, megatron.core]
+    platforms: [ppu]
+    world_size: 2
+  qwen3:
+    paths: [functional/platforms/ppu]
+    requires: [torch.distributed, megatron.core]
+    platforms: [ppu]
+    world_size: 2
+  vla:
+    paths: [unit/models/vla, unit/models/diffusion]
+    requires: [draccus, diffusers, peft, register_feature, local_cache, pyarrow, s3fs, av, torchvision, pandas]
+    platforms: [ppu, metax]
+  media:
+    paths: [integration/media]
+    requires: [av, pyarrow, register_feature, PIL]
+  jsonl:
+    paths: [integration/jsonl]
+    requires: [local_cache]

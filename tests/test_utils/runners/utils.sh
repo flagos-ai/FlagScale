@@ -182,6 +182,31 @@ _gpu_fetch_musa() {
     mapfile -t mem_total < <(echo "$mem_output" | sed -E 's/^[0-9]+MiB\(([0-9]+)MiB\)/\1/')
 }
 
+# Both vendor CLIs list the whole host. For explicitly pinned jobs, match
+# physical IDs, including on hosts where another job owns device zero.
+_gpu_fetch_assigned() {
+    local rows
+    if [ "$PLATFORM" = metax ]; then
+        rows=$(set -o pipefail; mx-smi --show-memory | awk '
+            $1 ~ /^GPU#[0-9]+$/ { id=substr($1,5); total="" }
+            $1=="vram" && $2=="total" { total=$(NF-1) }
+            $1=="vram" && $2=="used" { print id, $(NF-1), total }
+        ') || return 1
+    else
+        rows=$(nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits) || return 1
+    fi
+    local index used total extra
+    local -a seen=()
+    while read -r index used total extra; do
+        [[ "$index" =~ ^[0-9]+$ && -z "$extra" ]] || return 1
+        [[ ",$assigned_ids," == *",$index,"* ]] || continue
+        [[ -z "${seen[$index]:-}" ]] || return 1
+        seen[$index]=1
+        mem_used+=("$used")
+        mem_total+=("$total")
+    done <<< "${rows//,/ }"
+}
+
 # Common polling loop; args: <gpu_count> <fetch_fn>
 _gpu_poll_loop() {
     local gpu_count=$1 fetch_fn=$2
@@ -213,14 +238,14 @@ _gpu_poll_loop() {
 }
 
 wait_for_gpu() {
-    local gpu_count fetch_fn
+    local gpu_count fetch_fn assigned_ids=""
     if [ "${PLATFORM:-}" = hygon ]; then
         local python_bin
         python_bin=$(runner_python_bin) || return 1
         gpu_count=$("$python_bin" -c 'import torch; print(torch.cuda.device_count())') || return 1
         fetch_fn=_gpu_fetch_hygon
     elif command -v nvidia-smi &>/dev/null; then
-        gpu_count=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l)
+        gpu_count=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l | tr -d " ")
         fetch_fn=_gpu_fetch_nvidia
     elif command -v mx-smi &>/dev/null; then
         gpu_count=$(mx-smi --show-hwinfo 2>/dev/null | awk '/Attached GPUs/{print $NF}')
@@ -239,6 +264,17 @@ wait_for_gpu() {
         return 1
     fi
     [ "$gpu_count" -eq 0 ] && return 0
+    # Use a subset only when both the vendor and CUDA masks agree.
+    case "${PLATFORM:-}:$fetch_fn" in
+        metax:_gpu_fetch_metax) assigned_ids=${MACA_VISIBLE_DEVICES:-} ;;
+        ppu:_gpu_fetch_nvidia) assigned_ids=${PPU_VISIBLE_DEVICES:-} ;;
+    esac
+    if [[ "$assigned_ids" =~ ^[0-9]+(,[0-9]+)*$ && "$assigned_ids" == "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        local -a selected_ids
+        IFS=, read -ra selected_ids <<< "$assigned_ids"
+        gpu_count=${#selected_ids[@]}
+        fetch_fn=_gpu_fetch_assigned
+    fi
     _gpu_poll_loop "$gpu_count" "$fetch_fn"
 }
 

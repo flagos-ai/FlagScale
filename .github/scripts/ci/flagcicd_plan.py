@@ -64,6 +64,9 @@ def functional_cases(root: Path, platform: str, config: dict, tasks) -> list[dic
 
 def config_identity(root: Path, platforms: list[str], cases=()) -> str:
     paths = {".flagcicd/project.yaml"}
+    for path in (".flagcicd/coverage_suites.yaml", ".flagcicd/coverage_scope.yaml"):
+        if (root / path).exists():
+            paths.add(path)
     for name in platforms:
         paths.update(
             (f".github/configs/{name}.yml", f"tests/test_utils/config/platforms/{name}.yaml")
@@ -97,6 +100,23 @@ def unit_spec(plan: dict, platform: str, device: str) -> dict:
         "ranks": s["unit_ranks"][device],
         "command_targets": s["unit_command_targets"][device],
         "deselect": s["unit_deselect"][device],
+    }
+
+
+def coverage_jobs(root, plan, platform, device, *, environment="base"):
+    """Only full jobs can add a separate worker. Never change the ordinary targets."""
+    from coverage_selection import select, selection
+
+    verify_plan(root, plan)
+    spec = unit_spec(plan, platform, device)
+    if spec["mode"] != "full":
+        return {}
+    groups = select(root, platform, device, spec["ranks"], plan["profile"], environment)
+    return {
+        kind: paths
+        if kind == "functional"
+        else selection(root, spec, kind, plan["profile"], environment)
+        for kind, paths in groups.items()
     }
 
 
@@ -372,6 +392,7 @@ def outputs(plan: dict, platform: str) -> dict[str, str]:
                 "plan_hash": plan["plan_hash"],
                 "source_sha": plan["source_sha"],
                 "mode": s["unit_mode"],
+                "profile": plan["profile"],
                 "targets": s["unit_targets"],
                 "specs": {d: unit_spec(plan, platform, d) for d in s["devices"]},
             },
