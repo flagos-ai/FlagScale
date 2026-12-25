@@ -15,11 +15,21 @@
 import collections
 import json
 import os
+import shlex
 import socket
 
 from omegaconf import DictConfig, OmegaConf
 
 from flagscale.runner.backend.backend_base import BackendBase
+from flagscale.runner.backend.serve_launch_utils import (
+    build_disagg_vllm_command,
+    format_envs_export_str,
+    format_ray_resources_arg,
+    format_remote_ssh_command,
+    format_shell_single_quoted_arg,
+    resolve_disagg_resource_type,
+    resolve_visible_devices_env,
+)
 from flagscale.runner.utils import (
     ResourceManager,
     flatten_dict_to_args,
@@ -292,7 +302,7 @@ class VllmBackend(BackendBase):
         if self.task_type == "inference":
             _update_config_inference(self.config)
             self.user_args = _get_args_vllm(self.config)
-            self.user_envs = self.config.experiment.get("envs", {})
+            self.user_envs = self.config.experiment.get("envs", None) or {}
             self.user_script = self.config.experiment.task.entrypoint
             self.resources = parse_hostfile(self.config.experiment.runner.get("hostfile", None))
         elif self.task_type == "serve" and self.launcher_type == "cloud":
@@ -316,7 +326,7 @@ class VllmBackend(BackendBase):
 
             _update_config_serve(self.config)
             self.user_args = _get_args_cloud(self.config)
-            self.user_envs = self.config.experiment.get("envs", {})
+            self.user_envs = self.config.experiment.get("envs", None) or {}
             entrypoint = self.config.experiment.task.get("entrypoint", None)
 
             inference_engine = "vllm"
@@ -346,7 +356,7 @@ class VllmBackend(BackendBase):
                 )
         elif self.task_type == "serve" and self.launcher_type == "ssh":
             _update_config_serve(self.config)
-            self.user_envs = self.config.experiment.get("envs", {})
+            self.user_envs = self.config.experiment.get("envs", None) or {}
             self.user_args = _get_args_sglang(self.config)
 
             hostfile_path = self.config.experiment.runner.get("hostfile", None)
@@ -473,7 +483,7 @@ class VllmBackend(BackendBase):
                 vllm_path = f"{pkg_dir}/vllm"
 
             deploy_config = config.experiment.get("runner", {}).get("deploy", {})
-            envs = config.experiment.get("envs", {})
+            envs = config.experiment.get("envs", None) or {}
 
             with open(host_run_script_file, "w") as f:
                 f.write("#!/bin/bash\n\n")
@@ -488,7 +498,7 @@ class VllmBackend(BackendBase):
                 f.write(f'    export PYTHONPATH="$PYTHONPATH:{vllm_path}:{pkg_dir}"\n')
                 f.write("fi\n")
                 f.write("\n")
-                envs_str = " && ".join(f"export {key}={value}" for key, value in envs.items())
+                envs_str = format_envs_export_str(envs)
                 f.write(f"{envs_str}\n")
 
                 if node_id:
@@ -525,13 +535,16 @@ class VllmBackend(BackendBase):
                         # master node
                         f.write("# start cluster\n")
                         f.write("# master node\n")
-                        if node.type == "gpu":
+                        node_type_lower = str(node.type).lower()
+                        if node_type_lower == "gpu":
                             node_cmd = f"${{ray_path}} start --head --port={master_port} --num-gpus={node.slots}"
-                        elif node.type == "cpu":
+                        elif node_type_lower == "cpu":
                             node_cmd = f"${{ray_path}} start --head --port={master_port} --num-cpus={node.slots}"
                         else:
-                            resource = json.dumps({node.type: node.slots}).replace('"', '"')
-                            node_cmd = f"${{ray_path}} start --head --port={master_port} --resources='{resource}'"
+                            resources_arg = format_ray_resources_arg(node.type, node.slots)
+                            node_cmd = (
+                                f"${{ray_path}} start --head --port={master_port} {resources_arg}"
+                            )
                         if before_start_cmd:
                             node_cmd = f"{before_start_cmd} && " + node_cmd
                         f.write(f"{node_cmd}\n")
@@ -540,14 +553,17 @@ class VllmBackend(BackendBase):
                         f.write("\n")
                         f.write("# worker nodes\n")
                         if wait_for_ray_master(master_addr, master_port):
-                            if node.type == "gpu":
+                            node_type_lower = str(node.type).lower()
+                            if node_type_lower == "gpu":
                                 node_cmd = f"${{ray_path}} start --address={address} --num-gpus={node.slots}"
 
-                            elif node.type == "cpu":
+                            elif node_type_lower == "cpu":
                                 node_cmd = f"${{ray_path}} start --address={address} --num-cpus={node.slots}"
                             else:
-                                resource = json.dumps({node.type: node.slots}).replace('"', '"')
-                                node_cmd = f"${{ray_path}} start --address={address} --resources='{resource}'"
+                                resources_arg = format_ray_resources_arg(node.type, node.slots)
+                                node_cmd = (
+                                    f"${{ray_path}} start --address={address} {resources_arg}"
+                                )
                             if before_start_cmd:
                                 node_cmd = f"{before_start_cmd} && " + node_cmd
                             f.write(f"{node_cmd}\n")
@@ -575,13 +591,13 @@ class VllmBackend(BackendBase):
                         f.write("ray_path=$(realpath $(which ray))\n")
                         if not device_type:
                             node_cmd = "${ray_path} start --head"
-                        elif device_type == "gpu":
+                        elif str(device_type).lower() == "gpu":
                             node_cmd = f"${{ray_path}} start --head --num-gpus={nproc_per_node}"
-                        elif device_type == "cpu":
+                        elif str(device_type).lower() == "cpu":
                             node_cmd = f"${{ray_path}} start --head --num-cpus={nproc_per_node}"
                         else:
-                            resource = json.dumps({device_type: nproc_per_node}).replace('"', '"')
-                            node_cmd = f"${{ray_path}} start --head --resources='{resource}'"
+                            resources_arg = format_ray_resources_arg(device_type, nproc_per_node)
+                            node_cmd = f"${{ray_path}} start --head {resources_arg}"
                     if before_start_cmd:
                         node_cmd = (
                             f"{before_start_cmd} && {node_cmd}" if node_cmd else before_start_cmd
@@ -645,7 +661,7 @@ class VllmBackend(BackendBase):
             except Exception:
                 vllm_path = f"{pkg_dir}/vllm"
             deploy_config = config.experiment.get("runner", {}).get("deploy", {})
-            envs = config.experiment.get("envs", {})
+            envs = config.experiment.get("envs", None) or {}
             with open(host_run_script_file, "w") as f:
                 f.write("#!/bin/bash\n\n")
                 f.write("set -x\n")
@@ -659,9 +675,9 @@ class VllmBackend(BackendBase):
                 f.write(f'    export PYTHONPATH="$PYTHONPATH:{vllm_path}:{pkg_dir}"\n')
                 f.write("fi\n")
                 f.write("\n")
-                envs_str = " && ".join(
-                    f"export {key}={value}" for key, value in envs.items() if key != "nodes_envs"
-                )
+                envs_str = format_envs_export_str(envs)
+                remote_mode = "ssh_docker_single_quotes" if docker_name else "ssh_double_quotes"
+                remote_envs_str = format_envs_export_str(envs, mode=remote_mode)
                 f.write(f"{envs_str}\n")
                 use_vllm_v1 = (str(os.getenv("VLLM_USE_V1", "true")).lower() in ("1", "true")) and (
                     str(envs.get("VLLM_USE_V1", "true")).lower() in ("1", "true")
@@ -670,6 +686,7 @@ class VllmBackend(BackendBase):
                 if nodes:
                     if deploy_config.get("prefill_decode_disaggregation", False):
                         resource_manager = ResourceManager(nodes)
+                        nodes_envs = envs.get("nodes_envs", None) or {}
                         master_ip = nodes[0][0]
                         target_port = nodes[0][1].get("port")
                         p_num = deploy_config.get("prefill_num", 1)
@@ -682,14 +699,10 @@ class VllmBackend(BackendBase):
 
                         engine_args = _get_serve_engine_args(config)
                         command_items = ["vllm", "serve"]
-                        command_items.append(engine_args["model"])
+                        command_items.append(str(engine_args["model"]))
                         other_args = flatten_dict_to_args(engine_args, ["model", "port"])
-                        command_items.extend(other_args)
-                        vllm_command = " ".join(command_items)
-                        if before_start_cmd:
-                            vllm_command = f"{before_start_cmd} && " + vllm_command
-                        if envs_str:
-                            vllm_command = f"{envs_str} && " + vllm_command
+                        command_items.extend(str(a) for a in other_args)
+                        vllm_serve_cmd = shlex.join(command_items)
                         p_address = deploy_config.get("prefill_address", "auto")
                         d_address = deploy_config.get("decode_address", "auto")
                         tensor_parallel_size = engine_args.get("tensor_parallel_size", 1)
@@ -757,29 +770,70 @@ class VllmBackend(BackendBase):
                             logger.info(
                                 f"============= prefill instance {i}, p_kv_config: {p_kv_config} ============="
                             )
+                            p_resource_type = resolve_disagg_resource_type(
+                                deploy_config,
+                                config,
+                                resource_manager,
+                                p_address,
+                                "prefill",
+                                each_instance_card_num,
+                            )
                             card_ids, update_p_address = resource_manager.get_available_card_ids(
-                                address=p_address, num=each_instance_card_num
+                                resource_type=p_resource_type,
+                                address=p_address,
+                                num=each_instance_card_num,
                             )
                             card_ids_str = ",".join(map(str, card_ids))
-                            ids_env = f"export CUDA_VISIBLE_DEVICES={card_ids_str}"
+                            node_resource_type = next(
+                                (
+                                    node["type"]
+                                    for node in resource_manager.nodes
+                                    if node["address"] == update_p_address
+                                ),
+                                p_resource_type,
+                            )
+                            node_envs = (
+                                nodes_envs.get(update_p_address, None) if nodes_envs else None
+                            )
+                            per_node_envs_str = format_envs_export_str(node_envs)
+                            visible_devices_env = resolve_visible_devices_env(
+                                node_resource_type, envs=envs, node_envs=node_envs
+                            )
+                            ids_env = f"export {visible_devices_env}={card_ids_str}"
 
                             p_kv_config_json = json.dumps(p_kv_config)
                             p_instance_log_path = os.path.join(default_log_dir, f"prefill_{i}.log")
+                            p_kv_arg = format_shell_single_quoted_arg(
+                                p_kv_config_json, mode="local"
+                            )
+                            raw_p_cmd = build_disagg_vllm_command(
+                                f"{vllm_serve_cmd} --port {http_port} --kv-transfer-config {p_kv_arg}",
+                                ids_env,
+                                envs_str=envs_str,
+                                node_envs_str=per_node_envs_str,
+                                before_start_cmd=before_start_cmd,
+                            )
 
                             if update_p_address != master_ip and len(nodes) > 1:
-                                p_kv_config_format_json = p_kv_config_json.replace('"', '\\"')
-                                node_cmd = f"{ids_env} && {vllm_command} --port {http_port} --kv-transfer-config '\\''{p_kv_config_format_json}'\\''"
-                                if docker_name:
-                                    ssh_cmd = f"ssh -f -n -p {ssh_port} {update_p_address} \"docker exec {docker_name} /bin/bash -c '{node_cmd} > {p_instance_log_path} 2>&1 &'\""
-                                else:
-                                    ssh_cmd = f'ssh -f -n -p {ssh_port} {update_p_address} "{node_cmd} > {p_instance_log_path} 2>&1 &"'
+                                remote_p_cmd = (
+                                    f"{raw_p_cmd} > {shlex.quote(p_instance_log_path)} 2>&1 &"
+                                )
+                                ssh_cmd = format_remote_ssh_command(
+                                    remote_p_cmd,
+                                    ssh_port=ssh_port,
+                                    host=update_p_address,
+                                    docker_name=docker_name,
+                                    background=True,
+                                )
                                 f.write(f"{ssh_cmd}\n\n")
                             else:
-                                p_cmd = f"{ids_env} && {vllm_command} --port {http_port} --kv-transfer-config '\\''{p_kv_config_json}'\\''"
-                                f.write(f"p_{i}_cmd='{p_cmd}'\n")
+                                quoted_p_cmd = format_shell_single_quoted_arg(
+                                    raw_p_cmd, mode="local"
+                                )
+                                f.write(f"p_{i}_cmd={quoted_p_cmd}\n")
                                 f.write("\n")
                                 f.write(
-                                    f'nohup bash -c "$p_{i}_cmd; sync" >> {p_instance_log_path} 2>&1 &\n\n'
+                                    f'nohup bash -c "$p_{i}_cmd; sync" >> {shlex.quote(p_instance_log_path)} 2>&1 &\n\n'
                                 )
 
                         f.write("echo '=========== launch decode instance ==========='\n")
@@ -816,29 +870,70 @@ class VllmBackend(BackendBase):
                             logger.info(
                                 f"============= decode instance {j}, d_kv_config: {d_kv_config} ============="
                             )
+                            d_resource_type = resolve_disagg_resource_type(
+                                deploy_config,
+                                config,
+                                resource_manager,
+                                d_address,
+                                "decode",
+                                each_instance_card_num,
+                            )
                             card_ids, update_d_address = resource_manager.get_available_card_ids(
-                                address=d_address, num=each_instance_card_num
+                                resource_type=d_resource_type,
+                                address=d_address,
+                                num=each_instance_card_num,
                             )
                             card_ids_str = ",".join(map(str, card_ids))
-                            ids_env = f"export CUDA_VISIBLE_DEVICES={card_ids_str}"
+                            node_resource_type = next(
+                                (
+                                    node["type"]
+                                    for node in resource_manager.nodes
+                                    if node["address"] == update_d_address
+                                ),
+                                d_resource_type,
+                            )
+                            node_envs = (
+                                nodes_envs.get(update_d_address, None) if nodes_envs else None
+                            )
+                            per_node_envs_str = format_envs_export_str(node_envs)
+                            visible_devices_env = resolve_visible_devices_env(
+                                node_resource_type, envs=envs, node_envs=node_envs
+                            )
+                            ids_env = f"export {visible_devices_env}={card_ids_str}"
 
                             d_kv_config_json = json.dumps(d_kv_config)
                             d_instance_log_path = os.path.join(default_log_dir, f"decode_{j}.log")
+                            d_kv_arg = format_shell_single_quoted_arg(
+                                d_kv_config_json, mode="local"
+                            )
+                            raw_d_cmd = build_disagg_vllm_command(
+                                f"{vllm_serve_cmd} --port {http_port} --gpu-memory-utilization {decode_gpu_memory_utilization} --kv-transfer-config {d_kv_arg}",
+                                ids_env,
+                                envs_str=envs_str,
+                                node_envs_str=per_node_envs_str,
+                                before_start_cmd=before_start_cmd,
+                            )
 
                             if update_d_address != master_ip and len(nodes) > 1:
-                                d_kv_config_format_json = d_kv_config_json.replace('"', '\\"')
-                                node_cmd = f"{ids_env} && {vllm_command} --port {http_port} --gpu-memory-utilization {decode_gpu_memory_utilization} --kv-transfer-config '\\''{d_kv_config_format_json}'\\''"
-                                if docker_name:
-                                    ssh_cmd = f"ssh -f -n -p {ssh_port} {update_d_address} \"docker exec {docker_name} /bin/bash -c '{node_cmd} > {d_instance_log_path} 2>&1 &'\""
-                                else:
-                                    ssh_cmd = f'ssh -f -n -p {ssh_port} {update_d_address} "{node_cmd} > {d_instance_log_path} 2>&1 &"'
+                                remote_d_cmd = (
+                                    f"{raw_d_cmd} > {shlex.quote(d_instance_log_path)} 2>&1 &"
+                                )
+                                ssh_cmd = format_remote_ssh_command(
+                                    remote_d_cmd,
+                                    ssh_port=ssh_port,
+                                    host=update_d_address,
+                                    docker_name=docker_name,
+                                    background=True,
+                                )
                                 f.write(f"{ssh_cmd}\n\n")
                             else:
-                                d_cmd = f"{ids_env} && {vllm_command} --port {http_port} --gpu-memory-utilization {decode_gpu_memory_utilization} --kv-transfer-config '\\''{d_kv_config_json}'\\''"
-                                f.write(f"d_{j}_cmd='{d_cmd}'\n")
+                                quoted_d_cmd = format_shell_single_quoted_arg(
+                                    raw_d_cmd, mode="local"
+                                )
+                                f.write(f"d_{j}_cmd={quoted_d_cmd}\n")
                                 f.write("\n")
                                 f.write(
-                                    f'nohup bash -c "$d_{j}_cmd; sync" >> {d_instance_log_path} 2>&1 &\n\n'
+                                    f'nohup bash -c "$d_{j}_cmd; sync" >> {shlex.quote(d_instance_log_path)} 2>&1 &\n\n'
                                 )
 
                     else:
@@ -861,8 +956,8 @@ class VllmBackend(BackendBase):
 
                                 if before_start_cmd:
                                     node_cmd = f"{before_start_cmd} && " + node_cmd
-                                if envs_str:
-                                    node_cmd = f"{envs_str} && " + node_cmd
+                                if remote_envs_str:
+                                    node_cmd = f"{remote_envs_str} && " + node_cmd
 
                                 ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
 
@@ -881,13 +976,15 @@ class VllmBackend(BackendBase):
                         master_port = target_port if target_port else get_free_port()
 
                         address = f"{master_ip}:{master_port}"
-                        nodes_envs = config.experiment.get("envs", {}).get("nodes_envs", {})
+                        nodes_envs = envs.get("nodes_envs", None) or {}
                         for index, (ip, node) in enumerate(nodes):
-                            per_node_cmd = None
-                            if nodes_envs and nodes_envs.get(ip, None) is not None:
-                                per_node_cmd = " && ".join(
-                                    f"export {key}={value}" for key, value in nodes_envs[ip].items()
+                            node_env_map = nodes_envs.get(ip, None) if nodes_envs else None
+                            per_node_cmd = (
+                                format_envs_export_str(
+                                    node_env_map, mode="local" if index == 0 else remote_mode
                                 )
+                                or None
+                            )
                             if not node.get("type", None):
                                 raise ValueError(
                                     f"Node type must be specified for node {node}. Available types are 'cpu', 'gpu', or a custom resource name."
@@ -897,17 +994,18 @@ class VllmBackend(BackendBase):
                                     f"Number of slots must be specified for node {node}. This can be done by setting the 'slots' attribute."
                                 )
 
+                            node_type_lower = str(node.type).lower()
                             if index == 0:
                                 # master node
                                 f.write("# start cluster\n")
                                 f.write("# master node\n")
-                                if node.type == "gpu":
+                                if node_type_lower == "gpu":
                                     node_cmd = f"${{ray_path}} start --head --port={master_port} --num-gpus={node.slots}"
-                                elif node.type == "cpu":
+                                elif node_type_lower == "cpu":
                                     node_cmd = f"${{ray_path}} start --head --port={master_port} --num-cpus={node.slots}"
                                 else:
-                                    resource = json.dumps({node.type: node.slots}).replace('"', '"')
-                                    node_cmd = f"${{ray_path}} start --head --port={master_port} --resources='{resource}'"
+                                    resources_arg = format_ray_resources_arg(node.type, node.slots)
+                                    node_cmd = f"${{ray_path}} start --head --port={master_port} {resources_arg}"
                                 if per_node_cmd:
                                     node_cmd = f"{per_node_cmd} && " + node_cmd
                                 if before_start_cmd:
@@ -918,22 +1016,27 @@ class VllmBackend(BackendBase):
                                 if index == 1:
                                     f.write("\n")
                                     f.write("# worker nodes\n")
-                                if node.type == "gpu":
+                                if node_type_lower == "gpu":
                                     node_cmd = f"${{ray_path}} start --address={address} --num-gpus={node.slots}"
 
-                                elif node.type == "cpu":
+                                elif node_type_lower == "cpu":
                                     node_cmd = f"${{ray_path}} start --address={address} --num-cpus={node.slots}"
                                 else:
-                                    resource = json.dumps({node.type: node.slots}).replace(
-                                        '"', '\\"'
+                                    resources_arg = format_ray_resources_arg(
+                                        node.type,
+                                        node.slots,
+                                        remote_ssh=True,
+                                        in_docker=bool(docker_name),
                                     )
-                                    node_cmd = f"${{ray_path}} start --address={address} --resources='{resource}'"
+                                    node_cmd = (
+                                        f"${{ray_path}} start --address={address} {resources_arg}"
+                                    )
                                 if per_node_cmd:
                                     node_cmd = f"{per_node_cmd} && " + node_cmd
                                 if before_start_cmd:
                                     node_cmd = f"{before_start_cmd} && " + node_cmd
-                                if envs_str:
-                                    node_cmd = f"{envs_str} && " + node_cmd
+                                if remote_envs_str:
+                                    node_cmd = f"{remote_envs_str} && " + node_cmd
                                 ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
                                 if docker_name:
                                     ssh_cmd = f"ssh -n -p {ssh_port} {ip} \"docker exec {docker_name} /bin/bash -c '{node_cmd}'\""
@@ -959,13 +1062,13 @@ class VllmBackend(BackendBase):
                         f.write("ray_path=$(realpath $(which ray))\n")
                         if not device_type:
                             node_cmd = "${ray_path} start --head"
-                        elif device_type == "gpu":
+                        elif str(device_type).lower() == "gpu":
                             node_cmd = f"${{ray_path}} start --head --num-gpus={nproc_per_node}"
-                        elif device_type == "cpu":
+                        elif str(device_type).lower() == "cpu":
                             node_cmd = f"${{ray_path}} start --head --num-cpus={nproc_per_node}"
                         else:
-                            resource = json.dumps({device_type: nproc_per_node}).replace('"', '\\"')
-                            node_cmd = f"${{ray_path}} start --head --resources='{resource}'"
+                            resources_arg = format_ray_resources_arg(device_type, nproc_per_node)
+                            node_cmd = f"${{ray_path}} start --head {resources_arg}"
                     if before_start_cmd:
                         node_cmd = (
                             f"{before_start_cmd} && {node_cmd}" if node_cmd else before_start_cmd
@@ -1053,7 +1156,7 @@ class VllmBackend(BackendBase):
                 before_start_cmd = ""
 
             deploy_config = config.experiment.get("runner", {}).get("deploy", {})
-            envs = config.experiment.get("envs", {})
+            envs = config.experiment.get("envs", None) or {}
 
             with open(host_stop_script_file, "w") as f:
                 f.write("#!/bin/bash\n\n")
@@ -1061,7 +1164,9 @@ class VllmBackend(BackendBase):
                 f.write("\n")
                 f.write(f"{before_start_cmd}\n")
                 f.write("\n")
-                envs_str = " && ".join(f"export {key}={value}" for key, value in envs.items())
+                envs_str = format_envs_export_str(envs)
+                remote_mode = "ssh_docker_single_quotes" if docker_name else "ssh_double_quotes"
+                remote_envs_str = format_envs_export_str(envs, mode=remote_mode)
                 f.write(f"{envs_str}\n")
 
                 if nodes:
@@ -1089,8 +1194,8 @@ class VllmBackend(BackendBase):
                                 node_cmd = "${ray_path} stop && pkill -f python"
                                 if before_start_cmd:
                                     node_cmd = f"{before_start_cmd} && " + node_cmd
-                                if envs_str:
-                                    node_cmd = f"{envs_str} && " + node_cmd
+                                if remote_envs_str:
+                                    node_cmd = f"{remote_envs_str} && " + node_cmd
 
                                 ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
 
@@ -1156,14 +1261,16 @@ class VllmBackend(BackendBase):
                 before_start_cmd = ""
 
             deploy_config = config.experiment.get("runner", {}).get("deploy", {})
-            envs = config.experiment.get("envs", {})
+            envs = config.experiment.get("envs", None) or {}
             with open(host_stop_script_file, "w") as f:
                 f.write("#!/bin/bash\n\n")
                 f.write("set -x\n")
                 f.write("\n")
                 f.write(f"{before_start_cmd}\n")
                 f.write("\n")
-                envs_str = " && ".join(f"export {key}={value}" for key, value in envs.items())
+                envs_str = format_envs_export_str(envs)
+                remote_mode = "ssh_docker_single_quotes" if docker_name else "ssh_double_quotes"
+                remote_envs_str = format_envs_export_str(envs, mode=remote_mode)
                 f.write(f"{envs_str}\n")
 
                 if nodes:
@@ -1191,8 +1298,8 @@ class VllmBackend(BackendBase):
                                 node_cmd = "${ray_path} stop && pkill -f python"
                                 if before_start_cmd:
                                     node_cmd = f"{before_start_cmd} && " + node_cmd
-                                if envs_str:
-                                    node_cmd = f"{envs_str} && " + node_cmd
+                                if remote_envs_str:
+                                    node_cmd = f"{remote_envs_str} && " + node_cmd
 
                                 ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
 

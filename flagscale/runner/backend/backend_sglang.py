@@ -19,6 +19,7 @@ import os
 from omegaconf import DictConfig, OmegaConf
 
 from flagscale.runner.backend.backend_base import BackendBase
+from flagscale.runner.backend.serve_launch_utils import format_envs_export_str
 from flagscale.runner.utils import (
     flatten_dict_to_args,
     get_free_port,
@@ -128,7 +129,7 @@ class SglangBackend(BackendBase):
 
     def _prepare(self):
         _update_config_serve(self.config)
-        self.user_envs = self.config.experiment.get("envs", {})
+        self.user_envs = self.config.experiment.get("envs", None) or {}
         self.user_args = _get_args_sglang(self.config)
 
         hostfile_path = self.config.experiment.runner.get("hostfile", None)
@@ -201,7 +202,7 @@ class SglangBackend(BackendBase):
         except Exception:
             sglang_path = f"{pkg_dir}/sglang"
 
-        envs = config.experiment.get("envs", {})
+        envs = config.experiment.get("envs", None) or {}
 
         with open(host_run_script_file, "w") as f:
             f.write("#!/bin/bash\n\n")
@@ -217,9 +218,9 @@ class SglangBackend(BackendBase):
             f.write("fi\n")
             f.write("\n")
 
-            envs_str = " && ".join(
-                f"export {key}={value}" for key, value in envs.items() if key != "nodes_envs"
-            )
+            envs_str = format_envs_export_str(envs)
+            remote_mode = "ssh_docker_single_quotes" if docker_name else "ssh_double_quotes"
+            remote_envs_str = format_envs_export_str(envs, mode=remote_mode)
             f.write(f"{envs_str}\n")
 
             if nodes:
@@ -231,11 +232,11 @@ class SglangBackend(BackendBase):
                         if not node.get("slots", None):
                             raise ValueError(f"Number of slots must be specified for node {node}.")
 
-                        node_cmd = "pkill -f 'sglang.launch_server' && pkill -f python"
+                        node_cmd = "pkill -f sglang.launch_server && pkill -f python"
                         if before_start_cmd:
                             node_cmd = f"{before_start_cmd} && " + node_cmd
-                        if envs_str:
-                            node_cmd = f"{envs_str} && " + node_cmd
+                        if remote_envs_str:
+                            node_cmd = f"{remote_envs_str} && " + node_cmd
 
                         ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
                         if docker_name:
@@ -252,15 +253,17 @@ class SglangBackend(BackendBase):
                 f.write("pkill -f 'vllm serve'\n")
                 f.write("\n")
 
-                nodes_envs = config.experiment.get("envs", {}).get("nodes_envs", {})
+                nodes_envs = envs.get("nodes_envs", None) or {}
                 node_args = config.experiment.get("node_args", {})
 
                 for index, (ip, node) in enumerate(nodes):
-                    per_node_cmd = None
-                    if nodes_envs and nodes_envs.get(ip, None) is not None:
-                        per_node_cmd = " && ".join(
-                            f"export {key}={value}" for key, value in nodes_envs[ip].items()
+                    node_env_map = nodes_envs.get(ip, None) if nodes_envs else None
+                    per_node_cmd = (
+                        format_envs_export_str(
+                            node_env_map, mode="local" if index == 0 else remote_mode
                         )
+                        or None
+                    )
 
                     if not node.get("type", None):
                         raise ValueError(
@@ -353,8 +356,8 @@ class SglangBackend(BackendBase):
                             node_cmd = f"{per_node_cmd} && " + node_cmd
                         if before_start_cmd:
                             node_cmd = f"{before_start_cmd} && " + node_cmd
-                        if envs_str:
-                            node_cmd = f"{envs_str} && " + node_cmd
+                        if remote_envs_str:
+                            node_cmd = f"{remote_envs_str} && " + node_cmd
 
                         ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
                         if docker_name:
@@ -433,25 +436,27 @@ class SglangBackend(BackendBase):
         else:
             before_start_cmd = ""
 
-        envs = config.experiment.get("envs", {})
+        envs = config.experiment.get("envs", None) or {}
         with open(host_stop_script_file, "w") as f:
             f.write("#!/bin/bash\n\n")
             f.write("set -x\n")
             f.write("\n")
             f.write(f"{before_start_cmd}\n")
             f.write("\n")
-            envs_str = " && ".join(f"export {key}={value}" for key, value in envs.items())
+            envs_str = format_envs_export_str(envs)
+            remote_mode = "ssh_docker_single_quotes" if docker_name else "ssh_double_quotes"
+            remote_envs_str = format_envs_export_str(envs, mode=remote_mode)
             f.write(f"{envs_str}\n")
 
             if nodes:
                 f.write("# clean nodes\n")
                 if len(nodes) > 1:
                     for ip, node in nodes[1:]:
-                        node_cmd = "pkill -f 'sglang.launch_server' && pkill -f python"
+                        node_cmd = "pkill -f sglang.launch_server && pkill -f python"
                         if before_start_cmd:
                             node_cmd = f"{before_start_cmd} && " + node_cmd
-                        if envs_str:
-                            node_cmd = f"{envs_str} && " + node_cmd
+                        if remote_envs_str:
+                            node_cmd = f"{remote_envs_str} && " + node_cmd
 
                         ssh_cmd = f'ssh -n -p {ssh_port} {ip} "{node_cmd}"'
                         if docker_name:
