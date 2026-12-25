@@ -478,9 +478,9 @@ def _configure_vl_batch_size(args):
         f"VL padding-free: micro_batch_size {previous} -> {args.micro_batch_size} "
         f"(global_batch_size={gbs}, data_parallel_size={dp})"
     )
-    # Evaluation does not run the training pack planner.
-    if args.eval_micro_batch_size is None:
-        args.eval_micro_batch_size = 1
+    # Padded validation keeps the configured batch size, independent of the training override.
+    if args.eval_micro_batch_size is None and args.eval_iters:
+        args.eval_micro_batch_size = previous if previous is not None else 1
 
 
 def validate_args(args, defaults={}):

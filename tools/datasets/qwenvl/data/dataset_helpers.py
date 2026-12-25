@@ -149,12 +149,13 @@ class TaskEncoder(
 ):
     """A simple task encoder for captioning."""
 
-    def __init__(self):
+    def __init__(self, *, vl_padding_free=False):
         # Specify the batch_type for default batching (batching is performed here "manually" by
         # overwriting the `batch` method)
         super().__init__()
 
         self.args = get_args()
+        self.vl_padding_free = vl_padding_free
         self.tp_size = self.args.tensor_model_parallel_size
         self.cp_size = self.args.context_parallel_size
         self.sequence_parallel = self.args.sequence_parallel
@@ -742,7 +743,7 @@ class TaskEncoder(
             MAX_IMG_THRESHOLD = image_thw_grids.prod(axis=-1).sum() // 4
             FIRST_MAX_PADDING_FLAG = True
 
-        pack_vl = getattr(self.args, "vl_padding_free", False)
+        pack_vl = self.vl_padding_free
         if pack_vl:
             max_seq_len = min(max(len(s.text) for s in samples), self.seq_len)
         elif not self.args.enable_variable_seq_lengths:

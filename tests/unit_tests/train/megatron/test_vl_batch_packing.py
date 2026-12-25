@@ -95,6 +95,7 @@ def batch_args(**kwargs):
         micro_batch_size=1,
         data_parallel_size=8,
         eval_micro_batch_size=None,
+        eval_iters=0,
     )
     return SimpleNamespace(**{**values, **kwargs})
 
@@ -106,11 +107,11 @@ def test_vl_overrides_logical_microbatch(mbs, gbs, dp):
     _configure_vl_batch_size(args)
     assert args.micro_batch_size == gbs // dp
     assert args.global_batch_size == gbs
-    assert args.eval_micro_batch_size == 1
+    assert args.eval_micro_batch_size is None
 
 
 def test_vl_preserves_explicit_eval_mbs_and_leaves_other_runs_unchanged():
-    args = batch_args(eval_micro_batch_size=2)
+    args = batch_args(eval_micro_batch_size=2, eval_iters=4)
     _configure_vl_batch_size(args)
     assert args.eval_micro_batch_size == 2
     for args in (batch_args(vl_padding_free=False), SimpleNamespace(micro_batch_size=4)):
@@ -134,3 +135,52 @@ def test_vl_preserves_explicit_eval_mbs_and_leaves_other_runs_unchanged():
 def test_vl_invalid_batch_config(invalid):
     with pytest.raises(ValueError, match="--vl-padding-free"):
         _configure_vl_batch_size(batch_args(**invalid))
+
+
+@pytest.mark.parametrize("mbs,expected", [(None, 1), (1, 1), (4, 4)])
+def test_vl_padded_validation_uses_original_batch_size(mbs, expected):
+    args = batch_args(micro_batch_size=mbs, eval_iters=4)
+    _configure_vl_batch_size(args)
+    assert args.micro_batch_size == 32
+    assert args.eval_micro_batch_size == expected
+
+
+def test_validation_encoder_keeps_padding_when_training_is_packed():
+    from tools.datasets.qwenvl.data import dataset_helpers as helpers
+
+    args = SimpleNamespace(
+        vl_padding_free=True,
+        tensor_model_parallel_size=1,
+        context_parallel_size=1,
+        sequence_parallel=False,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        patch_size=16,
+        max_padding_length=8,
+        vision_root=".",
+        enable_variable_seq_lengths=False,
+    )
+    sample = SimpleNamespace(
+        __key__="text",
+        __subflavors__={},
+        imgs=[],
+        videos=[],
+        image_thw_grids=[],
+        video_thw_grids=[],
+        second_per_grid_ts=[],
+        image_input_mask=None,
+        video_input_mask=None,
+        text=[1, 2, 3],
+        target=[2, 3, -100],
+    )
+    with (
+        patch.object(helpers, "get_args", return_value=args),
+        patch.object(helpers, "get_tokenizer", return_value=SimpleNamespace(pad_token_id=0)),
+    ):
+        train = helpers.TaskEncoder(vl_padding_free=True)
+        valid = helpers.TaskEncoder()
+    for encoder, width, packed in ((train, 3, True), (valid, 8, False), (train, 3, True)):
+        batch = encoder.encode_batch(encoder.batch([sample, sample]))
+        assert batch["text"].shape == (2, width)
+        assert ("seq_lengths" in batch) == packed
+        assert ("media_counts" in batch) == packed

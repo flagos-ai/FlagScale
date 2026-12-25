@@ -335,7 +335,7 @@ def get_batch(
     cur_platform.range_pop()
 
     packed_seq_params = None
-    if args.vl_padding_free:
+    if args.vl_padding_free and model.training:
         lengths = broadcast_data(["seq_lengths"], data, torch.long)["seq_lengths"]
         alignment = args.tensor_model_parallel_size if args.sequence_parallel else 1
         (tokens, labels, loss_mask, position_ids, image_input_mask, video_input_mask,
@@ -584,7 +584,7 @@ def datasets_provider(worker_config=None):
     train_dataset = get_train_dataset(
         dname,
         batch_size=args.micro_batch_size,
-        task_encoder=TaskEncoder(),
+        task_encoder=TaskEncoder(vl_padding_free=args.vl_padding_free),
         worker_config=worker_config,
         virtual_epoch_length=0,
         max_samples_per_sequence=args.max_samples_per_sequence,
