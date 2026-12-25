@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from itertools import combinations, product
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -160,9 +161,14 @@ def test_validation_encoder_keeps_padding_when_training_is_packed():
         vision_root=".",
         enable_variable_seq_lengths=False,
     )
-    sample = SimpleNamespace(
-        __key__="text",
-        __subflavors__={},
+    sample = helpers.ImageTaskSample.derive_from(
+        SimpleNamespace(
+            __key__="first",
+            __restore_key__=("shard", 3),
+            __subflavor__=None,
+            __subflavors__={},
+            __sources__=None,
+        ),
         imgs=[],
         videos=[],
         image_thw_grids=[],
@@ -173,6 +179,7 @@ def test_validation_encoder_keeps_padding_when_training_is_packed():
         text=[1, 2, 3],
         target=[2, 3, -100],
     )
+    second = replace(sample, __key__="second", __restore_key__=("shard", 9))
     with (
         patch.object(helpers, "get_args", return_value=args),
         patch.object(helpers, "get_tokenizer", return_value=SimpleNamespace(pad_token_id=0)),
@@ -180,7 +187,12 @@ def test_validation_encoder_keeps_padding_when_training_is_packed():
         train = helpers.TaskEncoder(vl_padding_free=True)
         valid = helpers.TaskEncoder()
     for encoder, width, packed in ((train, 3, True), (valid, 8, False), (train, 3, True)):
-        batch = encoder.encode_batch(encoder.batch([sample, sample]))
+        raw = encoder.batch([sample, second])
+        if hasattr(helpers.Batch, "from_samples"):
+            assert raw.__key__ == ["first", "second"]
+            assert list(raw.__restore_key__) == [("shard", 3), ("shard", 9)]
+        batch = encoder.encode_batch(raw)
+        assert batch["__keys__"] == ["first", "second"]
         assert batch["text"].shape == (2, width)
         assert ("seq_lengths" in batch) == packed
         assert ("media_counts" in batch) == packed

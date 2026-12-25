@@ -30,7 +30,7 @@ import transformers
 from packaging.version import Version as PkgVersion
 from PIL import Image
 
-from megatron.energon import Batch, DefaultTaskEncoder, VQASample
+from megatron.energon import Batch, DefaultTaskEncoder, Sample, VQASample
 from megatron.training import get_args
 from megatron.training.global_vars import get_tokenizer
 from tools.datasets.qwenvl.data.energon.chatml import ChatMLSample
@@ -44,10 +44,7 @@ MAX_IMG_THRESHOLD = 5000
 
 # Type for intermediate batch, after batch()
 @dataclass
-class ImageTaskSample:
-    __key__: str
-    __subflavors__: dict
-
+class ImageTaskSample(Sample):
     imgs: list[np.ndarray]  # (c, h, w)
     videos: list[np.ndarray]  # (c, h, w)
 
@@ -578,9 +575,8 @@ class TaskEncoder(
         video_input_mask = final_input_ids == self.tokenizer.video_token_id
 
         # collect data
-        return ImageTaskSample(
-            __key__=sample.__key__,
-            __subflavors__=sample.__subflavors__,
+        return ImageTaskSample.derive_from(
+            sample,
             imgs=flattened_imgs,
             videos=flattened_videos,
             image_thw_grids=image_thw_grids,
@@ -666,9 +662,8 @@ class TaskEncoder(
         image_input_mask = np.array(input_ids) == img_token_id
 
         # collect data
-        return ImageTaskSample(
-            __key__=sample.__key__,
-            __subflavors__=sample.__subflavors__,
+        return ImageTaskSample.derive_from(
+            sample,
             imgs=flatten_patches,
             videos=list(),
             image_thw_grids=thw_grids,
@@ -780,7 +775,7 @@ class TaskEncoder(
                 video_input_masks[i, :text_len] = np.array(s.video_input_mask)[:text_len]
             target_mat[i, :target_len] = np.array(s.target)[:target_len]
 
-        batch = VQATaskBatch(
+        batch_fields = dict(
             __keys__=[s.__key__ for s in samples],
             __subflavors__=[s.__subflavors__ for s in samples],
             imgs=imgs,
@@ -807,7 +802,11 @@ class TaskEncoder(
             ),
         )
 
-        return batch
+        # Energon 7 collects __key__, __restore_key__ and sources from the encoded
+        # samples. Keep __keys__ above for FlagScale consumers on both versions.
+        if hasattr(Batch, "from_samples"):
+            return VQATaskBatch.from_samples(samples, **batch_fields)
+        return VQATaskBatch(**batch_fields)
 
     def encode_batch(self, batch: VQATaskBatch) -> dict:
         raw = dataclasses.asdict(batch)
