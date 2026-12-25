@@ -1,0 +1,221 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Product denominator, separate evidence sources and completeness checks."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / ".github/scripts/ci"))
+
+
+def test_product_includes_unseen_tools_and_deduplicates_workers(tmp_path):
+    from coverage_merge import publish
+    from product_coverage import rank_stats, summarize
+
+    scope = {"flagscale/a.py": {1, 2}, "tools/nested/b.py": {3}, "run.py": {4}}
+    units = {f"unit-{i}": {("flagscale/a.py", 1)} for i in range(8)}
+    assert rank_stats(units, "unit", 8)["union"] == 1
+    with pytest.raises(ValueError):
+        rank_stats(units, "unit", 2)
+    assert summarize(scope, units)["product"]["statements"] == 4
+    publish(tmp_path, scope, units, {}, {"coverage_version": "7.6.10"})
+    doc = json.loads((tmp_path / "coverage-unit.json").read_text())
+    assert doc["totals"]["percent_covered"] == 25
+    assert doc["files"]["tools/nested/b.py"]["missing_lines"] == [3]
+    assert not (tmp_path / "coverage-combined.json").exists()
+    publish(
+        tmp_path,
+        scope,
+        units,
+        {"functional": {("flagscale/a.py", 1), ("run.py", 4)}},
+        {"coverage_version": "7.6.10"},
+    )
+    combined = json.loads((tmp_path / "coverage-combined.json").read_text())
+    assert combined["totals"]["covered_lines"] == 2
+    assert combined["totals"]["num_statements"] == 4
+    assert combined["files"]["run.py"]["executed_lines"] == [4]
+
+
+def test_no_cross_checkout_or_unknown_hits(tmp_path):
+    from coverage_merge import publish
+
+    with pytest.raises(ValueError):
+        publish(tmp_path, {"run.py": {4}}, {"unit": {("tests/test.py", 1)}}, {}, {})
+
+
+def test_full_product_unit_stages_match_planner_for_every_backend():
+    import flagcicd_plan as planner
+    from unit_product import stages
+
+    plan = planner.build_plan(ROOT, profile="nightly", changed=None, labels=[])
+    assert len(plan["slices"]) == 9
+    for platform, data in plan["slices"].items():
+        payload = json.loads(planner.outputs(plan, platform)["unit_selection"])
+        for device in data["devices"]:
+            developer, supplemental = stages(payload, platform, device)
+            assert developer == planner.unit_spec(plan, platform, device)
+            assert supplemental == planner.coverage_jobs(ROOT, plan, platform, device)["unit"]
+            extra = supplemental["specs"][device]
+            assert extra["ranks"] == developer["ranks"]
+            assert any(f.endswith("test_checkpoint_layers.py") for f in extra["expected_files"])
+            assert not any(
+                "/integration/" in f or "/functional/" in f for f in extra["expected_files"]
+            )
+            assert not set(extra["expected_files"]) & set(developer["expected_files"])
+            assert ("webdataset" in extra["requires"]) == any(
+                "/unit/tools/" in path for path in extra["expected_files"]
+            )
+
+
+def test_affected_selection_cannot_be_relabelled_as_full():
+    import flagcicd_plan as planner
+    from unit_product import stages
+
+    plan = planner.build_plan(
+        ROOT, profile="pr", changed=["flagscale/train/megatron/training/training.py"], labels=[]
+    )
+    payload = json.loads(planner.outputs(plan, "ppu")["unit_selection"])
+    spec, supplemental = stages(payload, "ppu", "ppu")
+    assert spec["mode"] == "affected" and supplemental is None
+    with pytest.raises(ValueError, match="Inconsistent"):
+        stages(payload, "cuda", "ppu")
+    payload.update(mode="full", targets={"ppu": []})
+    with pytest.raises(ValueError, match="Inconsistent"):
+        stages(payload, "ppu", "ppu")
+
+
+def test_worker_rejects_previous_attempt_before_reading_raw_coverage(tmp_path):
+    from coverage_worker import run_pytest_stage
+    from flagcicd_evidence import evidence_directory
+
+    spec = dict(kind="unit", id="unit:ppu:coverage:unit", platform="ppu", mode="coverage", ranks=2)
+    evidence = evidence_directory(tmp_path / "evidence", spec)
+    evidence.mkdir(parents=True)
+    (evidence / "result.json").write_text(json.dumps({"run_attempt": 1}))
+    with pytest.raises(ValueError, match="Stale"):
+        run_pytest_stage(
+            tmp_path / "out", None, spec, {"GITHUB_RUN_ATTEMPT": "2"}, {}, {}, reuse=tmp_path
+        )
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("failure", ["missing_rank", "changed_scope", None])
+def test_product_upload_requires_both_units_and_stable_sources(tmp_path, monkeypatch, failure):
+    import unit_product
+
+    plan = tmp_path / "selection.json"
+    plan.write_text('{"profile":"requested"}')
+    developer = {"mode": "full", "plan_hash": "a" * 64}
+    job = {"specs": {"ppu": {"mode": "coverage"}}}
+    monkeypatch.setattr(unit_product, "stages", lambda *_: (developer, job))
+    scope = {"flagscale/model.py": {1, 2}, "tools/missing.py": {4}, "run.py": {3}}
+    versions = iter(("a", "b" if failure == "changed_scope" else "a"))
+    monkeypatch.setattr(
+        unit_product,
+        "inventory",
+        lambda: (scope, {"product_digest": next(versions), "coverage_version": "7.6.10"}),
+    )
+
+    def worker(directory, file, spec, env, scope, metadata, *, reuse=None):
+        if directory.name == "developer":
+            assert reuse == tmp_path and spec == developer
+            return {("flagscale/model.py", 1)}
+        assert (
+            directory.name == "supplemental"
+            and reuse is None
+            and json.loads(file.read_text()) == job
+        )
+        if failure == "missing_rank":
+            raise ValueError("Missing fragments")
+        return {("flagscale/model.py", 1), ("run.py", 3)}
+
+    monkeypatch.setattr(unit_product, "run_pytest_stage", worker)
+    path = tmp_path / "product/coverage-unit.json"
+    if failure:
+        with pytest.raises(ValueError, match="Missing fragments|Product changed"):
+            unit_product.run(plan, "ppu", "ppu", tmp_path)
+        assert not path.exists()
+        return
+    unit_product.run(plan, "ppu", "ppu", tmp_path)
+    result = json.loads(path.read_text())
+    assert result["totals"]["percent_covered"] == 50
+    assert set(result["files"]) == set(scope)
+    assert result["files"]["tools/missing.py"]["missing_lines"] == [4]
+    assert not (tmp_path / "product/coverage-combined.json").exists()
+
+
+def test_isolated_model_units_require_an_approved_full_plan():
+    import flagcicd_plan as planner
+    from unit_product import stages
+
+    plan = planner.build_plan(ROOT, profile="nightly", changed=None, labels=[])
+
+    def payload(platform):
+        return json.loads(planner.outputs(plan, platform)["unit_selection"])
+
+    dev, original = stages(payload("ppu"), "ppu", "ppu")
+    same, expanded = stages(payload("ppu"), "ppu", "ppu", "extended")
+    assert dev == same
+    more = set(expanded["targets"]["ppu"]) - set(original["targets"]["ppu"])
+    assert any("test_groot_training.py" in f for f in more)
+    assert all("/unit/" in f for f in more)
+    meta_dev, meta_base = stages(payload("metax"), "metax", "c550")
+    meta_same, meta_ext = stages(payload("metax"), "metax", "c550", "extended")
+    assert meta_same == meta_dev
+    assert set(meta_ext["targets"]["c550"]) - set(meta_base["targets"]["c550"]) == more
+    with pytest.raises(ValueError, match="full PPU"):
+        stages(payload("cuda"), "cuda", "a100", "extended")
+    plan = planner.build_plan(
+        ROOT, profile="pr", changed=["flagscale/train/megatron/training/training.py"], labels=[]
+    )
+    with pytest.raises(ValueError, match="full PPU"):
+        stages(payload("ppu"), "ppu", "ppu", "extended")
+
+
+def test_overlay_checks_preserve_base_failures_but_reject_new_ones():
+    from tests.coverage_suites.requirements.extended import check_delta
+
+    old = {"onnx 1 has requirement protobuf>=4, but you have protobuf 3."}
+    assert check_delta(old, old, {"datasets"}) == sorted(old)
+    with pytest.raises(RuntimeError, match="s3fs"):
+        check_delta(
+            old, old | {"s3fs 1 has requirement fsspec==1, but you have fsspec 2."}, {"fsspec"}
+        )
+    with pytest.raises(RuntimeError, match="protobuf"):
+        check_delta(old, old, {"protobuf"})
+
+
+def test_offline_overlay_is_scoped_and_cleans_up_on_worker_error(tmp_path, monkeypatch):
+    import os
+
+    from tests.coverage_suites.requirements import extended
+
+    lock = ROOT / "tests/coverage_suites/requirements/ppu-cp312.lock"
+    pins = extended.validate(lock)
+    assert pins["s3fs"] == pins["fsspec"]
+    assert "torch" not in pins and "transformers" not in pins
+    base = {"PYTHONPATH": "/original"}
+    previous = os.environ.get("PYTHONPATH")
+    calls = []
+    monkeypatch.setattr(extended, "pip_problems", lambda env: set())
+    monkeypatch.setattr(extended.subprocess, "check_output", lambda *_a, **_kw: json.dumps(pins))
+    monkeypatch.setattr(extended.subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
+    with (
+        pytest.raises(RuntimeError, match="worker failed"),
+        extended.overlay(tmp_path, lock, base) as (env, audit),
+    ):
+        path, original = env["PYTHONPATH"].split(os.pathsep)
+        assert Path(path).is_dir() and original == "/original"
+        assert audit["pins"] == pins
+        assert audit["preexisting_conflicts"] == []
+        assert {"--require-hashes", "--no-index", "--no-deps", "--only-binary=:all:"} <= set(
+            calls[0]
+        )
+        raise RuntimeError("worker failed")
+    assert base["PYTHONPATH"] == "/original"
+    assert os.environ.get("PYTHONPATH") == previous
+    assert not Path(path).exists()

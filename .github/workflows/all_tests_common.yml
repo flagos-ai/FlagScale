@@ -335,6 +335,7 @@ jobs:
     name: unit_tests
     with:
       unit_selection: ${{ needs.checkout_and_config.outputs.unit_selection }}
+      coverage_plan: ${{ inputs.platform == 'ppu' && vars.FLAGSCALE_PPU_COVERAGE == 'base' && inputs.test_plan != '' && fromJSON(inputs.test_plan).profile == 'nightly' && inputs.test_plan || '' }}
       source_repository: ${{ inputs.source_repository }}
       source_sha: ${{ inputs.source_sha }}
       runtime_recovery_timeout_minutes: ${{ fromJson(needs.checkout_and_config.outputs.runtime_recovery_timeout_minutes) }}
