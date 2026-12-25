@@ -75,8 +75,8 @@ folder to get started.
     We recommend using the latest release of flagscale-train image.
     ```sh
     docker pull harbor.baai.ac.cn/flagscale/flagscale-train:dev-cu128-py3.12-20260319182856
-    docker run -itd --gpus all --shm-size=500g --name <name>  harbor.baai.ac.cn/flagscale/flagscale-train:dev-cu128-py3.12-20260319182856 /bin/bash
-    docker exec -it <name> /bin/bash
+    docker run -itd --gpus all --shm-size=500g --name flagscale-train harbor.baai.ac.cn/flagscale/flagscale-train:dev-cu128-py3.12-20260319182856 /bin/bash
+    docker exec -it flagscale-train /bin/bash
     conda activate flagscale-train
     ```
 
@@ -134,43 +134,57 @@ The following sections demonstrate how to run a distributed training task.
 
 Require Megatron-LM-FL env
 
+Run the following steps from the root of a FlagScale checkout inside the training
+container. The pip package does not include `examples/`. If you installed with
+pip and do not have a checkout, run:
+
+```sh
+git clone https://github.com/flagos-ai/FlagScale.git
+cd FlagScale
+```
+
 1. Prepare dataset demo and tokenizer:
 
     - dataset
 
         We provide a small processed data ([bin](https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.bin) and [idx](https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.idx)) from the [Pile](https://pile.eleuther.ai/) dataset.
         ```sh
-        mkdir -p ./data && cd ./data
-        wget https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.idx
-        wget https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.bin
+        mkdir -p ./data
+        wget -O ./data/enron_emails_demo_text_document_qwen.idx https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.idx
+        wget -O ./data/enron_emails_demo_text_document_qwen.bin https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/datasets/enron_emails_demo_text_document_qwen/enron_emails_demo_text_document_qwen.bin
         ```
 
     - tokenizer
         ```sh
-        mkdir -p ./qwentokenizer && cd ./qwentokenizer
-        wget "https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/tokenizer_config.json" -O tokenizer_config.json
-        wget "https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/qwen.tiktoken" -O qwen.tiktoken
-        wget "https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/qwen_generation_utils.py" -O qwen_generation_utils.py
-        wget "https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/tokenization_qwen.py" -O tokenization_qwen.py
+        mkdir -p ./qwentokenizer
+        wget -O ./qwentokenizer/tokenizer_config.json https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/tokenizer_config.json
+        wget -O ./qwentokenizer/qwen.tiktoken https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/qwen.tiktoken
+        wget -O ./qwentokenizer/qwen_generation_utils.py https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/qwen_generation_utils.py
+        wget -O ./qwentokenizer/tokenization_qwen.py https://baai-flagscale.ks3-cn-beijing.ksyuncs.com/tokenizers/qwentokenizer/tokenization_qwen.py
         ```
 
 2. Edit config:
 
-    Modify the data_path and tokenizer_path in ./examples/qwen3/conf/train/0_6b.yaml
+    Set `data_path` and `tokenizer_path` in `./examples/qwen3/conf/train/0_6b.yaml`.
+    Replace `/path/to/FlagScale` with the absolute checkout path inside the
+    container, as printed by `pwd`. Use the dataset filename without its `.bin`
+    or `.idx` extension.
     ```yaml
     data:
-        data_path: ./data/enron_emails_demo_text_document_qwen    # modify data_path here
+        data_path: /path/to/FlagScale/data/enron_emails_demo_text_document_qwen
         split: 1
         no_mmap_bin_files: true
         tokenizer:
             legacy_tokenizer: true
             tokenizer_type: QwenTokenizerFS
-            tokenizer_path: ./qwentokenizer   # modify tokenizer_path here
+            tokenizer_path: /path/to/FlagScale/qwentokenizer
             vocab_size: 151936
             make_vocab_size_divisible_by: 64
     ```
 
-    Modify config in ./examples/qwen3/conf/train.yaml
+    Select the `0_6b` config in `./examples/qwen3/conf/train.yaml` and set
+    `experiment.envs.CUDA_VISIBLE_DEVICES` to the GPUs available in the
+    container, for example `"0"` for a single GPU.
     ```yaml
     defaults:
       - _self_
