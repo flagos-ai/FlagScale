@@ -459,6 +459,30 @@ def tuple_type(x):
     return tuple(int(i) for i in x.strip('()').split(','))
 
 
+def _configure_vl_batch_size(args):
+    """Read the full DP share of a step before splitting it into variable-length packs."""
+    if not getattr(args, "vl_padding_free", False):
+        return
+    if not args.enable_vision or not args.calculate_per_token_loss:
+        raise ValueError("--vl-padding-free requires vision and --calculate-per-token-loss")
+    if args.rampup_batch_size or args.step_batch_size_schedule:
+        raise ValueError("--vl-padding-free requires a fixed global batch size")
+
+    dp = args.data_parallel_size
+    gbs = args.global_batch_size
+    if gbs is None or gbs <= 0 or gbs % dp:
+        raise ValueError("--vl-padding-free requires a positive --global-batch-size divisible by DP")
+    previous = args.micro_batch_size
+    args.micro_batch_size = gbs // dp
+    print_rank_0(
+        f"VL padding-free: micro_batch_size {previous} -> {args.micro_batch_size} "
+        f"(global_batch_size={gbs}, data_parallel_size={dp})"
+    )
+    # Evaluation does not run the training pack planner.
+    if args.eval_micro_batch_size is None:
+        args.eval_micro_batch_size = 1
+
+
 def validate_args(args, defaults={}):
     # Prep for checkpoint conversion.
     if args.ckpt_convert_format is not None:
@@ -760,6 +784,7 @@ def validate_args(args, defaults={}):
             int(x.strip()) for x in args.phase_transition_iterations.split(",")
         )
     # Batch size.
+    _configure_vl_batch_size(args)
     assert args.micro_batch_size is not None
     assert args.micro_batch_size > 0
     is_global_batch_size_explicitly_specified = getattr(

@@ -801,7 +801,7 @@ class TaskEncoder(
                     [[len(s.image_thw_grids), len(s.video_thw_grids)] for s in samples],
                     dtype=torch.long,
                 )
-                if getattr(self.args, "vl_micro_batch_tokens", None)
+                if pack_vl
                 else None
             ),
         )

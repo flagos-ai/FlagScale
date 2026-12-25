@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from itertools import combinations, product
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from megatron.training.arguments import _configure_vl_batch_size
 from megatron.training.datasets.qwenvl_packing import (
     prepare_vl_microbatches,
     split_vl_batch,
@@ -80,3 +82,55 @@ def test_dp_agreement_and_sample_count():
         batch["target"][0].fill_(-100)
         with pytest.raises(ValueError, match="no supervised"):
             prepare_vl_microbatches(iter([batch]), 1, 8, True, "cpu")
+
+
+def batch_args(**kwargs):
+    values = dict(
+        vl_padding_free=True,
+        enable_vision=True,
+        calculate_per_token_loss=True,
+        rampup_batch_size=None,
+        step_batch_size_schedule=None,
+        global_batch_size=256,
+        micro_batch_size=1,
+        data_parallel_size=8,
+        eval_micro_batch_size=None,
+    )
+    return SimpleNamespace(**{**values, **kwargs})
+
+
+@pytest.mark.parametrize("mbs", [None, 1, 7, 32, 128])
+@pytest.mark.parametrize("gbs,dp", [(256, 8), (1024, 8), (256, 4)])
+def test_vl_overrides_logical_microbatch(mbs, gbs, dp):
+    args = batch_args(global_batch_size=gbs, micro_batch_size=mbs, data_parallel_size=dp)
+    _configure_vl_batch_size(args)
+    assert args.micro_batch_size == gbs // dp
+    assert args.global_batch_size == gbs
+    assert args.eval_micro_batch_size == 1
+
+
+def test_vl_preserves_explicit_eval_mbs_and_leaves_other_runs_unchanged():
+    args = batch_args(eval_micro_batch_size=2)
+    _configure_vl_batch_size(args)
+    assert args.eval_micro_batch_size == 2
+    for args in (batch_args(vl_padding_free=False), SimpleNamespace(micro_batch_size=4)):
+        original = vars(args).copy()
+        _configure_vl_batch_size(args)
+        assert vars(args) == original
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(global_batch_size=257),
+        dict(global_batch_size=0),
+        dict(global_batch_size=None),
+        dict(rampup_batch_size=[8, 8, 1024]),
+        dict(step_batch_size_schedule=[(10, 64)]),
+        dict(enable_vision=False),
+        dict(calculate_per_token_loss=False),
+    ],
+)
+def test_vl_invalid_batch_config(invalid):
+    with pytest.raises(ValueError, match="--vl-padding-free"):
+        _configure_vl_batch_size(batch_args(**invalid))

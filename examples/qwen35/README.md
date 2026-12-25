@@ -421,7 +421,7 @@ PY
 
 ## 图文 SFT 的批内去填充
 
-在 Qwen3.5 的 Energon 图文训练中，设置 `model.vl_padding_free: true`（命令行 `--vl-padding-free`）可以将一个 microbatch 内的多条样本按原顺序压成一条 THD 序列。此选项默认关闭。以下字段覆盖原有训练配置，其他字段保持原值。
+Qwen3.5 Energon 图文训练默认关闭批内去填充。设置 `model.vl_padding_free: true`（命令行 `--vl-padding-free`）后，框架用 `global_batch_size / data_parallel_size` 覆盖训练的 `micro_batch_size`，即使配置中已有该值。日志会打印原值和生效值。以下字段覆盖原有训练配置。
 
 ```yaml
 system:
@@ -429,30 +429,18 @@ system:
   context_parallel_size: 1
   tp_comm_overlap: false
   sequence_parallel: true
-model:
-  vl_padding_free: true
-  micro_batch_size: 2
-```
-
-继续使用原有 WebDataset、分片顺序及消息监督规则。每条样本先独立计算三维 mRoPE 位置，图像和视频特征按样本顺序写入。语言模型使用与纯文本 SFT 相同的 THD 边界，保留原有的下一 token 标签。开启序列并行时，包尾最多补齐 `TP - 1` 个无监督位置。
-
-`micro_batch_size` 和 `global_batch_size` 仍按原始样本数计。`max_padding_length` 是单条样本的截断上限，一个包的长度可能达到 `micro_batch_size × max_padding_length`。请按最长组合预留显存。无需启用纯文本的 `sft_online_packing` 或重建数据。当前支持 PP=1、CP=1、关闭 TP 通信重叠和确定性模式的配置。对比吞吐时，保持样本顺序、全局 batch 和训练步数一致，按样本数或非填充 token 数统计。
-
-### 按 token 预算拆分训练 microbatch
-
-启用去填充后，可选用 `model.vl_micro_batch_tokens`（命令行 `--vl-micro-batch-tokens`）限制单次模型前向的包长。例如在上面的配置中加入以下设置。
-
-```yaml
-system:
   calculate_per_token_loss: true
 model:
   vl_padding_free: true
-  max_padding_length: 8192
-  micro_batch_size: 32
-  vl_micro_batch_tokens: 12288
+  global_batch_size: 256
+  seq_length: 8192
 ```
 
-数据加载器仍按 32 条读取。各 DP 副本在每个训练步开始时同步拆包数量，按原顺序在样本边界拆分，尽量缩短最长的包。一次 optimizer step 的样本数和学习率进度保持不变。训练以真实监督 token 数归一化，拆包会改变浮点规约顺序。开启序列并行时，预算需为 TP 的整数倍，且不能小于单条截断上限。预算只限制语言序列长度，图像分辨率、视觉特征和优化器状态也会影响显存。此设置仅适用于训练路径。
+当 DP 为 8 时，每个副本先读取 32 条原始样本，再按原顺序切成多个包。每次前向处理一个形状为 `[1, T]` 的包，`T` 不超过 `seq_length`。各副本同步包数，在样本边界上尽量均分长度。一次优化器更新仍消耗 256 条样本。切分会改变浮点规约顺序。改变加载器批大小时，多进程数据读取顺序也可能变化。
+
+单条样本默认截断到 `seq_length`，已有的 `max_padding_length` 可以指定更小的单条上限。每条样本独立计算三维 mRoPE 位置。图像和视频特征保持样本顺序，注意力、GDN 和 MTP 共享 THD 边界。开启序列并行时，`seq_length` 必须是 TP 的整数倍，包尾最多补齐 `TP - 1` 个无监督位置。图像分辨率和数量也会影响显存。验证集单独使用 `eval_micro_batch_size`，默认每次读取一条。
+
+要求固定全局批大小且能整除 DP，PP=1、CP=1，关闭 TP 通信重叠和确定性模式。无需启用纯文本的 `sft_online_packing` 或重建 WebDataset。
 
 ## 纯文本 SFT 的消息级监督
 

@@ -164,14 +164,12 @@ def model_provider(
         vision_model_spec = None
         vision_projector_spec = None
 
-    budget = getattr(args, "vl_micro_batch_tokens", None)
-    if budget is not None:
-        if not args.vl_padding_free or not args.calculate_per_token_loss:
-            raise ValueError("VL token budgeting requires --vl-padding-free and --calculate-per-token-loss")
-        alignment = args.tensor_model_parallel_size if args.sequence_parallel else 1
-        if budget < args.max_padding_length or budget % alignment:
-            raise ValueError("VL token budget must cover max-padding-length and respect TP alignment")
     if args.vl_padding_free:
+        alignment = args.tensor_model_parallel_size if args.sequence_parallel else 1
+        if args.seq_length is None or args.seq_length <= 0 or args.seq_length % alignment:
+            raise ValueError("VL padding-free requires a positive TP-aligned --seq-length")
+        if not 0 < args.max_padding_length <= args.seq_length:
+            raise ValueError("--max-padding-length must be positive and at most --seq-length")
         if not enable_vision or args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
             raise ValueError("VL padding-free training requires vision, CP=1 and PP=1")
         if args.tp_comm_overlap or args.deterministic_mode:
@@ -597,9 +595,14 @@ def datasets_provider(worker_config=None):
     )
     val_datasets_without_source_datasets = None
     if args.eval_iters > 0:
+        eval_mbs = args.eval_micro_batch_size if args.vl_padding_free else args.micro_batch_size
+        eval_batches = (
+            args.eval_global_batch_size // (eval_mbs * args.data_parallel_size)
+            if args.vl_padding_free else get_num_microbatches()
+        )
         val_datasets = get_val_datasets(
             dname,
-            batch_size=args.micro_batch_size,
+            batch_size=eval_mbs,
             task_encoder=TaskEncoder(),
             worker_config=worker_config,
             handler=print_error_handler,
@@ -608,7 +611,7 @@ def datasets_provider(worker_config=None):
         val_datasets_without_source_datasets = [
             LimitDataset(
                 RepeatDataset(val_ds, worker_config=worker_config),
-                length=args.eval_iters * get_num_microbatches(),
+                length=args.eval_iters * eval_batches,
                 worker_config=worker_config,
                 reset_after_epoch=True,
             )
@@ -712,11 +715,9 @@ def add_qwen35_extra_args(parser):
     group.add_argument("--spatial-merge-size", type=int, default=2)
     group.add_argument("--temporal-patch-size", type=int, default=2)
     group.add_argument("--patch-size", type=int, default=16)
-    group.add_argument("--max-padding-length", type=int, default=2048)
+    group.add_argument("--max-padding-length", type=int, default=None)
     group.add_argument("--vl-padding-free", action="store_true",
-                       help="Pack the current Energon microbatch into a single THD sequence.")
-    group.add_argument("--vl-micro-batch-tokens", type=int, default=None,
-                       help="Split VL training microbatches at sample boundaries to fit this token budget.")
+                       help="Override micro batch size with GBS/DP and pack samples up to --seq-length.")
     group.add_argument("--enable-variable-seq-lengths", action="store_true", default=False)
     group.add_argument("--vision-root", type=str, default=None)
     group.add_argument("--max-samples-per-sequence", type=int, default=2**31 - 1)
@@ -765,6 +766,8 @@ if __name__ == "__main__":
         extra_args_provider=add_qwen35_extra_args,
         args_defaults={'tokenizer_type': 'Qwen2VLTokenizer' if _enable_vision else 'HFTokenizerFS'},
     )
+    if args.max_padding_length is None:
+        args.max_padding_length = args.seq_length if args.vl_padding_free else 2048
     full_config = pretrain_cfg_container_from_args(args)
 
     if _enable_vision:

@@ -2654,13 +2654,13 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         ########## FlagScale End ##########
             step_iterator = data_iterator
             step_microbatches = get_num_microbatches()
-            if getattr(args, "vl_micro_batch_tokens", None) is not None:
+            if getattr(args, "vl_padding_free", False):
                 from megatron.training.datasets.qwenvl_packing import prepare_vl_microbatches
 
                 # Only the no-pipeline schedule sees the extra backward passes.
                 # Sample accounting and the LR schedule still use the logical batch.
                 step_iterator, step_microbatches = prepare_vl_microbatches(
-                    data_iterator, step_microbatches, args.vl_micro_batch_tokens,
+                    data_iterator, step_microbatches, args.seq_length,
                     mpu.get_tensor_model_parallel_rank() == 0, cur_platform.current_device(),
                 )
                 args.vl_step_microbatches = step_microbatches
