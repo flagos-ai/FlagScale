@@ -6,31 +6,68 @@
 #
 
 
-import os
-import random
 import socket
 import threading
-import uuid
 from functools import lru_cache
 from typing import Any
 
 import aiohttp
 import msgpack
 import zmq
-from quart import Quart, make_response, request
+from quart import Quart, Response, request
 from transformers import AutoTokenizer
 
 from flagscale import serve
 from flagscale.logger import logger
+from flagscale.serve.disagg_xpyd_core import (
+    DEFAULT_AIOHTTP_TIMEOUT as AIOHTTP_TIMEOUT,
+    DisaggStreamBody,
+    LoadManager,
+    NoAvailableInstanceError,
+    UpstreamError,
+    build_prefill_request,
+    count_chat_tokens_with_tokenizer,
+    count_text_tokens_with_tokenizer,
+    dispatch_router_request,
+    forward_request,
+    process_registration_frames,
+    random_uuid,
+)
+
+__all__ = [
+    "AIOHTTP_TIMEOUT",
+    "DisaggStreamBody",
+    "LoadManager",
+    "NoAvailableInstanceError",
+    "UpstreamError",
+    "app",
+    "build_prefill_request",
+    "count_chat_tokens",
+    "count_text_tokens",
+    "decode_cv",
+    "decode_instances",
+    "forward_request",
+    "handle_request",
+    "lm",
+    "load_hf_tokenizer",
+    "main",
+    "prefill_cv",
+    "prefill_instances",
+    "random_uuid",
+    "start_service_discovery",
+]
 
 serve.load_args()
 TASK_CONFIG = serve.task_config
-MODEL_PATH = TASK_CONFIG.serve[0].get("engine_args", {}).get("model", None)
+_SERVE_CFG = TASK_CONFIG.get("serve", None) or []
+_ENGINE_ARGS = ((_SERVE_CFG[0] or {}).get("engine_args", None) or {}) if _SERVE_CFG else {}
+MODEL_PATH = _ENGINE_ARGS.get("model", None)
 
 # Scheduling strategy: 'random', 'robin', 'slo'
-SCHEDULING_STRATEGY = (
-    TASK_CONFIG.experiment.get("runner", {}).get("deploy", {}).get("prefill_decode_strategy", "slo")
-)
+_EXPERIMENT_CFG = TASK_CONFIG.get("experiment", None) or {}
+_RUNNER_CFG = _EXPERIMENT_CFG.get("runner", None) or {}
+_DEPLOY_CFG = _RUNNER_CFG.get("deploy", None) or {}
+SCHEDULING_STRATEGY = _DEPLOY_CFG.get("prefill_decode_strategy", None) or "slo"
 
 
 @lru_cache(maxsize=32)
@@ -38,98 +75,26 @@ def load_hf_tokenizer(model_path: str):
     return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 
 
-def count_chat_tokens(messages: list[dict[str, Any]]) -> int:
+def count_chat_tokens(messages: Any) -> int:
+    if not MODEL_PATH:
+        logger.warning("MODEL_PATH is not configured; defaulting prompt token count to 0")
+        return 0
     tokenizer = load_hf_tokenizer(MODEL_PATH)
-    normalized_message = []
-    for msg in messages:
-        content = msg["content"]
-        if isinstance(content, list):
-            content = "".join(part["text"] for part in content if part.get("type") == "text")
-        normalized_message.append({"role": msg["role"], "content": content})
-    text = tokenizer.apply_chat_template(
-        normalized_message, add_generation_prompt=False, tokenize=False
-    )
-    return len(tokenizer.encode(text, add_special_tokens=False))
+    return count_chat_tokens_with_tokenizer(messages, tokenizer)
 
 
-def count_text_tokens(prompt: str) -> int:
+def count_text_tokens(prompt: Any) -> int:
+    if not MODEL_PATH:
+        logger.warning("MODEL_PATH is not configured; defaulting prompt token count to 0")
+        return 0
     tokenizer = load_hf_tokenizer(MODEL_PATH)
-    return len(tokenizer.encode(prompt, add_special_tokens=False))
+    return count_text_tokens_with_tokenizer(prompt, tokenizer)
 
 
-# -----------------------------------------------------------------------------
-# LoadManager: unified management of P/D instances and their load
-# -----------------------------------------------------------------------------
-class LoadManager:
-    def __init__(self):
-        self._lock = threading.Lock()
-        # Each resource type 'P' or 'D' maps to {http_addr: {'zmq': zmq_addr, 'load_num': int, 'load_len': int, 'compute_ratio': float}}
-        # load_num: num of req, load_len: num of tokens
-        self._instances: dict[str, dict[str, dict[str, object]]] = {"P": {}, "D": {}}
-
-    def register(self, rtype: str, http_addr: str, zmq_addr: str):
-        with self._lock:
-            if http_addr not in self._instances[rtype]:
-                self._instances[rtype][http_addr] = {
-                    "zmq": zmq_addr,
-                    "load_num": 0,
-                    "load_len": 0,
-                    "compute_ratio": 1.0,
-                }
-                logger.info(f"Registered new {rtype}-instance {http_addr} (zmq={zmq_addr})")
-            else:
-                # If zmq address changed, synchronize it
-                self._instances[rtype][http_addr]["zmq"] = zmq_addr
-
-    def increment_load(self, rtype: str, http_addr: str, tokens=0):
-        with self._lock:
-            self._instances[rtype][http_addr]["load_num"] += 1
-            self._instances[rtype][http_addr]["load_len"] += tokens
-            logger.debug(
-                f"[{rtype}] +1 load on {http_addr}, now={self._instances[rtype][http_addr]['load_num']}"
-            )
-
-    def decrement_load(self, rtype: str, http_addr: str, tokens=0):
-        with self._lock:
-            self._instances[rtype][http_addr]["load_num"] -= 1
-            self._instances[rtype][http_addr]["load_len"] -= tokens
-            logger.debug(
-                f"[{rtype}] -1 load on {http_addr}, now={self._instances[rtype][http_addr]['load_num']}"
-            )
-
-    def get_random(self, rtype: str) -> tuple[str, str]:
-        with self._lock:
-            items = list(self._instances[rtype].items())
-            logger.info(f"========== whole instance status {self._instances}==========")
-        http_addr, info = random.choice(items)
-        return http_addr, info["zmq"]
-
-    def get_robin_loaded(self, rtype: str) -> tuple[str, str]:
-        with self._lock:
-            http_addr, info = min(self._instances[rtype].items(), key=lambda kv: kv[1]["load_num"])
-            logger.info(f"========== whole instance status {self._instances}==========")
-        return http_addr, info["zmq"]
-
-    def get_slo_loaded(self, rtype: str, token_num: int = -1) -> tuple[str, str]:
-        with self._lock:
-            http_addr, info = min(
-                self._instances[rtype].items(),
-                key=lambda kv: (kv[1]["load_len"] + token_num) / kv[1]["compute_ratio"],
-            )
-            logger.info(f"========== whole instance status {self._instances}==========")
-        return http_addr, info["zmq"]
-
-    def get_loaded(
-        self, rtype: str, load_type: str = "robin", token_num: int = 0
-    ) -> tuple[str, str]:
-        if load_type == "random":
-            return self.get_random(rtype)
-        elif load_type == "robin":
-            return self.get_robin_loaded(rtype)
-        elif load_type == "slo":
-            return self.get_slo_loaded(rtype, token_num)
-        else:
-            raise ValueError(f"Unknown load type: {load_type}")
+def _count_request_tokens(endpoint: str, payload: dict[str, Any]) -> int:
+    if endpoint.endswith("/chat/completions"):
+        return count_chat_tokens(payload.get("messages"))
+    return count_text_tokens(payload.get("prompt"))
 
 
 # -----------------------------------------------------------------------------
@@ -149,23 +114,21 @@ decode_cv = threading.Condition()
 # -----------------------------------------------------------------------------
 def _listen_for_register(poller, router_socket):
     while True:
-        socks = dict(poller.poll())
-        if router_socket in socks:
-            remote_addr, message = router_socket.recv_multipart()
-            data = msgpack.loads(message)
-            typ = data.get("type")
-            http_addr = data.get("http_address")
-            zmq_addr = data.get("zmq_address")
-            if typ == "P":
-                with prefill_cv:
-                    prefill_instances[http_addr] = zmq_addr
-                lm.register("P", http_addr, zmq_addr)
-            elif typ == "D":
-                with decode_cv:
-                    decode_instances[http_addr] = zmq_addr
-                lm.register("D", http_addr, zmq_addr)
-            else:
-                logger.warning(f"Unexpected registration message: {data}")
+        try:
+            socks = dict(poller.poll())
+            if router_socket in socks:
+                frames = router_socket.recv_multipart()
+                process_registration_frames(
+                    frames,
+                    load_manager=lm,
+                    unpack_fn=msgpack.loads,
+                    prefill_instances=prefill_instances,
+                    decode_instances=decode_instances,
+                    prefill_cv=prefill_cv,
+                    decode_cv=decode_cv,
+                )
+        except Exception as exc:
+            logger.logger.error("Error in service discovery registration loop", exc_info=exc)
 
 
 def start_service_discovery(hostname, port):
@@ -191,93 +154,70 @@ def start_service_discovery(hostname, port):
 # -----------------------------------------------------------------------------
 # HTTP proxy & request forwarding
 # -----------------------------------------------------------------------------
-AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
 app = Quart(__name__)
+_http_session: aiohttp.ClientSession | None = None
 
 
-def random_uuid() -> str:
-    return uuid.uuid4().hex
+@app.before_serving
+async def _init_http_session() -> None:
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        _http_session = aiohttp.ClientSession(
+            timeout=AIOHTTP_TIMEOUT,
+            connector=aiohttp.TCPConnector(limit=0),
+        )
 
 
-async def forward_request(url, data, request_id):
-    async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
-        headers = {
-            "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
-            "X-Request-Id": request_id,
-        }
-        async with session.post(url=url, json=data, headers=headers) as resp:
-            if resp.status == 200:
-                async for chunk in resp.content.iter_chunked(1024):
-                    yield chunk
-            else:
-                content = await resp.read()
-                yield content
+@app.after_serving
+async def _close_http_session() -> None:
+    global _http_session
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session = None
 
 
 # support both /v1/completions and /v1/chat/completions
 @app.route("/v1/completions", methods=["POST"])
 @app.route("/v1/chat/completions", methods=["POST"])
 async def handle_request():
+    original_data = await request.get_json(silent=True)
+    endpoint = request.path  # this will be '/v1/completions' or '/v1/chat/completions'
+    active_session = (
+        _http_session if _http_session is not None and not _http_session.closed else None
+    )
+    result, error = await dispatch_router_request(
+        lm,
+        endpoint,
+        original_data,
+        strategy=SCHEDULING_STRATEGY,
+        token_counter=_count_request_tokens,
+        session=active_session,
+        timeout=AIOHTTP_TIMEOUT,
+        authorization=request.headers.get("Authorization"),
+    )
+    if error is not None:
+        return error
+    assert result is not None
+
+    if not result.is_streaming:
+        headers = {"Content-Type": result.content_type} if result.content_type else None
+        return Response(result.body or b"", status=result.status, headers=headers)
+
+    body = DisaggStreamBody(result)
     try:
-        original_data = await request.get_json()
-        endpoint = request.path  # this will be '/v1/completions' or '/v1/chat/completions'
-
-        # calculate tokens num
-        prompt_tokens_num = 0
-        if SCHEDULING_STRATEGY == "slo":
-            if request.path.endswith("/chat/completions"):
-                prompt_tokens_num = count_chat_tokens(original_data["messages"])
-            else:
-                prompt_tokens_num = count_text_tokens(original_data["prompt"])
-        logger.info(f"---------------- prompt_tokens_num {prompt_tokens_num} -------------- ")
-
-        # Prefill request: max_tokens=1
-        prefill_request = original_data.copy()
-        prefill_request["max_tokens"] = 1
-
-        # Select Prefill instance
-        prefill_addr, prefill_zmq = lm.get_loaded("P", SCHEDULING_STRATEGY, prompt_tokens_num)
-        logger.info(f"Selected P-instance {prefill_addr} via '{SCHEDULING_STRATEGY}'")
-
-        # Select Decode instance
-        decode_addr, decode_zmq = lm.get_loaded("D", SCHEDULING_STRATEGY, prompt_tokens_num)
-        logger.info(f"Selected D-instance {decode_addr} via '{SCHEDULING_STRATEGY}'")
-
-        # Keep original request_id composition format
-        request_id = f"___prefill_addr_{prefill_zmq}___decode_addr_{decode_zmq}_{random_uuid()}"
-
-        # Execute Prefill and update load
-        lm.increment_load("P", prefill_addr, prompt_tokens_num)
-        try:
-            async for _ in forward_request(
-                f"http://{prefill_addr}{endpoint}", prefill_request, request_id
-            ):
-                pass
-        finally:
-            lm.decrement_load("P", prefill_addr, prompt_tokens_num)
-
-        # Execute Decode and update load
-        async def tracked_decode():
-            lm.increment_load("D", decode_addr, prompt_tokens_num)
-            try:
-                async for chunk in forward_request(
-                    f"http://{decode_addr}{endpoint}", original_data, request_id
-                ):
-                    yield chunk
-            finally:
-                lm.decrement_load("D", decode_addr, prompt_tokens_num)
-
-        resp = await make_response(tracked_decode())
+        headers = {"Content-Type": result.content_type} if result.content_type else None
+        resp = Response(body, status=result.status, headers=headers)
         resp.timeout = None
         return resp
-
-    except Exception as e:
-        logger.error("Error in proxy server", exc_info=e)
-        return {"error": str(e)}, 500
+    except BaseException:
+        await body.aclose()
+        raise
 
 
 def main():
-    deploy_config = TASK_CONFIG.experiment.get("runner", {}).get("deploy", {})
+    experiment_cfg = TASK_CONFIG.get("experiment", None) or {}
+    runner_cfg = experiment_cfg.get("runner", None) or {}
+    deploy_config = runner_cfg.get("deploy", None) or {}
     serve_port = deploy_config.get("port", None)
     # Used to register with the pd service discovery
     pd_proxy_port = deploy_config.get("pd_proxy_port", None)
