@@ -16,6 +16,10 @@ import os
 import shlex
 import subprocess
 
+from flagscale.runner.backend.serve_launch_utils import (
+    count_visible_devices,
+    format_inline_env_assignments,
+)
 from flagscale.runner.launcher.launcher_base import LauncherBase
 from flagscale.runner.utils import (
     JobStatus,
@@ -31,7 +35,7 @@ class CloudLauncher(LauncherBase):
         self.config = config
         self.backend = backend
         self.user_args = self.backend.user_args
-        self.user_envs = self.backend.user_envs
+        self.user_envs = self.backend.user_envs or {}
         self.user_script = self.backend.user_script
         self.host = None
 
@@ -46,9 +50,7 @@ class CloudLauncher(LauncherBase):
         background=True,
         dryrun=False,
     ):
-        export_cmd = []
-        for k, v in self.user_envs.items():
-            export_cmd += [f"{k}={v}"]
+        export_cmd = format_inline_env_assignments(self.user_envs)
 
         cmd = shlex.join([*export_cmd, "python", self.user_script, *self.user_args])
 
@@ -61,13 +63,9 @@ class CloudLauncher(LauncherBase):
     def run(
         self, background=True, dryrun=False, monitor=False, interval=10, enable_monitoring=None
     ):
-        num_visible_devices = None
-        visible_devices = self.user_envs.get("CUDA_VISIBLE_DEVICES", None)
-        if visible_devices is not None and isinstance(visible_devices, str):
-            visible_devices = visible_devices.split(",")
-            num_visible_devices = len(visible_devices)
-
         runner_config = self.config.experiment.runner
+        device_type = runner_config.get("device_type", None)
+        num_visible_devices = count_visible_devices(self.user_envs, device_type=device_type)
 
         nproc_from_args = runner_config.get("nproc_per_node", None)
         nproc_per_node = get_nproc_per_node(None, nproc_from_args, num_visible_devices)
