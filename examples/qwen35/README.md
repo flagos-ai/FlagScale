@@ -419,6 +419,29 @@ PY
 
 稳定窗口内不保存 checkpoint（`save_interval: 1000`），第 15 步结束后仍会保存最终训练状态。比较结果见 [8 卡吞吐报告](throughput_report.md)。日志吞吐仍是框架语言模型计算量估算除以实际耗时，并非硬件计数器读数；固定长度消除了动态长度造成的口径不一致，但该指标不包含视觉编码器完整 FLOPs，也不等同于有效非 padding token 吞吐。
 
+## 图文 SFT 的批内去填充
+
+Qwen3.5 Energon 图文训练默认关闭批内去填充。设置 `model.vl_padding_free: true`（命令行 `--vl-padding-free`）后，框架用 `global_batch_size / data_parallel_size` 覆盖训练的 `micro_batch_size`，即使配置中已有该值。日志会打印原值和生效值。以下字段覆盖原有训练配置。
+
+```yaml
+system:
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  tp_comm_overlap: false
+  sequence_parallel: true
+  calculate_per_token_loss: true
+model:
+  vl_padding_free: true
+  global_batch_size: 256
+  seq_length: 8192
+```
+
+当 DP 为 8 时，每个副本先读取 32 条原始样本，再按原顺序切成多个包。每次前向处理一个形状为 `[1, T]` 的包，`T` 不超过 `seq_length`。各副本同步包数，在样本边界上尽量均分长度。一次优化器更新仍消耗 256 条样本。切分会改变浮点规约顺序。改变加载器批大小时，多进程数据读取顺序也可能变化。
+
+单条样本默认截断到 `seq_length`，已有的 `max_padding_length` 可以指定更小的单条上限。每条样本独立计算三维 mRoPE 位置。图像和视频特征保持样本顺序，注意力、GDN 和 MTP 共享 THD 边界。开启序列并行时，`seq_length` 必须是 TP 的整数倍，包尾最多补齐 `TP - 1` 个无监督位置。图像分辨率和数量也会影响显存。验证集沿用原来的填充方式，优先使用 `eval_micro_batch_size`，未指定时沿用覆盖前的 `micro_batch_size`。两项都省略时，验证每次读取一条。
+
+要求固定全局批大小且能整除 DP，PP=1、CP=1，关闭 TP 通信重叠和确定性模式。无需启用纯文本的 `sft_online_packing` 或重建 WebDataset。
+
 ## 纯文本 SFT 的消息级监督
 
 已有的纯文本 SFT 配置可以在 `train.data` 下设置 `sft_message_loss_mask: true`，对应命令行参数 `--sft-message-loss-mask`。该开关默认关闭，需要与 `sft: true` 一起使用。选择 `HFTokenizerFS` 时将 `tokenizer_path` 指向原始 HF checkpoint，选择 `SFTTokenizer` 时使用 `tokenizer_model`。开启后使用该 checkpoint 的 Qwen ChatML 模板。
