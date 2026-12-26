@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import torch
 from torch import nn
 from transformers.cache_utils import DynamicCache
@@ -124,6 +126,14 @@ class PiGemmaRMSNorm(nn.Module):
 def _get_pi_gemma_decoder_layer_base():
     """base for PiGemmaDecoderLayer"""
 
+    # Transformers 4.55 accepts the singular cache name. An unknown keyword
+    # falls through **kwargs without updating the cache during decoding.
+    cache_key = (
+        "past_key_value"
+        if "past_key_value" in inspect.signature(GemmaAttention.forward).parameters
+        else "past_key_values"
+    )
+
     class _PiGemmaDecoderLayerBase(GradientCheckpointingLayer):
         """Decoder layer that uses PiGemmaRMSNorm and _gated_residual, compatible with stock Gemma."""
 
@@ -162,7 +172,7 @@ def _get_pi_gemma_decoder_layer_base():
                 hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                **{cache_key: past_key_values},
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
