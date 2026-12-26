@@ -9,14 +9,15 @@ files before their optional accelerator and model imports run.
 
 The registry is in `.flagcicd/coverage_suites.yaml`. Register a directory once.
 Keep new capability-specific dependencies out of shared modules and conftest.
-Planned full Unit jobs run the developer selection first. The common workflow
-then calls `unit_product.py` with the same selection. It reuses the developer
-evidence and starts one isolated supplemental worker group through the existing
-Unit runner. The planner selects shared Runner and CPU tensor conversion tests
-on all nine registered devices. Each pilot can add a `validation` list for
-requested and nightly full Unit runs. PR and branch runs keep the pilot's
-`base` selection. The PPU wheel lock is restricted to PPU full Unit jobs.
-Affected-only jobs archive a partial report without running the supplemental group.
+All planned Unit jobs reuse the developer selection and its raw rank evidence.
+Ordinary PRs (including full developer runs) and affected-only runs archive a
+diagnostic Product Unit report. They never run supplemental suites or publish
+a full metric to FlagCICD. The same tracked product denominator applies.
+Full main pushes (branch), requested and nightly plans add the platform's
+base and validation Unit suites through the same runner. Their successful
+reports are eligible for publication when credentials are available.
+Offline extensions require an explicit platform-specific wheelhouse on a
+full requested or nightly run. The separate PPU nightly diagnostics are opt-in.
 Legacy jobs without an identified plan cannot publish a Product Unit score.
 
 | Location | What runs | Profile |
@@ -24,6 +25,8 @@ Legacy jobs without an identified plan cannot publish a Product Unit score.
 | unit/common | Runner, agents, services, topology, tuner and CPU checkpoint layout | all nine, full Unit |
 | unit/tools/{data,weights} | Offline datasets and checkpoint conversion | PPU base or validation |
 | unit/tools/vision | Qwen-VL sharding and rank files | Needs Qwen3-VL and Qwen2.5-VL |
+| unit/tools/decoder | DeepSeek and Qwen3 Engram checkpoint models | Validated Transformers 4 builds including Enflame |
+| unit/tools/training_media | Camera data, sample encoding and Parquet | Validated data runtimes |
 | unit/tools/transformers4 | Exported model, Hub and transfer APIs | Compatible Transformers 4 / Hub versions |
 | unit/tools/dcp | Streaming checkpoint round trips | Compatible PyTorch DCP storage API |
 | unit/tools/cuda_transport | Qwen-VL batch transport | Requires working CUDA tensor APIs |
@@ -35,7 +38,8 @@ Legacy jobs without an identified plan cannot publish a Product Unit score.
 | integration/runner | Linux processes and services | base |
 | integration/platforms/ppu | Two-device communication, optimizer, batch transport, data cursor | base |
 | functional/platforms/ppu | Gradient synchronization, restart and DP/TP/PP evaluation | base |
-| unit/models/{vla,diffusion} | Policy models, temporal data, sampling and video timing | extended |
+| unit/models/robot_data | Episode storage, sampling and video timing | extended, no policy model required |
+| unit/models/{vla,diffusion} | Policy and diffusion models | PPU, MetaX, Hygon and Enflame extended |
 | integration/{media,jsonl} | Dataset storage, video and local cache | extended |
 
 A new platform needs an explicit pilot, a compatible runtime, correct worker
@@ -128,6 +132,27 @@ or `PPU_VISIBLE_DEVICES` (PPU). With matching numeric masks, the memory
 check waits for the assigned devices. With no matching pair it checks all
 devices as before.
 
+For Hygon BW1000 (CPython 3.10) and Enflame S60 (CPython 3.12), use
+`hygon-cp310.lock` and `enflame-cp312.lock` respectively. These Linux x86-64
+locks supply PyAV, Draccus 0.11.5 and its configuration helpers. Hygon uses
+Diffusers 0.35.2. Enflame requires 0.36.0 to satisfy Megatron Bridge 0.4.1.
+For the policy and diffusion tests, keep the image's
+compatible PEFT, Transformers, datasets, PyArrow, torchvision and training
+runtime. The local fixtures use the file backend of fsspec. They do not
+access S3 or require the optional s3fs backend. Rebuild the offline wheel
+directory from the matching lock before enabling the extended job.
+Missing imports, mismatched hashes and new dependency conflicts fail the job.
+Base jobs do not load this overlay.
+
+After the controller and workflow are deployed, a full requested job can opt
+in via the repository variable `FLAGSCALE_UNIT_WHEELHOUSE_<PLATFORM>`
+(for example `FLAGSCALE_UNIT_WHEELHOUSE_HYGON`). Its value must be the path
+to the approved wheel directory **inside** the runner container. Provision
+it read-only in advance. No host mount or network download is added by the
+workflow. Leave the variable unset for the base job. Automatic PR, branch and
+nightly runs ignore this variable. Extended results are archived with the
+environment, versions and lock digest, and cannot update the base metric.
+
 Omitting `--wheelhouse` preserves the default CI profile. The temporary packages apply only to supplemental workers.
 The extended group needs dataset feature registration and local cache detection,
 as well as the model and media imports listed in the registry. An unavailable
@@ -145,12 +170,12 @@ Do not use it to substitute a combined score for Unit.
 The fixed scope is the Git-tracked Python tree under flagscale and tools,
 plus root run.py. Unexecuted statements remain in the denominator. The
 coverage-summary.json breakdown retains core and tools individually.
-coverage-unit.json uses developer and supplemental Unit hits. A completed full
-run adds coverage-combined.json with the file/line union of Unit, Qwen3, CLI,
+coverage-unit.json uses only the Unit stages selected for this profile.
+A completed PPU diagnostic run adds coverage-combined.json with the file/line union of Unit, Qwen3, CLI,
 gradient, resume and evaluation hits. Integration is tracked independently
 in pilot-integration/summary.json. Never treat a missing combined report as
 zero or substitute Unit. Do not merge older runs, other checkouts or profiles.
-Only `product/coverage-unit.json` from a successful planned full Unit job is
+Only `product/coverage-unit.json` from a successful full base Unit job with supplemental tests is
 eligible for the FlagCICD upload. It uses the existing coverage action and job name.
 Each `coverage.json` produced by coverage.py is a private input for reconciliation
 with the per-rank fragments. It must never be used as a fallback. Do not compare

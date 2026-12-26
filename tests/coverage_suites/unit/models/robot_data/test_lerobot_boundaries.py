@@ -200,3 +200,30 @@ def test_video_timestamp_offsets_and_destinations(mode):
         0.5,
         0.5,
     ]
+
+
+def test_reopen_local_episodes_preserves_actions_tasks_and_boundaries(robot):
+    from flagscale.train.datasets.lerobot_dataset import LeRobotDataset
+
+    for label, values in (("lift", [1, 2]), ("place", [5, 6, 7])):
+        for value in values:
+            robot.add_frame(
+                {"action": torch.tensor([value, -value], dtype=torch.float32), "task": label}
+            )
+        robot.save_episode()
+    robot.finalize()
+    reopened = LeRobotDataset(root=robot.root, download_videos=False)
+    assert len(reopened) == 5
+    assert reopened.meta.total_episodes == 2
+    assert reopened.meta.total_tasks == 2
+    for index, label, value, local_frame in [
+        (1, "lift", 2, 1),
+        (2, "place", 5, 0),
+        (4, "place", 7, 2),
+    ]:
+        row = reopened[index]
+        assert row["task"] == label
+        assert row["frame_index"].item() == local_frame
+        torch.testing.assert_close(
+            row["action"], torch.tensor([value, -value], dtype=torch.float32)
+        )

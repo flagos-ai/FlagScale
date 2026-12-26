@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Run the PPU pilot with an offline, process-local dependency overlay."""
+"""Run supplemental tests with an offline, process-local dependency overlay."""
 
 import argparse
 import hashlib
@@ -70,7 +70,9 @@ def check_delta(before, after, packages):
     # Match the requiring distribution as well as its dependencies.
     rejected = after - before
     for issue in after:
-        normalized = issue.lower().replace("_", "-")
+        # An extra such as coverage[toml] belongs to coverage. It does not
+        # identify a conflict with the separate toml distribution.
+        normalized = re.sub(r"(?<=[a-z0-9])\[[^\]]*\]", "", issue.lower().replace("_", "-"))
         if any(
             re.search(rf"(?<![a-z0-9-]){re.escape(pkg)}(?![a-z0-9-])", normalized)
             for pkg in packages
@@ -88,7 +90,12 @@ def overlay(wheelhouse, lock, base):
         raise ValueError("Missing wheel directory")
     with tempfile.TemporaryDirectory(prefix="unit-extra-") as directory:
         env = {**base, "PYTHONNOUSERSITE": "1", "PIP_CONFIG_FILE": os.devnull}
-        before = pip_problems(env)
+        # GCU startup patches import torch and log device initialization to stderr.
+        # Only suppress them for package inspection/install, never in pytest.
+        inspection = env.copy()
+        if lock.name == "enflame-cp312.lock":
+            inspection.update(ENFLAME_ENABLE_PATCHES="0", ENFLAME_ENABLE_AUTO_MIGRATION="0")
+        before = pip_problems(inspection)
         subprocess.run(
             [
                 sys.executable,
@@ -109,9 +116,10 @@ def overlay(wheelhouse, lock, base):
                 str(lock.resolve()),
             ],
             check=True,
-            env=env,
+            env=inspection,
         )
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [directory, env.get("PYTHONPATH")]))
+        inspection["PYTHONPATH"] = env["PYTHONPATH"]
         versions = subprocess.check_output(
             [
                 sys.executable,
@@ -120,12 +128,12 @@ def overlay(wheelhouse, lock, base):
                 "print(json.dumps({p:m.version(p) for p in sys.argv[1:]}))",
                 *pins,
             ],
-            env=env,
+            env=inspection,
             text=True,
         )
         if json.loads(versions) != pins:
             raise RuntimeError("Active distributions differ from the pinned overlay")
-        remaining = check_delta(before, pip_problems(env), pins)
+        remaining = check_delta(before, pip_problems(inspection), pins)
         yield (
             env,
             dict(

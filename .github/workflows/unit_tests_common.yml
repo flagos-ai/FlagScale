@@ -325,6 +325,8 @@ jobs:
         id: unit_test
         env:
           UNIT_SELECTION: ${{ inputs.unit_selection }}
+          # A prepared in-container path. Never install optional wheels into the developer runtime.
+          UNIT_WHEELHOUSE: ${{ inputs.unit_selection != '' && fromJSON(inputs.unit_selection).mode == 'full' && fromJSON(inputs.unit_selection).profile == 'requested' && vars[format('FLAGSCALE_UNIT_WHEELHOUSE_{0}', inputs.platform)] || '' }}
           FLAGSCALE_KEEP_UNIT_RANKS: ${{ inputs.unit_selection != '' && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -374,10 +376,15 @@ jobs:
           set -e
 
           if [ $exit_code -eq 0 ] && [ -n "$UNIT_SELECTION" ]; then
+            product_args=()
+            if [ -n "$UNIT_WHEELHOUSE" ]; then
+              product_args+=(--wheelhouse "$UNIT_WHEELHOUSE")
+              echo 'extended=true' >> "$GITHUB_OUTPUT"
+            fi
             "${CI_PYTHON_BIN:-python3}" .github/scripts/ci/unit_product.py \
               --selection-file "$RUNNER_TEMP/unit-selection.json" \
               --platform '${{ inputs.platform }}' --device '${{ inputs.device }}' \
-              --coverage-dir "$COVERAGE_REPORT_DIR"
+              --coverage-dir "$COVERAGE_REPORT_DIR" "${product_args[@]}"
           fi
           if [ $exit_code -eq 0 ]; then
             echo "Unit tests passed for ${{ inputs.platform }}/${{ inputs.device }}"
@@ -416,12 +423,20 @@ jobs:
         if: ${{ !cancelled() && inputs.unit_selection != '' && steps.unit_test.outcome == 'success' }}
         env:
           REPORT_PATH: ${{ env.COVERAGE_REPORT_DIR }}/product/coverage-unit.json
+          UNIT_PROFILE: ${{ fromJSON(inputs.unit_selection).profile }}
+          UNIT_EXTENDED: ${{ steps.unit_test.outputs.extended }}
           UNIT_MODE: ${{ fromJSON(inputs.unit_selection).mode }}
         run: |
           if [ -s "$REPORT_PATH" ]; then
             echo 'available=true' >> "$GITHUB_OUTPUT"
             if [ "${UNIT_MODE:-}" = "affected" ]; then
               echo 'Product Unit (affected tests only) archived. Full metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$UNIT_EXTENDED" = true ]; then
+              echo 'Product Unit (extended dependencies) archived separately. Base metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$UNIT_PROFILE" = pr ]; then
+              echo 'Product Unit (developer tests only) archived. Full metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo 'Product Unit (developer and supplemental tests) archived.' >> "$GITHUB_STEP_SUMMARY"
             fi
           else
             echo 'available=false' >> "$GITHUB_OUTPUT"
@@ -440,7 +455,7 @@ jobs:
           retention-days: 7
 
       - name: Upload coverage report to FlagCICD
-        if: ${{ !cancelled() && inputs.unit_selection != '' && fromJSON(inputs.unit_selection).mode == 'full' && env.FLAGCICD_TOKEN_SET == 'true' && steps.unit_test.outcome == 'success' && steps.coverage_report.outputs.available == 'true' }}
+        if: ${{ !cancelled() && inputs.unit_selection != '' && fromJSON(inputs.unit_selection).mode == 'full' && contains(fromJSON('["branch","requested","nightly"]'), fromJSON(inputs.unit_selection).profile) && steps.unit_test.outputs.extended != 'true' && env.FLAGCICD_TOKEN_SET == 'true' && steps.unit_test.outcome == 'success' && steps.coverage_report.outputs.available == 'true' }}
         continue-on-error: true
         timeout-minutes: 3
         # v2 resolved on 2026-10-15; pin the token-based API rather than a moving tag.

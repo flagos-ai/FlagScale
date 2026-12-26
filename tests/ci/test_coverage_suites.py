@@ -71,7 +71,7 @@ def test_default_nine_and_pilot_separation():
                         profile,
                         "base",
                     )
-                    assert default["unit"] == [path for path in paths if "/unit/common/" in path]
+                    assert default == ({} if profile == "pr" else {"unit": paths})
                 assert any("test_runner_topology.py" in path for path in paths)
     jobs = planner.coverage_jobs(ROOT, plan, "ppu", "ppu")
     assert set(jobs) == {"unit", "integration", "functional"}
@@ -157,7 +157,12 @@ def test_nightly_registration_and_report_boundaries(tmp_path):
     official = next(s for s in steps if s["name"] == "Upload coverage report to FlagCICD")
     assert official["with"]["report_path"].endswith("/product/coverage-unit.json")
     assert "full" in official["if"]
-    assert "unit_product.py" in next(s for s in steps if s.get("id") == "unit_test")["run"]
+    assert '["branch","requested","nightly"]' in official["if"]
+    assert "steps.unit_test.outputs.extended != 'true'" in official["if"]
+    unit = next(s for s in steps if s.get("id") == "unit_test")
+    assert "unit_product.py" in unit["run"] and '--wheelhouse "$UNIT_WHEELHOUSE"' in unit["run"]
+    condition = unit["env"]["UNIT_WHEELHOUSE"]
+    assert "profile == 'requested'" in condition and "mode == 'full'" in condition
     assert (
         next(s for s in steps if s.get("id") == "coverage_report")["env"]["REPORT_PATH"]
         == official["with"]["report_path"]
@@ -248,7 +253,8 @@ def test_optional_pr_and_policy_fail_closed(tmp_path):
     import yaml
     from coverage_selection import registry, select
 
-    assert set(select(ROOT, "ppu", "ppu", 2, "pr", "base")) == {"unit"}
+    assert not select(ROOT, "ppu", "ppu", 2, "pr", "base")
+    assert set(select(ROOT, "ppu", "ppu", 2, "branch", "base")) == {"unit"}
     with pytest.raises(ValueError, match="world size"):
         select(ROOT, "ppu", "ppu", 8, "requested", "base")
     shutil.copytree(ROOT / "tests/coverage_suites", tmp_path / "tests/coverage_suites")
@@ -326,3 +332,23 @@ CUDA_VISIBLE_DEVICES=$2 MACA_VISIBLE_DEVICES=$2 PPU_VISIBLE_DEVICES=$2 wait_for_
             timeout=5,
         )
         assert result.returncode == expected, result
+
+
+@pytest.mark.parametrize("platform,abi", [("hygon", "cp310"), ("enflame", "cp312")])
+def test_policy_models_are_offline_extensions_only(platform, abi):
+    plan = planner.build_plan(ROOT, profile="nightly", changed=None, labels=[])
+    device = plan["slices"][platform]["devices"][0]
+    base = planner.coverage_jobs(ROOT, plan, platform, device)["unit"]
+    extended = planner.coverage_jobs(ROOT, plan, platform, device, environment="extended")["unit"]
+    models = ROOT / "tests/coverage_suites/unit/models"
+    policies = {
+        str(p.relative_to(ROOT))
+        for group in ("vla", "diffusion")
+        for p in (models / group).glob("test_*.py")
+    }
+    assert policies and policies.isdisjoint(base["targets"][device])
+    assert policies <= set(extended["targets"][device])
+    lock = ROOT / f"tests/coverage_suites/requirements/{platform}-{abi}.lock"
+    pins = {line.split("==")[0] for line in lock.read_text().splitlines() if "==" in line}
+    assert {"av", "draccus", "diffusers"} <= pins
+    assert pins.isdisjoint({"datasets", "peft", "transformers", "torch"})

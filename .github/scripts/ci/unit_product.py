@@ -14,7 +14,12 @@ from coverage_worker import run_pytest_stage
 from flagcicd_unit import targets
 from product_coverage import ROOT, inventory
 
-MODEL_LOCKS = {("ppu", "ppu"): "ppu-cp312.lock", ("metax", "c550"): "metax-cp312.lock"}
+MODEL_LOCKS = {
+    ("enflame", "s60"): "enflame-cp312.lock",
+    ("hygon", "bw1000"): "hygon-cp310.lock",
+    ("ppu", "ppu"): "ppu-cp312.lock",
+    ("metax", "c550"): "metax-cp312.lock",
+}
 
 
 def stages(plan, platform, device, environment="base"):
@@ -30,10 +35,12 @@ def stages(plan, platform, device, environment="base"):
         raise ValueError("Inconsistent developer Unit plan")
     if environment == "extended":
         if plan["mode"] != "full" or (platform, device) not in MODEL_LOCKS:
-            raise ValueError("Isolated model dependencies require full PPU or MetaX Unit")
-        if platform == "metax" and plan["profile"] not in {"nightly", "requested"}:
-            raise ValueError("Use a full nightly or requested plan for MetaX model dependencies")
-    if plan["mode"] == "affected":
+            raise ValueError(
+                "Isolated model dependencies require full Unit on a registered platform"
+            )
+        if plan["profile"] not in {"nightly", "requested"}:
+            raise ValueError("Use a full nightly or requested plan for model dependencies")
+    if plan["mode"] == "affected" or plan["profile"] == "pr":
         return spec, None
     return spec, selection(ROOT, spec, "unit", plan["profile"], environment)
 
@@ -103,7 +110,8 @@ def run(selection_file, platform, device, directory, wheelhouse=None):
     publish(output, scope, units, {}, metadata)
     stats = json.loads((output / "coverage-unit.json").read_text())["totals"]
     print(
-        f"Product Unit ({spec['mode']}): {stats['covered_lines']}/{stats['num_statements']} ({stats['percent_covered_display']}%)"
+        f"Product Unit ({plan['profile']}, {spec['mode']}, "
+        f"{'developer + supplemental' if extra else 'developer only'}): {stats['covered_lines']}/{stats['num_statements']} ({stats['percent_covered_display']}%)"
     )
 
 

@@ -167,12 +167,21 @@ def test_isolated_model_units_require_an_approved_full_plan():
     meta_same, meta_ext = stages(payload("metax"), "metax", "c550", "extended")
     assert meta_same == meta_dev
     assert set(meta_ext["targets"]["c550"]) - set(meta_base["targets"]["c550"]) == more
-    with pytest.raises(ValueError, match="full PPU"):
+    for platform, device in (("hygon", "bw1000"), ("enflame", "s60")):
+        dev, base = stages(payload(platform), platform, device)
+        same, extended = stages(payload(platform), platform, device, "extended")
+        assert same == dev
+        added = set(extended["targets"][device]) - set(base["targets"][device])
+        assert added == more
+        requirements = set(extended["specs"][device]["requires"])
+        assert {"av", "diffusers", "draccus", "peft", "local_cache"} <= requirements
+        assert "s3fs" not in requirements
+    with pytest.raises(ValueError, match="full Unit"):
         stages(payload("cuda"), "cuda", "a100", "extended")
     plan = planner.build_plan(
         ROOT, profile="pr", changed=["flagscale/train/megatron/training/training.py"], labels=[]
     )
-    with pytest.raises(ValueError, match="full PPU"):
+    with pytest.raises(ValueError, match="full Unit"):
         stages(payload("ppu"), "ppu", "ppu", "extended")
 
 
@@ -187,6 +196,20 @@ def test_overlay_checks_preserve_base_failures_but_reject_new_ones():
         )
     with pytest.raises(RuntimeError, match="protobuf"):
         check_delta(old, old, {"protobuf"})
+
+
+def test_overlay_distinguishes_package_extras_from_distribution_names():
+    from tests.coverage_suites.requirements.extended import check_delta
+
+    prior = {
+        "pytest-cov 7.1.0 has requirement coverage[toml]>=7.10.6, but you have coverage 7.6.10."
+    }
+    assert check_delta(prior, prior, {"toml"}) == sorted(prior)
+    for packages in ({"coverage"}, {"pytest-cov"}):
+        with pytest.raises(RuntimeError, match="Incompatible overlay"):
+            check_delta(prior, prior, packages)
+    with pytest.raises(RuntimeError, match="Incompatible overlay"):
+        check_delta(set(), prior, {"toml"})
 
 
 def test_offline_overlay_is_scoped_and_cleans_up_on_worker_error(tmp_path, monkeypatch):
@@ -244,3 +267,58 @@ def test_unit_json_preserves_rank_files(tmp_path):
     assert len(list(tmp_path.glob(".coverage.*"))) == 2
     report = json.loads((tmp_path / "coverage.json").read_text())
     assert report["files"]["worker.py"]["executed_lines"] == [1, 2]
+
+
+def test_full_pr_keeps_developer_selection_only():
+    import flagcicd_plan as planner
+    from unit_product import stages
+
+    plan = planner.build_plan(ROOT, profile="pr", changed=[".github/workflows/ci.yml"], labels=[])
+    assert len(plan["slices"]) == 9
+    for platform, data in plan["slices"].items():
+        payload = json.loads(planner.outputs(plan, platform)["unit_selection"])
+        for device in data["devices"]:
+            assert payload["mode"] == "full"
+            assert planner.coverage_jobs(ROOT, plan, platform, device) == {}
+            assert stages(payload, platform, device) == (
+                planner.unit_spec(plan, platform, device),
+                None,
+            )
+            with pytest.raises(ValueError):
+                stages(payload, platform, device, "extended")
+
+
+def test_package_checks_do_not_disable_gcu_in_workers(tmp_path, monkeypatch):
+    from tests.coverage_suites.requirements import extended
+
+    lock = ROOT / "tests/coverage_suites/requirements/enflame-cp312.lock"
+    pins = extended.validate(lock)
+    assert pins == {
+        "av": "16.0.1",
+        "diffusers": "0.36.0",
+        "draccus": "0.11.5",
+        "mergedeep": "1.3.4",
+        "mypy-extensions": "1.1.0",
+        "pyyaml-include": "1.4.1",
+        "toml": "0.10.2",
+        "typing-inspect": "0.9.0",
+    }
+    before = {"ENFLAME_ENABLE_PATCHES": "1", "ENFLAME_ENABLE_AUTO_MIGRATION": "1"}
+    checked = []
+
+    def pip_check(env):
+        checked.append(env.copy())
+        return set()
+
+    monkeypatch.setattr(extended, "pip_problems", pip_check)
+    monkeypatch.setattr(extended.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        extended.subprocess, "check_output", lambda *args, **kwargs: json.dumps(pins)
+    )
+    with extended.overlay(tmp_path, lock, before) as (worker, audit):
+        assert len(checked) == 2
+        assert all(env[key] == "0" for env in checked for key in before)
+        assert all(worker[key] == "1" for key in before)
+        assert "PYTHONPATH" not in checked[0]
+        assert checked[1]["PYTHONPATH"] == worker["PYTHONPATH"]
+        assert audit["pins"] == pins

@@ -96,7 +96,7 @@ def select(root, platform, device, ranks, profile, environment):
     if not pilot or device not in pilot["devices"] or profile not in pilot["profiles"]:
         return {}
     enabled = set(pilot["base"])
-    if profile in {"requested", "nightly"}:
+    if profile in {"branch", "requested", "nightly"}:
         enabled.update(pilot.get("validation", []))
     if environment == "extended":
         enabled.update(pilot["extended"])
