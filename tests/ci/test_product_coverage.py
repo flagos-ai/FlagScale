@@ -219,3 +219,28 @@ def test_offline_overlay_is_scoped_and_cleans_up_on_worker_error(tmp_path, monke
     assert base["PYTHONPATH"] == "/original"
     assert os.environ.get("PYTHONPATH") == previous
     assert not Path(path).exists()
+
+
+def test_unit_json_preserves_rank_files(tmp_path):
+    import subprocess
+
+    coverage = pytest.importorskip("coverage")
+    source = tmp_path / "worker.py"
+    source.write_text("a = 1\nb = 2\n")
+    config = tmp_path / ".coveragerc"
+    config.write_text(f"[run]\nparallel = true\ndata_file = {tmp_path}/.coverage\n")
+    for rank in range(2):
+        data = coverage.CoverageData(basename=str(tmp_path / f".coverage.{rank}"))
+        data.set_context(f"unit-{rank}")
+        data.add_lines({str(source): {rank + 1}})
+        data.write()
+    script = ROOT / "tests/test_utils/runners/unit_coverage_report.py"
+    subprocess.run(
+        [sys.executable, "-m", "coverage", "combine", "--keep", f"--rcfile={config}", tmp_path],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run([sys.executable, script, config], cwd=tmp_path, check=True)
+    assert len(list(tmp_path.glob(".coverage.*"))) == 2
+    report = json.loads((tmp_path / "coverage.json").read_text())
+    assert report["files"]["worker.py"]["executed_lines"] == [1, 2]

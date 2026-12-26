@@ -240,8 +240,8 @@ EOF
     # All ranks have exited — safe to combine fragment files and generate report
     if [ "$USE_COVERAGE" = true ]; then
         log_info "Combining distributed coverage data..."
-        "$CI_PYTHON_BIN" -m coverage combine --rcfile="$COVERAGERC" "${combine_args[@]}" "$COVERAGE_DIR"
-        "$CI_PYTHON_BIN" -m coverage json --rcfile="$COVERAGERC" -o "$COVERAGE_DIR/coverage.json"
+        "$CI_PYTHON_BIN" -m coverage combine --rcfile="$COVERAGERC" "${combine_args[@]}" "$COVERAGE_DIR" || return 1
+        "$CI_PYTHON_BIN" "$SCRIPT_DIR/unit_coverage_report.py" "$COVERAGERC" || return 1
     fi
 
     return $test_exit
