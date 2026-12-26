@@ -183,3 +183,107 @@ def test_hardware_thresholds_and_summary(dist, monkeypatch, capsys, hot, full):
     assert "95.00W / 100.00W" in output
     assert "Tensor Parallel" not in output
     assert ("1 passed, 1 failed" if hot or full else "2 passed, 0 failed") in output
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        1.0,
+        float("nan"),
+        float("inf"),
+        torch.cuda.OutOfMemoryError("oom"),
+        RuntimeError("GPU lost"),
+        RuntimeError("invalid stride"),
+        ValueError("invalid"),
+    ],
+)
+def test_ecc_probe_stops_on_first_invalid_matrix(dist, result):
+    ops = health.torch
+    ops.cuda.OutOfMemoryError = torch.cuda.OutOfMemoryError
+    ops.randn = Mock(return_value=torch.eye(2))
+    ops.any, ops.isnan, ops.isinf = torch.any, torch.isnan, torch.isinf
+    if isinstance(result, Exception):
+        ops.matmul = Mock(side_effect=result)
+    else:
+        ops.matmul = Mock(side_effect=lambda a, b: (a @ b) * result)
+    passed = result == 1.0
+    assert health.check_ecc_error() is passed
+    assert ops.matmul.call_count == (5 if passed else 1)
+    assert ops.cuda.empty_cache.call_count == (5 if passed else 0)
+
+
+@pytest.mark.parametrize(
+    "outcomes", [(True,) * 5, (False, True, True, True, True), (True, True, True, False, False)]
+)
+def test_computation_requires_all_precisions_and_stress_checks(dist, monkeypatch, outcomes):
+    health.torch.double, health.torch.half = torch.double, torch.half
+    checks = Mock(side_effect=outcomes[:3])
+    monkeypatch.setattr(health, "check_computation_for_different_dtype", checks)
+    monkeypatch.setattr(health, "check_computation_endurance", lambda: outcomes[3])
+    monkeypatch.setattr(health, "check_ecc_error", lambda: outcomes[4])
+    log = Mock()
+    monkeypatch.setattr(health, "log_check_result", log)
+    assert health.check_computation_single() is all(outcomes)
+    assert [c.kwargs["dtype"] for c in checks.call_args_list] == [
+        torch.float32,
+        torch.double,
+        torch.half,
+    ]
+    log.assert_called_once_with("gpu_computation", "passed" if all(outcomes) else "failed")
+
+
+def test_sampler_ecc_baseline_survives_failed_query(monkeypatch):
+    from flagscale.runner.heartbeat import gpu_health
+
+    def row(corrected, uncorrected):
+        return SimpleNamespace(
+            stdout=f"0, GPU-A, 01, 535, 40, 15, 100, 512, 60, 100, No, {corrected}, {uncorrected}, No, No, No, None\n"
+        )
+
+    query = Mock(side_effect=[row(2, 0), OSError("unavailable"), row(5, 0), row(5, 1)])
+    monkeypatch.setattr(gpu_health.subprocess, "run", query)
+    sampler = gpu_health.NvidiaSmiHealthSampler(4)
+    assert sampler.sample("train", 1)["status"] == "healthy"
+    failure = sampler.sample("train", 1)
+    assert failure["status"] == "unavailable" and not failure["gpus"]
+    assert "OSError" in failure["error"]
+    next_sample = sampler.sample("train", 1)
+    assert next_sample["status"] == "warning"
+    assert next_sample["gpus"][0]["volatile_corrected_ecc_delta"] == 3
+    assert sampler.sample("train", 1)["status"] == "unhealthy"
+    assert query.call_args.kwargs["timeout"] == 4
+
+
+def test_collector_writes_last_snapshot_on_termination(monkeypatch, tmp_path):
+    import json
+
+    from flagscale.runner.heartbeat import gpu_health
+
+    out = tmp_path / "nested" / "health.json"
+    handlers = {}
+    monkeypatch.setattr(gpu_health.signal, "signal", handlers.__setitem__)
+
+    def stop_and_sample(self, run_id, node_rank):
+        handlers[gpu_health.signal.SIGTERM](None, None)
+        return dict(run_id=run_id, node_rank=node_rank, status="healthy")
+
+    monkeypatch.setattr(gpu_health.NvidiaSmiHealthSampler, "sample", stop_and_sample)
+    argv = [
+        "collector",
+        "--output-file",
+        str(out),
+        "--run-id",
+        "job",
+        "--node-rank",
+        "2",
+        "--nice",
+        "0",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(gpu_health.logging, "basicConfig", Mock())
+    assert gpu_health.main() == 0
+    assert json.loads(out.read_text()) == dict(run_id="job", node_rank=2, status="healthy")
+    assert list(out.parent.iterdir()) == [out]
+    argv.extend(["--interval", "0"])
+    with pytest.raises(SystemExit, match="greater than zero"):
+        gpu_health.main()

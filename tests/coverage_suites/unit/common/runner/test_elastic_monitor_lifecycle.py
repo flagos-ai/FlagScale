@@ -74,3 +74,59 @@ def test_monitor_hang_detection_and_diagnostic_use_shared_log(tmp_path):
     service._check_and_report_hang()
     report = tmp_path / "logs/monitor/host_0_localhost_diagnostic.txt"
     assert "HangError" in report.read_text() and "host_0_localhost.output" in report.read_text()
+
+
+def test_worker_diagnostics_prefer_current_log_and_isolate_bad_hosts(tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from flagscale.runner.elastic import monitor_service
+
+    monkeypatch.setattr(monitor_service, "signal", Mock())
+    runner = Runner()
+    runner.resources = {"head": {}, "worker": {}}
+    config = _config(tmp_path)
+    logs = tmp_path / "logs"
+    monitor = MonitorService(config, runner)
+    collected = Mock(side_effect=[OSError("head offline"), "worker.log"])
+    report = Mock(return_value="done")
+    monkeypatch.setattr(monitor_service, "collect_logs", collected)
+    monkeypatch.setattr(monitor_service, "generate_diagnostic_report", report)
+    monitor._collect_logs()
+    assert [c.args[1:3] for c in collected.call_args_list] == [("head", 0), ("worker", 1)]
+
+    source = logs / "host_1_worker.output"
+    source.write_text("worker")
+    monitor._generate_diagnostics()
+    assert report.call_count == 1
+    assert report.call_args.args[1:] == ("worker", 1, str(source))
+    current = Path(monitor.monitor_log_dir) / "host_1_worker_current.log"
+    current.write_text("latest")
+    monitor._generate_diagnostics()
+    assert report.call_args.args[3] == str(current)
+    monitor._write_manual_kill_diagnostic()
+    for rank, host in enumerate(runner.resources):
+        path = logs / "monitor" / f"host_{rank}_{host}_diagnostic.txt"
+        assert "MANUAL KILL DETECTED" in path.read_text()
+
+
+def test_monitor_handles_node_local_and_unallocated_jobs(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from flagscale.runner.elastic import monitor_service
+
+    monkeypatch.setattr(monitor_service, "signal", Mock())
+    config = _config(tmp_path)
+    config.experiment.runner.no_shared_fs = True
+    for host, rank in [("worker", 3), (None, None)]:
+        service = MonitorService(config, Runner(), host=host, node_rank=rank)
+        output = tmp_path / "logs" / "host.output"
+        output.write_text("local")
+        collect, report = Mock(), Mock()
+        monkeypatch.setattr(monitor_service, "collect_logs", collect)
+        monkeypatch.setattr(monitor_service, "generate_diagnostic_report", report)
+        service._collect_logs()
+        service._generate_diagnostics()
+        expected = (host or "localhost", rank or 0)
+        assert collect.call_args.args[1:3] == expected
+        assert report.call_args.args[1:] == (*expected, str(output))

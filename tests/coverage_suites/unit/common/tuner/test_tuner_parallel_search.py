@@ -222,3 +222,100 @@ def test_serving_rejects_insufficient_cards():
     )
     with pytest.raises(ValueError, match="num of strategies should not be 0"):
         ServeSearcher(cfg)
+
+
+@pytest.fixture
+def serving_tuner(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from flagscale.runner.auto_tuner import tuner_serve
+
+    cfg = serving_config(
+        2,
+        "vllm",
+        tensor_model_parallel_size=[1, 2],
+        pipeline_model_parallel_size=[1],
+        instance="auto",
+    )
+    cfg.experiment.exp_dir = str(tmp_path)
+    cfg.experiment.runner = {"nproc_per_node": 2, "deploy": {"use_fs_serve": False, "port": 8301}}
+    cfg.serve[0].engine_args = {}
+    cfg.experiment.auto_tuner.control = {"interval": 1, "max_time_per_task": 10}
+    now = [100.0]
+
+    def advance(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(tuner_serve, "time", SimpleNamespace(time=lambda: now[0], sleep=advance))
+    runners = []
+
+    def launch(task):
+        runner = Mock(task=task)
+        device = runner.launcher if tuner_serve.FLAGSCALE_USE_V1 else runner
+        device._query_status.return_value = tuner_serve.JobStatus.RUNNING
+        device._serve_alive.return_value = True
+        device._profile_serve.return_value = dict(
+            mean_e2el_ms=100.0,
+            request_throughput=2.0,
+            total_token_throughput=32.0,
+            mean_ttft_ms=50.0,
+            mean_itl_ms=7.123 if not runners else 12.0,
+            mean_tpot_ms=3.0,
+        )
+        runners.append(runner)
+        return runner
+
+    monkeypatch.setattr(tuner_serve, "SSHServeRunner", launch)
+    logger = tuner_serve.logging.getLogger("FlagScale-AutoTuner")
+    level = logger.level
+    tuner = tuner_serve.ServeAutoTuner(cfg)
+    try:
+        yield tuner, runners
+    finally:
+        tuner.logger.removeHandler(tuner.handler)
+        tuner.handler.close()
+        logger.setLevel(level)
+
+
+def test_serving_profiles_both_layouts_and_relaunches_lowest_latency(serving_tuner, tmp_path):
+    import csv
+
+    tuner, runners = serving_tuner
+    tuner.tune()
+    assert len(runners) == 3
+    for runner in runners:
+        runner.run.assert_called_once_with()
+    for runner in runners[:2]:
+        runner.stop.assert_called_once_with()
+    best = runners[-1]
+    best.stop.assert_not_called()
+    assert best.task.action == "run"
+    assert best.task.serve[0].engine_args.port == 8301
+    assert "resources" not in best.task.serve[0]
+    degrees = [r.task.serve[0].engine_args_specific.vllm.tensor_parallel_size for r in runners]
+    assert set(degrees[:2]) == {1, 2}
+    assert degrees[2] == degrees[0]
+    with (tmp_path / "auto_tuner/history.csv").open() as history:
+        assert [(row["idx"], float(row["itl"])) for row in csv.DictReader(history)] == [
+            ("1", 7.12),
+            ("2", 12.0),
+        ]
+
+
+@pytest.mark.parametrize(("idx", "elapsed"), [(1, 22.0), (2, 12.0)])
+def test_serving_bounds_unavailable_worker_and_allows_first_warmup(serving_tuner, idx, elapsed):
+    from flagscale.runner.auto_tuner import tuner_serve
+
+    tuner, runners = serving_tuner
+    tuner.gen()
+    tuner.idx = idx
+    tuner.run()
+    runner = runners[0]
+    device = runner.launcher if tuner_serve.FLAGSCALE_USE_V1 else runner
+    device._query_status.return_value = tuner_serve.JobStatus.TRANSITIONAL
+    tuner.monitor()
+    assert tuner.cur_strategy["stopped_by_tuner"]
+    assert tuner.cur_strategy["elapsed_time"] == elapsed
+    runner.stop.assert_called_once_with()
+    device._profile_serve.assert_not_called()

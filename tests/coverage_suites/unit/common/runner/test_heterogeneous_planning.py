@@ -1,6 +1,8 @@
 """Exercise hetero search, pruning and memory calculations on small real configs."""
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from omegaconf import OmegaConf
@@ -17,7 +19,10 @@ from flagscale.runner.auto_tuner.hetero.hetero_theoretical_memory import (
     _get_global_moe_pattern,
     _get_mesh_params_for_stage,
     hetero_compute_activation_memory,
+    hetero_compute_weight_and_optimizer_memory,
+    hetero_report_theoretical_memory,
 )
+from flagscale.runner.auto_tuner.utils import convert_config_to_megatron_args
 
 
 def _config(tmp_path, *, layer_split="auto", meshes=None, device_types=None, **tuner):
@@ -247,3 +252,158 @@ def test_activation_memory_respects_mesh_boundaries_moe_and_recompute():
     plain = hetero_compute_activation_memory(args, {**strategy, "recompute_method": None}, config)
     assert len(peak) == 2 and all(x > 0 for x in peak)
     assert all(recomputed <= baseline for recomputed, baseline in zip(peak, plain))
+
+
+def test_recompute_templates_require_complete_stage_coverage_and_expand_microbatches(tmp_path):
+    searcher = HeteroSearcher(
+        _config(tmp_path), {"first": {"type": "A", "slots": 1}, "second": {"type": "B", "slots": 1}}
+    )
+    searcher.recompute_search_space = {
+        "granularity": "auto",
+        "method": "auto",
+        "num_layers": [[[1, "ALL", 2]], [[1, "ALL", 3], [1, 2, 1]]],
+    }
+    assert searcher._generate_recompute_configs(0, 4) == [{}]
+    options = searcher._generate_recompute_configs(2, 4)
+    assert len(options) == 4
+    assert {
+        (
+            o["recompute_granularity_per_stage_micro_batch"][0][2],
+            o["recompute_method_per_stage_micro_batch"][0][2],
+        )
+        for o in options
+    } == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    for option in options:
+        assert option["recompute_num_layers_per_stage_micro_batch"] == [[1, 4, 3], [1, 2, 1]]
+    assert searcher._generate_recompute_configs(3, 4) == [{}]
+
+
+@pytest.fixture
+def convert_model(monkeypatch):
+    # Keep the external tokenizer contract deterministic without a Megatron installation.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    pad = Mock(return_value=512)
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.tokenizers.utils.build_tokenizer",
+        SimpleNamespace(vocab_size_with_padding=pad),
+    )
+    monkeypatch.setitem(
+        sys.modules, "megatron.training.arguments", SimpleNamespace(moe_freq_type=int)
+    )
+
+    def convert(**overrides):
+        model = dict(
+            hidden_size=96,
+            num_attention_heads=6,
+            num_layers=12,
+            seq_length=128,
+            global_batch_size=32,
+        )
+        model.update(overrides)
+        cfg = OmegaConf.create(
+            {"train": {"model": model, "system": {}, "data": {"tokenizer": {"vocab_size": 455}}}}
+        )
+        strategy = dict(
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=3,
+            data_parallel_size=4,
+            expert_model_parallel_size=2,
+            use_distributed_optimizer=True,
+            micro_batch_size=1,
+            num_layers_per_virtual_pipeline_stage=2,
+            sequence_parallel=True,
+            recompute_granularity=None,
+            recompute_method=None,
+            recompute_num_layers=None,
+            context_parallel_size=1,
+        )
+        args = convert_config_to_megatron_args(cfg, strategy)
+        if "padded_vocab_size" not in overrides:
+            pad.assert_called_once_with(455, args)
+        return args
+
+    return convert
+
+
+@pytest.mark.parametrize(
+    "options,ffn",
+    [
+        ({}, 384),
+        ({"swiglu": True}, 256),
+        ({"swiglu": True, "multiple_of": 128, "hidden_dim_multiplier": 1.2}, 384),
+        ({"ffn_hidden_size": 160}, 160),
+    ],
+)
+def test_model_conversion_rounds_gated_layers_and_preserves_parallelism(
+    convert_model, options, ffn
+):
+    args = convert_model(**options)
+    assert (args.ffn_hidden_size, args.kv_channels, args.num_query_groups) == (ffn, 16, 6)
+    assert (args.world_size, args.virtual_pipeline_model_parallel_size) == (24, 2)
+    assert (args.padded_vocab_size, args.expert_tensor_parallel_size) == (512, 2)
+
+
+def test_model_conversion_rejects_invalid_dimensions(convert_model):
+    with pytest.raises(AssertionError):
+        convert_model(hidden_size=97)
+    with pytest.raises(AssertionError, match="multiplier"):
+        convert_model(swiglu=True, multiple_of=16, hidden_dim_multiplier=0)
+
+
+def test_per_mesh_optimizer_sharding_and_peak_memory(convert_model, monkeypatch):
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    args = convert_model(
+        padded_vocab_size=512,
+        group_query_attention=True,
+        num_query_groups=2,
+        num_experts=4,
+        moe_ffn_hidden_size=128,
+        moe_router_topk=2,
+        moe_layer_freq=2,
+    )
+    config = OmegaConf.create({"train": {"model": {"global_batch_size": 32}}})
+    strategy = {
+        "hetero_process_meshes": [[2, 1, 2, 4, 1], [2, 1, 2, 4, 2]],
+        "hetero_pipeline_layer_split": [4, 4, 4],
+        "pipeline_model_parallel_size": 3,
+        "micro_batch_size": 1,
+        "sequence_parallel": True,
+    }
+    static = hetero_compute_weight_and_optimizer_memory(args, strategy, config)
+    assert static[1] > static[0] > 0
+    args.use_distributed_optimizer = False
+    unsharded = hetero_compute_weight_and_optimizer_memory(args, strategy, config)
+    # With DP=4 the distributed optimizer stores 4 + 12/4 bytes instead of 18.
+    for idx in (0, 1):
+        assert unsharded[idx] == static[idx] * 18 / 7
+    acts = hetero_compute_activation_memory(args, strategy, config)
+    assert len(acts) == 3 and min(acts) > 0
+    assert hetero_report_theoretical_memory(strategy, config, args) == [
+        int((unsharded[0] + acts[0]) / 2**20),
+        int((unsharded[1] + max(acts[1:])) / 2**20),
+    ]
+    del args.hidden_size
+    assert hetero_report_theoretical_memory(strategy, config, args) == [float("inf")] * 2
+
+
+@pytest.mark.parametrize("q_rank", [None, 8])
+def test_latent_attention_norm_counts_only_active_low_rank_projections(convert_model, q_rank):
+    args = convert_model(
+        multi_latent_attention=True,
+        qk_head_dim=8,
+        qk_pos_emb_head_dim=4,
+        v_head_dim=8,
+        kv_lora_rank=16,
+        q_lora_rank=q_rank,
+        untie_embeddings_and_output_weights=True,
+    )
+    strategy = {
+        "hetero_process_meshes": [[1, 1, 1, 1, 1]] * 2,
+        "hetero_pipeline_layer_split": [6, 6],
+    }
+    before = hetero_compute_weight_and_optimizer_memory(args, strategy, None)
+    args.qk_layernorm = True
+    after = hetero_compute_weight_and_optimizer_memory(args, strategy, None)
+    for idx in (0, 1):
+        assert after[idx] - before[idx] == 6 * (16 + (q_rank or 0)) * 16

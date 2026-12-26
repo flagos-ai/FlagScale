@@ -367,3 +367,105 @@ def test_manifest_rejects_unsupported_input_before_reading_it(converter, tmp_pat
     manifest.write_text(yaml.safe_dump({"datasets": [{"json_path": "data.csv"}]}))
     with pytest.raises(ValueError, match=r"Unsupported file type: data\.csv"):
         converter.LazySupervisedDataset(str(manifest), ChatTokenizer(), converter.DataArguments())
+
+
+@pytest.mark.parametrize(
+    "style,method", [("LLAMA_2", "llama_2"), ("GEMMA", "gemma"), ("TWO", "v1"), ("MPT", "mpt")]
+)
+@pytest.mark.parametrize("image", [False, True])
+def test_conversation_masks_and_rejects_misaligned_token_counts(converter, style, method, image):
+    # One ID per character, including BOS. Gemma's turn terminator spans two IDs.
+    class Conversation:
+        roles = ("user", "bot")
+        sep_style = style
+        sep = "|\n" if style == "GEMMA" else "|"
+        sep2 = "~"
+
+        def append_message(self, role, text):
+            self.messages.append((role, text))
+
+        def get_prompt(self):
+            (_, question), (_, answer) = self.messages
+            if style == "LLAMA_2":
+                return f"[INST] {question} [/INST] {answer}~"
+            if style == "TWO":
+                return f"user: {question}|bot: {answer}~"
+            prefix = "system|" if style == "MPT" else ""
+            return f"{prefix}user{question}{self.sep}bot{answer}{self.sep}"
+
+    class Tokenizer:
+        model_max_length = 256
+        pad_token_id = 0
+        extra = False
+
+        def __call__(self, text, **kwargs):
+            if isinstance(text, list):
+                return SimpleNamespace(
+                    input_ids=torch.tensor([self(row).input_ids for row in text])
+                )
+            ids = [1, *map(ord, text)]
+            if self.extra and text.endswith(("~", "|", "|\n")):
+                ids.append(2)
+            return SimpleNamespace(input_ids=ids)
+
+    def tokenize_image(text, tokenizer, return_tensors=None):
+        ids = tokenizer(text).input_ids
+        return torch.tensor(ids) if return_tensors else ids
+
+    converter.conversation_lib.default_conversation = SimpleNamespace(copy=Conversation)
+    setattr(converter.conversation_lib.SeparatorStyle, style, style)
+    converter.tokenizer_image_token = tokenize_image
+    encode = getattr(converter, "preprocess_" + method)
+    tok = Tokenizer()
+    rows = [
+        [
+            {"from": "gpt", "value": "omit"},
+            {"from": "human", "value": "Q"},
+            {"from": "gpt", "value": "A"},
+        ]
+    ]
+    sample = encode(rows, tok, has_image=image)
+    ids, labels = sample["input_ids"][0], sample["labels"][0]
+    assert labels[0].item() == -100
+    assert labels[ids == ord("Q")].tolist() == [-100]
+    assert labels[ids == ord("A")].tolist() == [ord("A")]
+    tok.extra = True
+    assert encode(rows, tok, has_image=image)["labels"].eq(-100).all()
+    with pytest.raises(AssertionError):
+        encode([[rows[0][1]] * 2], tok, has_image=image)
+
+
+@pytest.mark.parametrize(
+    "rank,checkpoint,include_embeddings", [(0, True, False), (-1, False, True), (1, True, True)]
+)
+def test_adapter_checkpoint_selects_weights_and_limits_writes_to_primary_rank(
+    converter, tmp_path, monkeypatch, rank, checkpoint, include_embeddings
+):
+    trainer = Mock()
+    trainer.args = SimpleNamespace(
+        mm_tunable_parts="mm_vision_resampler", local_rank=rank, use_im_start_end=include_embeddings
+    )
+    weights = {
+        key: torch.tensor([i])
+        for i, key in enumerate(["mm_projector", "vision_resampler", "embed_tokens", "lm_head"])
+    }
+    trainer.model.named_parameters.return_value = weights.items()
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    converter.maybe_zero_3 = lambda value, **kwargs: value.clone()
+    dest = tmp_path / "checkpoint-12" if checkpoint else tmp_path
+    converter.safe_save_model_for_hf_trainer(trainer, str(dest))
+    trainer.accelerator.wait_for_everyone.assert_called_once()
+    trainer.model.config.save_pretrained.assert_called_once_with(str(dest))
+    if rank > 0:
+        assert not list(tmp_path.rglob("*.bin"))
+        return
+    path = (
+        tmp_path / "mm_projector/checkpoint-12.bin" if checkpoint else tmp_path / "mm_projector.bin"
+    )
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    expected = {"mm_projector", "vision_resampler"}
+    if include_embeddings:
+        expected.add("embed_tokens")
+    assert set(saved) == expected
+    for key in expected:
+        torch.testing.assert_close(saved[key], weights[key])

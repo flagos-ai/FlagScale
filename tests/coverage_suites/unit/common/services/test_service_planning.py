@@ -219,3 +219,121 @@ def test_missing_local_device_count_rejected_before_launch(config, engine):
     config.experiment.runner.device_type = "gpu"
     with pytest.raises(ValueError, match="nproc_per_node must be specified"):
         Runner(config).run(dryrun=True)
+
+
+@pytest.mark.parametrize(
+    "disaggregate, docker", [(True, "worker"), (False, None), (False, "worker")]
+)
+def test_cloud_teardown_targets_workers_and_stops_the_selected_backend(
+    config, tmp_path, disaggregate, docker
+):
+    config.experiment.runner.deploy.prefill_decode_disaggregation = disaggregate
+    config.experiment.runner.docker = docker
+    config.nodes = [["head", {}], ["node2", {}], ["node3", {}]]
+    config.logging = {"scripts_dir": str(tmp_path)}
+    backend = backend_vllm.VllmBackend.__new__(backend_vllm.VllmBackend)
+    backend.task_type, backend.launcher_type = "serve", "cloud"
+    script = Path(backend.generate_stop_script(config, "head", 0)).read_text()
+    commands = [line for line in script.splitlines() if line.startswith("ssh ")]
+    assert [line.split()[3:5] for line in commands] == [["2222", "node2"], ["2222", "node3"]]
+    for line in commands:
+        assert ("docker exec worker" in line) == bool(docker)
+        assert ("pkill -f vllm" if disaggregate else "ray_path} stop") in line
+    assert ("run_disagg_xpyd_router" in script) == disaggregate
+    assert script.rstrip().endswith("echo finished")
+
+
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("shared", [True, False])
+def test_inference_launch_and_shutdown_agree_on_pid_and_log_paths(
+    config, tmp_path, background, shared
+):
+    config.experiment.runner.no_shared_fs = not shared
+    config.inference = {
+        "logging": {key: str(tmp_path / key) for key in ("log_dir", "pids_dir", "scripts_dir")}
+    }
+    backend = backend_vllm.VllmBackend.__new__(backend_vllm.VllmBackend)
+    backend.task_type = "inference"
+    start = Path(
+        backend.generate_run_script(config, "worker", 2, "python infer.py", background)
+    ).read_text()
+    stop = Path(backend.generate_stop_script(config, "worker", 2)).read_text()
+    logfile = "host_2_worker.output" if shared else "host.output"
+    assert str(tmp_path / "log_dir" / logfile) in start
+    assert start.index("source env.sh") < start.index("python infer.py")
+    pid = str(tmp_path / "pids_dir" / "host_2_worker.pid")
+    assert f"pid=$(cat {pid})" in stop
+    assert stop.rstrip().endswith("echo finished")
+    if background:
+        assert "nohup" in start and f"echo $! > {pid}" in start
+    else:
+        assert "pipefail" in start and "tee -a" in start and pid not in start
+
+
+@pytest.fixture(params=[runner_serve, backend_vllm])
+def cloud_script(request, monkeypatch, config, tmp_path):
+    module = request.param
+    config.logging = dict(
+        scripts_dir=str(tmp_path / "scripts"),
+        log_dir=str(tmp_path / "logs"),
+        pids_dir=str(tmp_path / "pids"),
+    )
+    config.experiment.runner.update(master_addr="head", master_port=6479, nproc_per_node=3)
+    monkeypatch.setenv("AIRS_ACCELERATOR_NUM", "3")
+    if module is backend_vllm:
+        backend = backend_vllm.VllmBackend.__new__(backend_vllm.VllmBackend)
+        backend.task_type, backend.launcher_type = "serve", "cloud"
+        generate = backend.generate_run_script
+        monkeypatch.setattr(module, "get_ip_addr", lambda: "192.0.2.1")
+    else:
+        generate = runner_serve._generate_cloud_run_script_serve
+
+    def render(host, available=True):
+        monkeypatch.setattr(module, "get_addr", lambda: host)
+        monkeypatch.setattr(module, "is_master_node", lambda name: name == host)
+        monkeypatch.setattr(
+            module,
+            "wait_for_ray_master",
+            lambda addr, port: available and (addr, port) == ("head", 6479),
+        )
+        path = generate(config, host or "localhost", 0, "python serve.py", background=False)
+        return Path(path).read_text().replace('\\"', '"')
+
+    return render
+
+
+@pytest.mark.parametrize(
+    "kind,resource",
+    [("cpu", "--num-cpus=3"), ("gpu", "--num-gpus=3"), ("npu", "--resources='{\"npu\": 3}'")],
+)
+@pytest.mark.parametrize("host", ["head", "worker", ""])
+def test_cloud_role_owns_only_its_resources(config, cloud_script, host, kind, resource):
+    config.experiment.runner.device_type = kind
+    script = cloud_script(host)
+    start = next(line for line in script.splitlines() if "} start " in line)
+    assert resource in start
+    if host == "worker":
+        assert "--address=head:6479" in start and "python serve.py" not in script
+    else:
+        assert "--head" in start and ("--port=6479" in start) == bool(host)
+        assert "python serve.py" in script and "tee -a" in script
+
+
+def test_cloud_worker_fails_closed_on_unreachable_master_or_empty_slots(monkeypatch, cloud_script):
+    with pytest.raises(ValueError, match="connect to master"):
+        cloud_script("worker", available=False)
+    monkeypatch.setenv("AIRS_ACCELERATOR_NUM", "0")
+    with pytest.raises(ValueError, match="slots"):
+        cloud_script("head")
+
+
+@pytest.mark.parametrize("runner_cls", [Runner, SSHServeRunner])
+@pytest.mark.parametrize(
+    "kind,resource", [("gpu", "--num-gpus=4"), ("cpu", "--num-cpus=4"), ("npu", '"npu": 4')]
+)
+def test_single_host_ray_capacity(config, runner_cls, kind, resource):
+    config.experiment.runner.update(device_type=kind, nproc_per_node=4)
+    run, stop = _scripts(runner_cls(config), background=False)
+    line = next(line for line in run.splitlines() if "start --head" in line)
+    assert resource in line.replace('\\"', '"')
+    assert "ray_path} stop" in stop

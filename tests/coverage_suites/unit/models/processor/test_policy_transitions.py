@@ -3,6 +3,8 @@
 """Verify that camera layouts, joint order and commands survive policy preprocessing."""
 
 import math
+import os
+import sys
 
 import numpy as np
 import pytest
@@ -25,7 +27,13 @@ from flagscale.train.processor.env_processor import LiberoProcessorStep
 
 
 @pytest.mark.parametrize("multiple", [False, True])
-def test_camera_schema_matches_tensor_layout(multiple):
+def test_camera_schema_matches_tensor_layout(multiple, monkeypatch):
+    # Some Hygon training imports leave a CuPy placeholder in sys.modules.
+    # einops probes that module before PyTorch even for CPU image tensors.
+    if os.getenv("FLAGSCALE_TEST_PLATFORM") == "hygon" and not hasattr(
+        sys.modules.get("cupy"), "ndarray"
+    ):
+        monkeypatch.delitem(sys.modules, "cupy", raising=False)
     img = np.arange(6 * 8 * 3, dtype=np.uint8).reshape(6, 8, 3)
     pixels = {"front": img, "rear": 255 - img} if multiple else img
     obs = {
