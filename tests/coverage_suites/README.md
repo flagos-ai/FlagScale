@@ -1,4 +1,4 @@
-# Product Unit coverage and optional diagnostics
+# Product Unit coverage
 
 These suites belong to CI. Developer Unit and Functional tests keep their existing
 locations and commands. A normal pytest directory search skips these suites.
@@ -17,7 +17,7 @@ Full main pushes (branch), requested and nightly plans add the platform's
 base and validation Unit suites through the same runner. Their successful
 reports are eligible for publication when credentials are available.
 Offline extensions require an explicit platform-specific wheelhouse on a
-full requested or nightly run. The separate PPU nightly diagnostics are opt-in.
+full requested or nightly run.
 Legacy jobs without an identified plan cannot publish a Product Unit score.
 
 | Location | What runs | Profile |
@@ -35,16 +35,12 @@ Legacy jobs without an identified plan cannot publish a Product Unit score.
 | unit/training/swift_json | Local JSONL ingestion and strict malformed-row checks | PPU base |
 | unit/models/image_transforms | Requires the torchvision v2 transform hook used by the product | Validated builds only |
 | unit/models/kerv | Fused rotary, cache and decoder correctness | PPU base or validated backends |
-| integration/runner | Linux processes and services | base |
-| integration/platforms/ppu | Two-device communication, optimizer, batch transport, data cursor | base |
-| functional/platforms/ppu | Gradient synchronization, restart and DP/TP/PP evaluation | base |
 | unit/models/robot_data | Episode storage, sampling and video timing | extended, no policy model required |
 | unit/models/{vla,diffusion} | Policy and diffusion models | PPU, MetaX, Hygon and Enflame extended |
-| integration/{media,jsonl} | Dataset storage, video and local cache | extended |
 
 A new platform needs an explicit pilot, a compatible runtime, correct worker
 count, a tested runner adapter and evidence from the device. Reuse the same
-portable groups. Never enable PPU-only scripts on another backend.
+portable groups.
 
 ### Reusing a suite on a new backend
 
@@ -76,25 +72,6 @@ this group on another platform. Keep the other Swift tests independent.
 KERV rotary kernels need separate device validation, including non-monotonic
 positions and writes to a key-cache slice. Neither group is a prerequisite
 for the other model or training suites.
-
-## Running on PPU
-
-Use a fresh checkout in the prepared two-PPU training image with the training
-overlay, Megatron-LM-FL and TransformerEngine-FL available to the interpreter,
-the flagscale CLI on PATH, coverage 7.6.10, and the original Qwen3 data and
-tokenizer mounts. Run from the repository root. Give each experiment a new
-directory outside the checkout with room for a full optimizer checkpoint.
-
-```sh
-python .github/scripts/ci/ppu_shadow.py --out /tmp/ppu-unit-001 --unit-only
-python .github/scripts/ci/ppu_shadow.py --out /tmp/ppu-all-001
-```
-
-To enable a future Nightly pilot set the repository variable
-`FLAGSCALE_PPU_COVERAGE` to `base` after review. Clear it to disable.
-It runs after the Product Unit upload, reuses both verified Unit stages and
-archives its own reports separately. Inspect the pilot step outcome and artifact
-independently of the main job. No extra package is installed by Nightly.
 
 ## Optional offline dependencies
 
@@ -162,8 +139,7 @@ a pinned package fails the job. Unrelated base conflicts remain visible in
 is removed when the process leaves the overlay context.
 
 Keep extended and base results separate. The workflow still publishes the
-default full Product Unit profile. The standalone `extended.py` launcher is PPU-only.
-Do not use it to substitute a combined score for Unit.
+default full Product Unit profile. Use `unit_product.py` for all platforms.
 
 ## Reports
 
@@ -171,17 +147,21 @@ The fixed scope is the Git-tracked Python tree under flagscale and tools,
 plus root run.py. Unexecuted statements remain in the denominator. The
 coverage-summary.json breakdown retains core and tools individually.
 coverage-unit.json uses only the Unit stages selected for this profile.
-A completed PPU diagnostic run adds coverage-combined.json with the file/line union of Unit, Qwen3, CLI,
-gradient, resume and evaluation hits. Integration is tracked independently
-in pilot-integration/summary.json. Never treat a missing combined report as
-zero or substitute Unit. Do not merge older runs, other checkouts or profiles.
+Functional, integration and benchmark runs do not contribute to this metric.
+Do not merge older runs, other checkouts or profiles.
 Only `product/coverage-unit.json` from a successful full base Unit job with supplemental tests is
 eligible for the FlagCICD upload. It uses the existing coverage action and job name.
 Each `coverage.json` produced by coverage.py is a private input for reconciliation
 with the per-rank fragments. It must never be used as a fallback. Do not compare
 percentages across the old dynamic and the fixed product scopes. If a required
 worker, suite or rank fails validation the job cannot publish a Unit metric.
-An optional Nightly diagnostic failure does not invalidate the Unit evidence.
+## Offline audit
+
+Use `python .github/scripts/ci/coverage_audit.py --baseline coverage-unit.json
+--source-revision <commit> --out <new-directory>` from the same product revision.
+Add `--supplement <report.json>` to inspect incremental lines. The projection
+writes summary.json, missing.json and, with a supplement, additional-lines.json.
+It cannot publish a CI metric. Check report provenance before comparing runs.
 
 Run the controller regression tests without a training environment with
 `python -m pytest --confcutdir=tests/ci tests/ci -q`.

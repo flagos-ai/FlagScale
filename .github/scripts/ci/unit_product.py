@@ -56,7 +56,6 @@ def run(selection_file, platform, device, directory, wheelhouse=None):
     env = {**os.environ, "CI_PYTHON_BIN": sys.executable}
     for key in (
         "GITHUB_ENV",
-        "FLAGSCALE_PPU_FT_DIR",
         "COVERAGE_PROCESS_START",
         "FLAGSCALE_UNIT_SUPPLEMENT",
     ):
@@ -107,7 +106,7 @@ def run(selection_file, platform, device, directory, wheelhouse=None):
             raise
     if inventory()[1] != identity:
         raise ValueError("Product changed during Unit execution")
-    publish(output, scope, units, {}, metadata)
+    publish(output, scope, units, metadata)
     stats = json.loads((output / "coverage-unit.json").read_text())["totals"]
     print(
         f"Product Unit ({plan['profile']}, {spec['mode']}, "

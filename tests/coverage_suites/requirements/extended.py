@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run supplemental tests with an offline, process-local dependency overlay."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -11,9 +10,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
 ALLOWED = {
     "datasets",
     "diffusers",
@@ -142,33 +139,3 @@ def overlay(wheelhouse, lock, base):
                 preexisting_conflicts=remaining,
             ),
         )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wheelhouse", type=Path, required=True)
-    parser.add_argument("--lock", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--unit-only", action="store_true")
-    args = parser.parse_args()
-    validate(args.lock)
-    if not args.wheelhouse.is_dir() or args.out.exists():
-        parser.error("Expected a local wheel directory and an unused output path")
-    if not Path("/dev/alixpu").exists():
-        parser.error("PPU image required")
-    with overlay(args.wheelhouse, args.lock, os.environ) as (env, _):
-        command = [
-            sys.executable,
-            str(ROOT / ".github/scripts/ci/ppu_shadow.py"),
-            "--environment",
-            "extended",
-            "--out",
-            str(args.out.resolve()),
-        ]
-        if args.unit_only:
-            command.append("--unit-only")
-        subprocess.run(command, check=True, cwd=ROOT, env=env)
-
-
-if __name__ == "__main__":
-    main()

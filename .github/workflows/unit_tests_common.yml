@@ -21,11 +21,6 @@ on:
         required: false
         description: Optional FlagCICD report upload token; unavailable in fork PRs
     inputs:
-      coverage_plan:
-        type: string
-        required: false
-        default: ''
-        description: Optional verified Nightly plan for the PPU product coverage pilot
       unit_selection:
         type: string
         required: false
@@ -470,60 +465,3 @@ jobs:
           job_name: coverage-${{ inputs.platform }}-${{ inputs.device }}-unittest
           fail_on_error: 'false'
           runner_set_name: ${{ fromJson(inputs.runs_on)[0] }}
-
-      # Shadow only. This runs after the official upload and cannot replace it.
-      - name: PPU product coverage (Nightly pilot)
-        id: coverage_pilot
-        if: inputs.platform == 'ppu' && inputs.device == 'ppu' && inputs.coverage_plan != '' && fromJSON(inputs.coverage_plan).profile == 'nightly' && steps.unit_test.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 40
-        env:
-          COVERAGE_PLAN: ${{ inputs.coverage_plan }}
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_ROOT"
-          unset GITHUB_ENV
-          source .github/scripts/set_env_common.sh
-          ci_resolve_python_bin
-          export PATH="$(dirname "$CI_PYTHON_BIN"):$PATH"
-          export MEGATRON_INSTALL_DIR="$GITHUB_WORKSPACE/megatron-lm-fl-install"
-          ci_configure_training_pythonpath
-          # Mirror the console entry point in pyproject.toml without installing into the job.
-          cli_dir=$(mktemp -d "$RUNNER_TEMP/ppu-cli-XXXXXXXX")
-          trap 'rm -f "$cli_dir/flagscale"; rmdir "$cli_dir"' EXIT
-          printf '%s\n' "#!$CI_PYTHON_BIN" 'from flagscale.cli import flagscale' 'raise SystemExit(flagscale())' > "$cli_dir/flagscale"
-          chmod 700 "$cli_dir/flagscale"
-          export PATH="$cli_dir:$PATH"
-          printf '%s\n' "$COVERAGE_PLAN" > "$RUNNER_TEMP/ppu-nightly.json"
-          unset COVERAGE_PLAN
-          "$CI_PYTHON_BIN" .github/scripts/ci/ppu_shadow.py \
-            --plan-file "$RUNNER_TEMP/ppu-nightly.json" --reuse-unit "$COVERAGE_REPORT_DIR" \
-            --out "$RUNNER_TEMP/ppu-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-
-      - name: Archive PPU shadow reports
-        if: ${{ !cancelled() && (steps.coverage_pilot.outcome == 'success' || steps.coverage_pilot.outcome == 'failure') }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: ppu-product-shadow-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/coverage-*.json
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/pilot-*/evidence/
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/pilot-integration/summary.json
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/train/evidence/
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/*/execution.json
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/*/metrics.json
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/*/coverage/summary.json
-            ${{ runner.temp }}/ppu-product-${{ github.run_id }}-${{ github.run_attempt }}/*/status.json
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Summarize PPU shadow status
-        if: ${{ !cancelled() && (steps.coverage_pilot.outcome == 'success' || steps.coverage_pilot.outcome == 'failure') }}
-        env:
-          PILOT_STATUS: ${{ steps.coverage_pilot.outcome }}
-        run: |
-          echo "PPU product coverage pilot (base) — $PILOT_STATUS" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$PILOT_STATUS" != success ]; then
-            echo "::warning::Incomplete PPU coverage pilot. Do not publish a combined result."
-          fi

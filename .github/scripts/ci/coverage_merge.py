@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Publish fixed-scope line reports for official Unit reporting and optional diagnostics."""
+"""Publish fixed-scope line reports for verified Product Unit stages."""
 
 import json
 from datetime import datetime, timezone
@@ -53,29 +53,23 @@ def line_report(scope, hits, version, excluded=None):
     )
 
 
-def publish(directory, scope, units, functional, metadata):
-    """Accept validated hits from one checkout/run. Only publish combined on complete FT."""
-    if (
-        not units
-        or units.keys() & functional.keys()
-        or not all([*units.values(), *functional.values()])
-    ):
-        raise ValueError("Missing product evidence or duplicate source")
-    sources = {**units, **functional}
-    result = {"metadata": metadata, "combined": None}
-    for kind, inputs in (("unit", units), ("combined", sources)):
-        path = directory / f"coverage-{kind}.json"
-        if kind == "combined" and not functional:
-            if path.exists():
-                raise ValueError("Refusing a stale combined report")
-            continue
-        report = line_report(
-            scope,
-            set().union(*inputs.values()),
-            metadata.get("coverage_version"),
-            metadata.get("excluded"),
-        )
-        summary = summarize(scope, inputs)
-        result[kind] = {name: summary[name] for name in ("product", "core", "tools")}
-        path.write_text(json.dumps(report, sort_keys=True) + "\n")
+def publish(directory, scope, units, metadata):
+    """Publish Unit evidence only. Preserve the summary schema for existing readers."""
+    if not units or not all(units.values()):
+        raise ValueError("Missing product evidence")
+    if (directory / "coverage-combined.json").exists():
+        raise ValueError("Refusing a stale combined report")
+    report = line_report(
+        scope,
+        set().union(*units.values()),
+        metadata.get("coverage_version"),
+        metadata.get("excluded"),
+    )
+    summary = summarize(scope, units)
+    result = {
+        "metadata": metadata,
+        "combined": None,
+        "unit": {name: summary[name] for name in ("product", "core", "tools")},
+    }
+    (directory / "coverage-unit.json").write_text(json.dumps(report, sort_keys=True) + "\n")
     (directory / "coverage-summary.json").write_text(json.dumps(result, indent=2) + "\n")

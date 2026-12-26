@@ -112,12 +112,7 @@ def coverage_jobs(root, plan, platform, device, *, environment="base"):
     if spec["mode"] != "full":
         return {}
     groups = select(root, platform, device, spec["ranks"], plan["profile"], environment)
-    return {
-        kind: paths
-        if kind == "functional"
-        else selection(root, spec, kind, plan["profile"], environment)
-        for kind, paths in groups.items()
-    }
+    return {kind: selection(root, spec, kind, plan["profile"], environment) for kind in groups}
 
 
 def functional_spec(plan: dict, platform: str, case: dict) -> dict:

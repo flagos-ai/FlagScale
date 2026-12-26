@@ -4,8 +4,8 @@ pilots:
   ppu:
     devices: [ppu]
     profiles: [branch, nightly, requested]
-    base: [common, tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, kerv, swift, swift_json, runner, distributed, qwen3]
-    extended: [robot_data, vla, media, jsonl]
+    base: [common, tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, kerv, swift, swift_json]
+    extended: [robot_data, vla]
   ascend:
     devices: [unit-910c]
     profiles: [branch, nightly, requested]
@@ -100,19 +100,6 @@ suites:
   processor:
     paths: [unit/models/processor]
     requires: [torch, PIL, safetensors]
-  runner:
-    paths: [integration/runner]
-    requires: [linux, omegaconf]
-  distributed:
-    paths: [integration/platforms/ppu]
-    requires: [torch.distributed, megatron.core]
-    platforms: [ppu]
-    world_size: 2
-  qwen3:
-    paths: [functional/platforms/ppu]
-    requires: [torch.distributed, megatron.core]
-    platforms: [ppu]
-    world_size: 2
   robot_data:
     paths: [unit/models/robot_data]
     requires: [torch, torchvision, datasets, register_feature, local_cache, pyarrow, av, pandas, PIL]
@@ -120,9 +107,3 @@ suites:
     paths: [unit/models/vla, unit/models/diffusion]
     requires: [draccus, diffusers, peft, register_feature, local_cache, pyarrow, av, torchvision, pandas]
     platforms: [ppu, metax, hygon, enflame]
-  media:
-    paths: [integration/media]
-    requires: [av, pyarrow, register_feature, PIL]
-  jsonl:
-    paths: [integration/jsonl]
-    requires: [local_cache]

@@ -9,7 +9,6 @@ from flagcicd_contract import UniqueLoader, fingerprint, safe_path
 
 BASE = "tests/coverage_suites/"
 POLICY = ".flagcicd/coverage_suites.yaml"
-FUNCTIONS = {"ppu_resume.py", "ppu_eval.py", "ppu_gradient_sync.py"}
 
 
 def _names(values):
@@ -40,11 +39,7 @@ def registry(root):
         ):
             raise ValueError(f"Invalid suite: {name}")
         for path in group["paths"]:
-            if not safe_path(path) or path.split("/")[0] not in {
-                "unit",
-                "integration",
-                "functional",
-            }:
+            if not safe_path(path) or not path.startswith("unit/"):
                 raise ValueError(f"Unsafe coverage path: {path}")
             directory = root / BASE / path
             if directory.resolve() != directory or not directory.is_dir():
@@ -52,10 +47,7 @@ def registry(root):
             found = []
             for file in sorted(directory.rglob("*.py")):
                 rel = file.relative_to(root).as_posix()
-                if path.startswith("functional/"):
-                    if file.name not in FUNCTIONS:
-                        raise ValueError(f"Unknown functional adapter: {rel}")
-                elif not (file.name.startswith("test_") or file.name.endswith("_test.py")):
+                if not (file.name.startswith("test_") or file.name.endswith("_test.py")):
                     continue
                 if (
                     not safe_path(rel)
@@ -82,7 +74,7 @@ def registry(root):
             set(pilot) - {"validation"} != {"devices", "profiles", "base", "extended"}
             or len(set(groups)) != len(groups)
             or not set(groups) <= set(config["suites"])
-            or not set(pilot["profiles"]) <= {"pr", "branch", "nightly", "requested"}
+            or not set(pilot["profiles"]) <= {"branch", "nightly", "requested"}
         ):
             raise ValueError(f"Invalid coverage pilot: {platform}")
     return config, registered
@@ -109,16 +101,13 @@ def select(root, platform, device, ranks, profile, environment):
             continue
         if group.get("world_size", ranks) != ranks:
             raise ValueError(f"Incorrect world size for {name}")
-        kind = path[len(BASE) :].split("/")[0]
-        if profile in {"pr", "branch"} and kind != "unit":
-            continue
-        selected.setdefault(kind, []).append(path)
+        selected.setdefault("unit", []).append(path)
     return selected
 
 
 def selection(root, base, kind, profile, environment):
-    if kind not in {"unit", "integration"}:
-        raise ValueError("Expected a pytest suite")
+    if kind != "unit":
+        raise ValueError("Expected a Unit suite")
     platform, device, ranks = base["platform"], base["device"], base["ranks"]
     groups = select(root, platform, device, ranks, profile, environment)
     paths = groups.get(kind)

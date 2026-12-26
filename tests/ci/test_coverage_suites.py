@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Coverage suites stay out of the default CI, including legacy full runs."""
+"""Only registered supplemental Unit tests belong in full Product Unit jobs."""
 
 import json
 import sys
@@ -15,7 +15,7 @@ from coverage_selection import select
 from flagcicd_unit import targets
 
 
-def test_default_nine_and_pilot_separation():
+def test_nine_platforms_keep_developer_and_supplemental_unit_separate():
     plan = planner.build_plan(
         ROOT,
         profile="requested",
@@ -74,21 +74,17 @@ def test_default_nine_and_pilot_separation():
                     assert default == ({} if profile == "pr" else {"unit": paths})
                 assert any("test_runner_topology.py" in path for path in paths)
     jobs = planner.coverage_jobs(ROOT, plan, "ppu", "ppu")
-    assert set(jobs) == {"unit", "integration", "functional"}
+    assert set(jobs) == {"unit"}
     unit = jobs["unit"]
     assert any(f.endswith("test_runner_topology.py") for f in targets(ROOT, unit, "ppu"))
     assert not any("test_ppu_" in f or "vla/" in f for f in unit["targets"]["ppu"])
-    assert any(
-        f.endswith("test_ppu_optimizer_step.py") for f in jobs["integration"]["targets"]["ppu"]
-    )
-    assert len(jobs["functional"]) == 3
     bad = json.loads(json.dumps(unit))
-    bad["targets"]["ppu"][0] = "tests/coverage_suites/../ci/test_ppu_coverage.py"
+    bad["targets"]["ppu"][0] = "tests/coverage_suites/../ci/test_product_coverage.py"
     with pytest.raises(ValueError):
         targets(ROOT, bad, "ppu")
     extended = planner.coverage_jobs(ROOT, plan, "ppu", "ppu", environment="extended")
     assert any("test_groot_training.py" in f for f in extended["unit"]["targets"]["ppu"])
-    assert any("test_episode_storage.py" in f for f in extended["integration"]["targets"]["ppu"])
+    assert set(extended) == {"unit"}
 
 
 def test_optional_collection_is_off_by_default():
@@ -139,21 +135,22 @@ def test_dependency_failures_are_actionable():
         check(["unavailable_ppu_library"])
 
 
-def test_nightly_registration_and_report_boundaries(tmp_path):
+def test_nightly_registration_and_report_boundaries():
     import yaml
-    from ppu_shadow import prepare_plan
 
-    prepare_plan(tmp_path, profile="nightly")
-    jobs = json.loads((tmp_path / "coverage-jobs.json").read_text())
-    assert jobs["unit"]["specs"]["ppu"]["profile"] == "nightly"
-    assert "ppu_resume.py" in {Path(p).name for p in jobs["functional"]}
-    workflow = yaml.safe_load((ROOT / ".github/workflows/unit_tests_common.yml").read_text())
-    steps = workflow["jobs"]["unit_test"]["steps"]
-    pilot = next(s for s in steps if s.get("id") == "coverage_pilot")
-    assert pilot["continue-on-error"] and "ppu" in pilot["if"] and "nightly" in pilot["if"]
-    assert "ppu_shadow.py" in pilot["run"]
-    assert "from flagscale.cli import flagscale" in pilot["run"]
-    assert "pip install" not in pilot["run"]
+    plan = planner.build_plan(ROOT, profile="nightly", changed=None, labels=[])
+    assert len(plan["slices"]) == 9
+    for platform, data in plan["slices"].items():
+        for device in data["devices"]:
+            jobs = planner.coverage_jobs(ROOT, plan, platform, device)
+            assert set(jobs) == {"unit"}
+            assert jobs["unit"]["specs"][device]["profile"] == "nightly"
+    workflows = ROOT / ".github/workflows"
+    common = (workflows / "unit_tests_common.yml").read_text()
+    caller = (workflows / "all_tests_common.yml").read_text()
+    assert "coverage_plan" not in common + caller
+    steps = yaml.safe_load(common)["jobs"]["unit_test"]["steps"]
+    assert all("ppu" not in step.get("uses", "").lower() for step in steps)
     official = next(s for s in steps if s["name"] == "Upload coverage report to FlagCICD")
     assert official["with"]["report_path"].endswith("/product/coverage-unit.json")
     assert "full" in official["if"]
@@ -167,35 +164,6 @@ def test_nightly_registration_and_report_boundaries(tmp_path):
         next(s for s in steps if s.get("id") == "coverage_report")["env"]["REPORT_PATH"]
         == official["with"]["report_path"]
     )
-
-
-def test_product_child_includes_nested_tools_and_entrypoint(tmp_path):
-    import os
-    import shutil
-    import subprocess
-
-    coverage = pytest.importorskip("coverage")
-    hook = tmp_path / ".github/scripts"
-    hook.mkdir(parents=True)
-    shutil.copy(ROOT / ".github/scripts/sitecustomize.py", hook)
-    for name in ("tools/one/two/tool.py", "flagscale/one/module.py", "run.py", "tests/no.py"):
-        f = tmp_path / name
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("a=1\n")
-    entry = tmp_path / "flagscale_launcher" / "flagscale"
-    entry.parent.mkdir()
-    entry.write_text(
-        "import runpy\nfor path in ['tools/one/two/tool.py','flagscale/one/module.py','run.py','tests/no.py']:\n    runpy.run_path(path)\n"
-    )
-    env = {**os.environ, "PYTHONPATH": str(hook), "FLAGSCALE_PPU_FT_DIR": str(tmp_path)}
-    subprocess.run([sys.executable, str(entry)], env=env, cwd=tmp_path, check=True)
-    data = coverage.CoverageData(basename=str(next(tmp_path.glob(".coverage.*"))))
-    data.read()
-    assert {Path(p).relative_to(tmp_path).as_posix() for p in data.measured_files()} == {
-        "tools/one/two/tool.py",
-        "flagscale/one/module.py",
-        "run.py",
-    }
 
 
 def test_only_selected_paths_are_imported(tmp_path):
@@ -223,28 +191,13 @@ def test_only_selected_paths_are_imported(tmp_path):
 
 
 def test_invalid_overlay_is_rejected_before_install(tmp_path):
-    import subprocess
+    from tests.coverage_suites.requirements.extended import overlay
 
     lock = tmp_path / "invalid.lock"
     for invalid in ("torch==1.2.3 --hash=sha256:" + "0" * 64, "datasets==4.8.5", "-r other.lock"):
         lock.write_text(invalid + "\n")
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "tests/coverage_suites/requirements/extended.py"),
-                "--wheelhouse",
-                str(tmp_path),
-                "--lock",
-                str(lock),
-                "--out",
-                str(tmp_path / "result"),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert result.returncode and "Invalid overlay entry" in result.stderr
-        assert not (tmp_path / "result").exists()
+        with pytest.raises(ValueError, match="Invalid overlay entry"), overlay(tmp_path, lock, {}):
+            pytest.fail("invalid wheel lock activated")
 
 
 def test_optional_pr_and_policy_fail_closed(tmp_path):
@@ -255,12 +208,20 @@ def test_optional_pr_and_policy_fail_closed(tmp_path):
 
     assert not select(ROOT, "ppu", "ppu", 2, "pr", "base")
     assert set(select(ROOT, "ppu", "ppu", 2, "branch", "base")) == {"unit"}
-    with pytest.raises(ValueError, match="world size"):
-        select(ROOT, "ppu", "ppu", 8, "requested", "base")
     shutil.copytree(ROOT / "tests/coverage_suites", tmp_path / "tests/coverage_suites")
     (tmp_path / ".flagcicd").mkdir()
     policy = ".flagcicd/coverage_suites.yaml"
     config = yaml.safe_load((ROOT / policy).read_text())
+    for path in ("functional/platforms/ppu", "integration/runner", "unit/../integration"):
+        config["suites"]["common"]["paths"] = [path]
+        (tmp_path / policy).write_text(yaml.safe_dump(config))
+        with pytest.raises(ValueError, match="Unsafe coverage path"):
+            registry(tmp_path)
+    config["suites"]["common"]["paths"] = ["unit/common"]
+    config["suites"]["common"]["world_size"] = 2
+    (tmp_path / policy).write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="world size"):
+        select(tmp_path, "ppu", "ppu", 8, "requested", "base")
     config["pilots"]["ppu"]["devices"] = "ppu"
     (tmp_path / policy).write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="pilot"):

@@ -22,29 +22,21 @@ def test_product_includes_unseen_tools_and_deduplicates_workers(tmp_path):
     with pytest.raises(ValueError):
         rank_stats(units, "unit", 2)
     assert summarize(scope, units)["product"]["statements"] == 4
-    publish(tmp_path, scope, units, {}, {"coverage_version": "7.6.10"})
+    publish(tmp_path, scope, units, {"coverage_version": "7.6.10"})
     doc = json.loads((tmp_path / "coverage-unit.json").read_text())
     assert doc["totals"]["percent_covered"] == 25
     assert doc["files"]["tools/nested/b.py"]["missing_lines"] == [3]
     assert not (tmp_path / "coverage-combined.json").exists()
-    publish(
-        tmp_path,
-        scope,
-        units,
-        {"functional": {("flagscale/a.py", 1), ("run.py", 4)}},
-        {"coverage_version": "7.6.10"},
-    )
-    combined = json.loads((tmp_path / "coverage-combined.json").read_text())
-    assert combined["totals"]["covered_lines"] == 2
-    assert combined["totals"]["num_statements"] == 4
-    assert combined["files"]["run.py"]["executed_lines"] == [4]
+    (tmp_path / "coverage-combined.json").touch()
+    with pytest.raises(ValueError, match="stale"):
+        publish(tmp_path, scope, units, {"coverage_version": "7.6.10"})
 
 
 def test_no_cross_checkout_or_unknown_hits(tmp_path):
     from coverage_merge import publish
 
     with pytest.raises(ValueError):
-        publish(tmp_path, {"run.py": {4}}, {"unit": {("tests/test.py", 1)}}, {}, {})
+        publish(tmp_path, {"run.py": {4}}, {"unit": {("tests/test.py", 1)}}, {})
 
 
 def test_full_product_unit_stages_match_planner_for_every_backend():

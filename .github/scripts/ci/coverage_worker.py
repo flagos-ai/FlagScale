@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Launch or reuse planned workers and reconcile JUnit, per-rank and merged data."""
 
-import ast
 import json
 import shutil
 import subprocess
@@ -13,16 +12,6 @@ from flagcicd_evidence import evidence_directory, verify_result
 from product_coverage import ROOT, project, rank_stats, read_report
 
 RUNNERS = ROOT / "tests/test_utils/runners"
-TRAINING = "flagscale/train/megatron/training/training.py"
-
-
-def validate_train(source, lines):
-    module = ast.parse(source.read_text())
-    for node in module.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "train_step":
-            if any(node.body[0].lineno <= line <= node.end_lineno for line in lines):
-                return
-    raise ValueError(f"No training evidence inside train_step in {source}")
 
 
 def collect(directory, expected, scope, root):
@@ -50,10 +39,6 @@ def collect(directory, expected, scope, root):
         report = directory / f"{label}.json"
         cov.json_report(morfs=files, outfile=str(report))
         hits[label] = project(scope, json.loads(report.read_text())["files"])
-        if label.startswith("train-"):
-            validate_train(root / TRAINING, {n for path, n in hits[label] if path == TRAINING})
-        if label == "cli" and not any(path == "flagscale/cli.py" for path, _ in hits[label]):
-            raise ValueError("CLI did not run from this checkout")
     return hits
 
 
