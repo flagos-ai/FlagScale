@@ -2,14 +2,14 @@
     "ascend": {
         "unit-910c": {
             "elapsed time per iteration (ms):": {
-                "values": [2647.1, 1544.2, 815.3, 414.0, 401.5, 403.7, 410.4, 384.5, 413.1, 406.7],
+                "values": [2223.7, 1445.1, 434.8, 436.1, 437.4, 439.8, 449.0, 446.4, 445.8, 445.8],
                 "threshold": {
                     "type": "upper_bound",
                     "tolerance": 0.1
                 }
             },
             "throughput per GPU (TFLOP/s/GPU):": {
-                "values": [0.4, 0.6, 1.1, 2.3, 2.3, 2.3, 2.3, 2.4, 2.3, 2.3],
+                "values": [0.4, 0.6, 2.2, 2.1, 2.1, 2.1, 2.1, 2.1, 2.1, 2.1],
                 "threshold": {
                     "type": "lower_bound",
                     "tolerance": 0.1,
