@@ -9,12 +9,22 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax"}
+    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax", "hygon", "enflame"}
     or any(importlib.util.find_spec(name) is None for name in ("draccus", "diffusers")),
     reason="Requires an approved training runtime with optional policy dependencies",
 )
 
 from omegaconf import OmegaConf
+
+
+@pytest.fixture(autouse=True)
+def cpu_diffusion_backend(monkeypatch):
+    # These DDPM fixtures only use CPU. Diffusers 0.36 probes an installed
+    # accelerator extension on import even when no GPU pipeline is requested.
+    if os.getenv("FLAGSCALE_TEST_PLATFORM") == "enflame":
+        from diffusers.utils import import_utils
+
+        monkeypatch.setattr(import_utils, "_flash_attn_available", False)
 
 
 @pytest.mark.parametrize("loader", ["auto", "transformers", "custom", "unsupported"])

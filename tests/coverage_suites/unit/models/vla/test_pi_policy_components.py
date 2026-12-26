@@ -6,12 +6,13 @@ import importlib.util
 import json
 import os
 from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax"}
+    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax", "hygon", "enflame"}
     or "LOCAL_RANK" not in os.environ
     or any(importlib.util.find_spec(name) is None for name in ("draccus", "diffusers")),
     reason="Requires an approved training runtime with optional policy dependencies",
@@ -21,6 +22,24 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(params=["pi0", "pi05"])
 def policy(request):
     return import_module(f"flagscale.models.{request.param}.modeling_{request.param}")
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_image_projection_retains_dtype_and_gradient(policy, wrapped):
+    def project(image):
+        assert image.dtype == torch.float32
+        patches = image * 2
+        if wrapped:
+            return SimpleNamespace(pooler_output=patches, last_hidden_state=image)
+        return patches
+
+    model = SimpleNamespace(get_image_features=project)
+    expert = SimpleNamespace(paligemma=SimpleNamespace(model=model))
+    pixels = torch.ones(1, 3, 4, 4, dtype=torch.float16, requires_grad=True)
+    result = policy.PaliGemmaWithExpertModel.embed_image(expert, pixels)
+    torch.testing.assert_close(result, pixels * 2)
+    result.sum().backward()
+    torch.testing.assert_close(pixels.grad, torch.full_like(pixels, 2))
 
 
 def test_configuration_recovers_registered_features(policy, tmp_path):
@@ -125,6 +144,7 @@ def test_gemma_incremental_decode_matches_a_single_forward(adaptive):
     full = model(tokens, use_cache=False, output_hidden_states=True, adarms_cond=cond)
     assert len(full.hidden_states) == 3
     past = model(tokens[:, :3], use_cache=True, adarms_cond=cond).past_key_values
+    assert past.get_seq_length() == 3
     inc = model(tokens[:, 3:], past_key_values=past, use_cache=True, adarms_cond=cond)
     torch.testing.assert_close(
         inc.last_hidden_state, full.last_hidden_state[:, 3:], atol=1e-5, rtol=1e-5
@@ -143,7 +163,7 @@ def test_tiny_policy_trains_and_decodes_a_full_action_chunk(policy, monkeypatch)
     from flagscale.models.configs.types import FeatureType, PolicyFeature
 
     def small_pali():
-        return PaliGemmaConfig(
+        config = PaliGemmaConfig(
             vision_config=dict(
                 hidden_size=32,
                 num_hidden_layers=1,
@@ -155,6 +175,14 @@ def test_tiny_policy_trains_and_decodes_a_full_action_chunk(policy, monkeypatch)
             projection_dim=32,
             hidden_size=32,
         )
+
+        # The GCU fused backward path only supports half precision, whereas
+        # this test exercises float32 projections and checks gradients.
+        if os.getenv("FLAGSCALE_TEST_PLATFORM") == "enflame":
+            config._attn_implementation = "eager"
+            config.vision_config._attn_implementation = "eager"
+            config.text_config._attn_implementation = "eager"
+        return config
 
     monkeypatch.setattr(
         policy, "CONFIG_MAPPING", {"paligemma": small_pali, "gemma": policy.CONFIG_MAPPING["gemma"]}

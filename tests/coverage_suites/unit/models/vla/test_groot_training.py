@@ -4,19 +4,26 @@
 
 import importlib.util
 import os
+import sys
 
 import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax"}
+    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax", "hygon", "enflame"}
     or any(importlib.util.find_spec(name) is None for name in ("draccus", "diffusers")),
     reason="Requires an approved training runtime with optional policy dependencies",
 )
 
 
 @pytest.mark.parametrize("horizon", [1, 2, 5])
-def test_camera_order_normalization_and_action_inverse(horizon):
+def test_camera_order_normalization_and_action_inverse(horizon, monkeypatch):
+    # Hygon can preload a CuPy stub that breaks einops dispatch for CPU tensors.
+    if os.getenv("FLAGSCALE_TEST_PLATFORM") == "hygon" and not hasattr(
+        sys.modules.get("cupy"), "ndarray"
+    ):
+        monkeypatch.delitem(sys.modules, "cupy", raising=False)
+
     from flagscale.models.vla.gr00t_n1_5.processor_gr00t import (
         GrootActionUnpackUnnormalizeStep,
         GrootPackInputsStep,
@@ -132,6 +139,7 @@ def test_eagle_replaces_image_tokens_and_masks_unused_tiles(language):
 
     dims = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
     cfg = Eagle25VLConfig(
+        _attn_implementation="eager",
         vision_config=dict(dims, model_type="siglip_vision_model", image_size=16, patch_size=4),
         text_config=dict(
             dims, architectures=[language], num_key_value_heads=1, head_dim=8, vocab_size=32

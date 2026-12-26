@@ -9,7 +9,7 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax"}
+    os.getenv("FLAGSCALE_TEST_PLATFORM") not in {"ppu", "metax", "hygon", "enflame"}
     or any(importlib.util.find_spec(name) is None for name in ("draccus", "diffusers")),
     reason="Requires an approved training runtime with optional policy dependencies",
 )
