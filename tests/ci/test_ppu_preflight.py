@@ -79,12 +79,12 @@ def test_unusable_cache(tmp_path, data):
     [
         ("ppu", "train", "0_6b_ppu", True, True),
         ("ppu", "train", "0_6b_ppu", False, False),
-        ("ppu", "benchmark", "ppu0_6b_tp1_pp1-reference", False, True),
+        ("ppu", "benchmark", "ppu0_6b_tp1_pp1-reference", True, True),
         ("ppu", "train", "other_case", False, True),
         ("cuda", "train", "0_6b_ppu", False, True),
     ],
 )
-def test_runner_stops_before_device_wait_only_for_ppu_train(
+def test_runner_stops_before_device_wait_for_ppu_qwen3_cases(
     tmp_path, platform, task, case, preflight, enabled
 ):
     runners = tmp_path / "tests/test_utils/runners"
@@ -119,7 +119,7 @@ def test_runner_stops_before_device_wait_only_for_ppu_train(
             **os.environ,
             "CI_PYTHON_BIN": sys.executable,
             "HF_HOME": str(tmp_path),
-            "FLAGSCALE_PPU_PREFLIGHT": "1" if enabled else "0",
+            "FLAGSCALE_PPU_PREFLIGHT": "" if enabled else "0",
             "GITHUB_ENV": "",
         },
         capture_output=True,

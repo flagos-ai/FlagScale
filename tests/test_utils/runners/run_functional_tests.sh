@@ -121,9 +121,13 @@ run_test() {
     fi
 
     log_info "Running: $task/$model/$config"
-    if [[ "${FLAGSCALE_PPU_PREFLIGHT:-0}" == 1 && "$PLATFORM/$task/$model/$config" == "ppu/train/qwen3/0_6b_ppu" ]]; then
-        run_config_python "$PLATFORM" "$SCRIPT_DIR/ppu_preflight.py" "$config_file" || return 1
-    fi
+    case "$PLATFORM/$task/$model/$config" in
+        ppu/train/qwen3/0_6b_ppu|ppu/benchmark/qwen3/ppu0_6b_tp1_pp1-reference)
+            if [[ "${FLAGSCALE_PPU_PREFLIGHT:-1}" == 1 ]]; then
+                run_config_python "$PLATFORM" "$SCRIPT_DIR/ppu_preflight.py" "$config_file" || return 1
+            fi
+            ;;
+    esac
     wait_for_gpu || return 1
 
     # Clean old results
