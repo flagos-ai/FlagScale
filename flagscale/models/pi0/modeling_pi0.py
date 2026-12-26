@@ -406,6 +406,8 @@ class PaliGemmaWithExpertModel(
         if image.dtype != torch.float32:
             image = image.to(torch.float32)
         features = self.paligemma.model.get_image_features(image)
+        # Transformers 5 wraps the projected patch tokens in a model output.
+        features = getattr(features, "pooler_output", features)
         if features.dtype != out_dtype:
             features = features.to(out_dtype)
         return features

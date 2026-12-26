@@ -115,6 +115,7 @@ run_unit_tests_for_device() {
     CONFIGURED_NPROC=$(echo "$PATTERN_OUTPUT" | grep "^NPROC_PER_NODE=" | cut -d= -f2-)
 
     # Build coverage config if COVERAGE_DIR is set
+    local evidence_args=()
     USE_COVERAGE=false
     if [ -n "${COVERAGE_DIR:-}" ]; then
         USE_COVERAGE=true
@@ -126,6 +127,15 @@ parallel = true
 source = $PROJECT_ROOT
 data_file = $COVERAGE_DIR/.coverage
 EOF
+        # Product Unit verifies the merged report against every planned rank.
+        local combine_args=()
+        if [[ "${FLAGSCALE_UNIT_SUPPLEMENT:-0}" == 1 || "${FLAGSCALE_KEEP_UNIT_RANKS:-0}" == 1 ]]; then
+            echo 'context = unit-${RANK-merge}' >> "$COVERAGERC"
+            combine_args+=(--keep)
+            if [[ "${FLAGSCALE_UNIT_SUPPLEMENT:-0}" == 1 ]]; then
+                evidence_args+=(--output-root "$COVERAGE_DIR/evidence")
+            fi
+        fi
         if [ "$PLATFORM" = "enflame" ]; then
             cat >> "$COVERAGERC" <<EOF
 omit = */_remote_module_non_scriptable
@@ -133,7 +143,7 @@ omit = */_remote_module_non_scriptable
 [report]
 ignore_errors = true
 EOF
-        elif [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
+        elif [ "$PLATFORM" = "ascend" ] || [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
             cat >> "$COVERAGERC" <<EOF
 omit = */_remote_module_non_scriptable
 EOF
@@ -151,11 +161,14 @@ EOF
     # Use 'coverage run' instead of pytest-cov to avoid SQLite concurrent write conflicts:
     # each torchrun rank writes its own .coverage.<host>.<pid>.<random> fragment independently.
     if [ "$USE_COVERAGE" = true ] && [ "$PLATFORM" = "enflame" ]; then
+        # Match ci_configure_training_pythonpath so megatron.training comes from
+        # this checkout even when the installed package has an __init__.py.
+        export CI_TRAINING_OVERLAY_DIR="${CI_TRAINING_OVERLAY_DIR:-$PROJECT_ROOT/flagscale/train}"
         # torch_gcu is imported by a site .pth file before coverage starts.
         # Start the worker without site initialization, then add the regular
         # package and project paths explicitly so coverage initializes first.
         COVERAGE_BOOTSTRAP=$'import os, runpy, sys, sysconfig\n'
-        COVERAGE_BOOTSTRAP+=$'training_paths = [os.environ.get("MEGATRON_INSTALL_DIR", ""), os.environ.get("CI_TRAINING_OVERLAY_DIR", ""), os.environ.get("PROJECT_ROOT", "")]\n'
+        COVERAGE_BOOTSTRAP+=$'training_paths = [os.environ.get("CI_TRAINING_OVERLAY_DIR", ""), os.environ.get("MEGATRON_INSTALL_DIR", ""), os.environ.get("PROJECT_ROOT", "")]\n'
         COVERAGE_BOOTSTRAP+=$'training_paths += [path for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path]\n'
         COVERAGE_BOOTSTRAP+=$'sys.path[:0] = [path for path in training_paths if path] + [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]\n'
         COVERAGE_BOOTSTRAP+=$'sys.argv = sys.argv[1:]\nrunpy.run_module("coverage", run_name="__main__")'
@@ -178,8 +191,21 @@ EOF
             --selection-file "$SELECTION_FILE" --device "$device") || return 1
         if [ -n "$selected_targets" ]; then
             read -r -a TEST_TARGET_ARGS <<< "$selected_targets"
+            if [[ "${TEST_TARGET_ARGS[0]}" == tests/coverage_suites/* ]]; then
+                if [[ "${FLAGSCALE_UNIT_SUPPLEMENT:-0}" != 1 || "$USE_COVERAGE" != true ]]; then
+                    log_error "Coverage suites require the isolated supplemental worker"
+                    return 1
+                fi
+                "$CI_PYTHON_BIN" "$PROJECT_ROOT/.github/scripts/ci/coverage_preflight.py" \
+                    "$SELECTION_FILE" "$PLATFORM" "$device" "$NPROC" "$COVERAGE_DIR/status.json" || return 1
+                EXCLUDE=""  # Only the exact registered targets apply to this worker.
+                export FLAGSCALE_COVERAGE_TARGETS="$selected_targets"
+            fi
         fi
         export FLAGSCALE_CI_JUNIT_DIR="$PROJECT_ROOT/test-results/unit/$device"
+        if (( ${#evidence_args[@]} )); then
+            export FLAGSCALE_CI_JUNIT_DIR="$COVERAGE_DIR/junit"
+        fi
         mkdir -p "$FLAGSCALE_CI_JUNIT_DIR"
         # Remove only this job's previous report files before collecting evidence.
         rm -f "$FLAGSCALE_CI_JUNIT_DIR"/junit-rank-*.xml "$FLAGSCALE_CI_JUNIT_DIR"/collection-rank-*.json
@@ -208,14 +234,14 @@ EOF
     if [ -n "$SELECTION_FILE" ]; then
         run_config_python "$PLATFORM" "$PROJECT_ROOT/.github/scripts/ci/flagcicd_evidence.py" unit \
             --selection-file "$SELECTION_FILE" --device "$device" \
-            --report-dir "$FLAGSCALE_CI_JUNIT_DIR" --exit-code "$test_exit" || test_exit=1
+            --report-dir "$FLAGSCALE_CI_JUNIT_DIR" "${evidence_args[@]}" --exit-code "$test_exit" || test_exit=1
     fi
 
     # All ranks have exited — safe to combine fragment files and generate report
     if [ "$USE_COVERAGE" = true ]; then
         log_info "Combining distributed coverage data..."
-        "$CI_PYTHON_BIN" -m coverage combine --rcfile="$COVERAGERC" "$COVERAGE_DIR"
-        "$CI_PYTHON_BIN" -m coverage json --rcfile="$COVERAGERC" -o "$COVERAGE_DIR/coverage.json"
+        "$CI_PYTHON_BIN" -m coverage combine --rcfile="$COVERAGERC" "${combine_args[@]}" "$COVERAGE_DIR" || return 1
+        "$CI_PYTHON_BIN" "$SCRIPT_DIR/unit_coverage_report.py" "$COVERAGERC" || return 1
     fi
 
     return $test_exit

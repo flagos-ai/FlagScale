@@ -19,6 +19,17 @@ def targets(root: Path, selection: dict, device: str) -> list[str]:
     paths = selection["targets"][device]
     if not isinstance(paths, list) or len(paths) != len(set(paths)):
         raise ValueError("Unit targets must be a unique list")
+    if selection["mode"] == "coverage":
+        # Enflame launches this file through runpy without the script directory.
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from coverage_selection import selection as planned
+
+        spec = selection["specs"][device]
+        if selection != planned(root, spec, spec["suite"], spec["profile"], spec["environment"]):
+            raise ValueError("Coverage targets differ from registered suites")
+        return paths
     if selection["mode"] == "full":
         if paths:
             raise ValueError("Full selection cannot override legacy unit targets")

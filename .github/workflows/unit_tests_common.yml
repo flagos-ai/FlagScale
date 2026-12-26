@@ -25,7 +25,7 @@ on:
         type: string
         required: false
         default: ''
-        description: Planned unit targets; empty retains the legacy launcher and coverage behavior
+        description: Planned Unit targets. Empty runs the legacy launcher without publishing a metric.
       source_repository:
         type: string
         required: false
@@ -138,7 +138,7 @@ jobs:
     env:
       PROJECT_ROOT: ${{ github.workspace }}/FlagScale
       FLAGCICD_TOKEN_SET: ${{ secrets.FLAGCICD_API_TOKEN != '' }}
-      COVERAGE_REPORT_DIR: /tmp/coverage-report
+      COVERAGE_REPORT_DIR: /tmp/coverage-report-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.platform }}-${{ inputs.device }}
     runs-on: ${{ fromJson(inputs.runs_on) }}
     name: ${{ startsWith(inputs.device, 'unit-') && inputs.device || format('unit-{0}', inputs.device) }}
     container:
@@ -320,6 +320,9 @@ jobs:
         id: unit_test
         env:
           UNIT_SELECTION: ${{ inputs.unit_selection }}
+          # A prepared in-container path. Never install optional wheels into the developer runtime.
+          UNIT_WHEELHOUSE: ${{ inputs.unit_selection != '' && fromJSON(inputs.unit_selection).mode == 'full' && fromJSON(inputs.unit_selection).profile == 'requested' && vars[format('FLAGSCALE_UNIT_WHEELHOUSE_{0}', inputs.platform)] || '' }}
+          FLAGSCALE_KEEP_UNIT_RANKS: ${{ inputs.unit_selection != '' && '1' || '0' }}
         run: |
           set -euo pipefail
           cd $PROJECT_ROOT
@@ -367,6 +370,17 @@ jobs:
           exit_code=$?
           set -e
 
+          if [ $exit_code -eq 0 ] && [ -n "$UNIT_SELECTION" ]; then
+            product_args=()
+            if [ -n "$UNIT_WHEELHOUSE" ]; then
+              product_args+=(--wheelhouse "$UNIT_WHEELHOUSE")
+              echo 'extended=true' >> "$GITHUB_OUTPUT"
+            fi
+            "${CI_PYTHON_BIN:-python3}" .github/scripts/ci/unit_product.py \
+              --selection-file "$RUNNER_TEMP/unit-selection.json" \
+              --platform '${{ inputs.platform }}' --device '${{ inputs.device }}' \
+              --coverage-dir "$COVERAGE_REPORT_DIR" "${product_args[@]}"
+          fi
           if [ $exit_code -eq 0 ]; then
             echo "Unit tests passed for ${{ inputs.platform }}/${{ inputs.device }}"
           else
@@ -386,14 +400,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Archive Product Unit evidence
+        if: ${{ !cancelled() && inputs.unit_selection != '' && steps.unit_test.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-evidence-${{ inputs.platform }}-${{ inputs.device }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.COVERAGE_REPORT_DIR }}/product/coverage-summary.json
+            ${{ env.COVERAGE_REPORT_DIR }}/product/supplemental-selection.json
+            ${{ env.COVERAGE_REPORT_DIR }}/product/supplemental/evidence/
+            ${{ env.COVERAGE_REPORT_DIR }}/product/supplemental/status.json
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Check generated coverage report
         id: coverage_report
-        if: ${{ !cancelled() && steps.unit_test.outcome != 'skipped' }}
+        if: ${{ !cancelled() && inputs.unit_selection != '' && steps.unit_test.outcome == 'success' }}
         env:
-          REPORT_PATH: ${{ env.COVERAGE_REPORT_DIR }}/coverage.json
+          REPORT_PATH: ${{ env.COVERAGE_REPORT_DIR }}/product/coverage-unit.json
+          UNIT_PROFILE: ${{ fromJSON(inputs.unit_selection).profile }}
+          UNIT_EXTENDED: ${{ steps.unit_test.outputs.extended }}
+          UNIT_MODE: ${{ fromJSON(inputs.unit_selection).mode }}
         run: |
           if [ -s "$REPORT_PATH" ]; then
             echo 'available=true' >> "$GITHUB_OUTPUT"
+            if [ "${UNIT_MODE:-}" = "affected" ]; then
+              echo 'Product Unit (affected tests only) archived. Full metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$UNIT_EXTENDED" = true ]; then
+              echo 'Product Unit (extended dependencies) archived separately. Base metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$UNIT_PROFILE" = pr ]; then
+              echo 'Product Unit (developer tests only) archived. Full metric unchanged.' >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo 'Product Unit (developer and supplemental tests) archived.' >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo 'available=false' >> "$GITHUB_OUTPUT"
             echo 'Coverage report unavailable; see unit-test logs.' >> "$GITHUB_STEP_SUMMARY"
@@ -407,11 +446,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ inputs.platform }}-${{ inputs.device }}
-          path: ${{ env.COVERAGE_REPORT_DIR }}/coverage.json
+          path: ${{ env.COVERAGE_REPORT_DIR }}/product/coverage-unit.json
           retention-days: 7
 
       - name: Upload coverage report to FlagCICD
-        if: ${{ !cancelled() && env.FLAGCICD_TOKEN_SET == 'true' && steps.unit_test.outcome == 'success' && steps.coverage_report.outputs.available == 'true' }}
+        if: ${{ !cancelled() && inputs.unit_selection != '' && fromJSON(inputs.unit_selection).mode == 'full' && contains(fromJSON('["branch","requested","nightly"]'), fromJSON(inputs.unit_selection).profile) && steps.unit_test.outputs.extended != 'true' && env.FLAGCICD_TOKEN_SET == 'true' && steps.unit_test.outcome == 'success' && steps.coverage_report.outputs.available == 'true' }}
         continue-on-error: true
         timeout-minutes: 3
         # v2 resolved on 2026-10-15; pin the token-based API rather than a moving tag.
@@ -421,7 +460,7 @@ jobs:
         with:
           api_token: ${{ secrets.FLAGCICD_API_TOKEN }}
           backend_url: 'https://flagcicd.flagos.net/flagcicd/api/v1/cicd/metrics/'
-          report_path: '${{ env.COVERAGE_REPORT_DIR }}/coverage.json'
+          report_path: '${{ env.COVERAGE_REPORT_DIR }}/product/coverage-unit.json'
           file_type: coverage
           job_name: coverage-${{ inputs.platform }}-${{ inputs.device }}-unittest
           fail_on_error: 'false'
