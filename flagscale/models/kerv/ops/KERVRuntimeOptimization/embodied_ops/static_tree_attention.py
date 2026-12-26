@@ -88,8 +88,13 @@ if triton is not None:
             scores = tl.where(row_mask[:, None] & column_mask[None, :], scores, -float("inf"))
             block_max = tl.max(scores, axis=1)
             next_max = tl.maximum(running_max, block_max)
-            correction = tl.exp2(running_max - next_max)
-            probabilities = tl.exp2(scores - next_max[:, None])
+            safe_next_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+            correction = tl.where(
+                running_max == -float("inf"),
+                0.0,
+                tl.exp2(running_max - safe_next_max),
+            )
+            probabilities = tl.exp2(scores - safe_next_max[:, None])
             values = tl.load(v_ptr + v_offsets, mask=column_mask[:, None], other=0.0)
             accumulator = accumulator * correction[:, None] + tl.dot(
                 probabilities.to(values.dtype), values
@@ -116,21 +121,34 @@ if triton is not None:
             + dims[None, None, :] * stride_vd
         )
         ancestor_keys = tl.load(k_ptr + tree_k_offsets, mask=ancestor_valid[:, :, None], other=0.0)
-        ancestor_scores = tl.sum(query[:, None, :] * ancestor_keys, axis=2) * scale_log2
+        ancestor_scores = (
+            tl.sum(query[:, None, :].to(tl.float32) * ancestor_keys.to(tl.float32), axis=2)
+            * scale_log2
+        )
         ancestor_scores = tl.where(ancestor_valid, ancestor_scores, -float("inf"))
         ancestor_max = tl.max(ancestor_scores, axis=1)
         next_max = tl.maximum(running_max, ancestor_max)
-        correction = tl.exp2(running_max - next_max)
-        probabilities = tl.exp2(ancestor_scores - next_max[:, None])
+        safe_next_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        correction = tl.where(
+            running_max == -float("inf"),
+            0.0,
+            tl.exp2(running_max - safe_next_max),
+        )
+        probabilities = tl.exp2(ancestor_scores - safe_next_max[:, None])
         ancestor_values = tl.load(
             v_ptr + tree_v_offsets, mask=ancestor_valid[:, :, None], other=0.0
         )
         accumulator = accumulator * correction[:, None] + tl.sum(
-            probabilities[:, :, None] * ancestor_values, axis=1
+            probabilities[:, :, None] * ancestor_values.to(tl.float32), axis=1
         )
         running_sum = running_sum * correction + tl.sum(probabilities, axis=1)
 
-        output = accumulator / running_sum[:, None]
+        safe_running_sum = tl.where(running_sum == 0.0, 1.0, running_sum)
+        output = tl.where(
+            running_sum[:, None] == 0.0,
+            0.0,
+            accumulator / safe_running_sum[:, None],
+        )
         output_offsets = head * stride_oh + rows[:, None] * stride_om + dims[None, :] * stride_od
         tl.store(output_ptr + output_offsets, output, mask=row_mask[:, None])
 
@@ -201,7 +219,13 @@ def static_tree_attention_reference(
     scores = torch.matmul(query.float(), key.float().transpose(-1, -2))
     scores *= scale if scale is not None else query.shape[-1] ** -0.5
     scores.masked_fill_(~visible[None, None, :, :], -torch.inf)
-    return torch.matmul(torch.softmax(scores, dim=-1), value.float()).to(query.dtype)
+    has_visible = visible.any(dim=-1)[None, None, :, None]
+    weights = torch.where(
+        has_visible,
+        torch.softmax(torch.where(has_visible, scores, 0.0), dim=-1),
+        0.0,
+    )
+    return torch.matmul(weights, value.float()).to(query.dtype)
 
 
 def static_tree_attention(

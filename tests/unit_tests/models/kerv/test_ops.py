@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
 import subprocess
 import sys
@@ -39,6 +40,7 @@ from flagscale.models.kerv.ops import (
     kerv_verify_accept_control,
     kerv_vision_add_layer_norm,
     kerv_vision_bias_gelu,
+    load_embodied_ops,
     static_tree_attention,
     static_tree_attention_reference,
 )
@@ -299,3 +301,254 @@ def test_static_tree_attention_fixed_prefix_gap_matches_reference():
         valid_prefix_tokens=valid_prefix_tensor,
     )
     torch.testing.assert_close(result, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("depth", [4, 5, 8])
+def test_static_tree_attention_zero_valid_prefix_with_ancestors_cuda(dtype, depth):
+    """valid_prefix_tokens == 0 must not poison tree ancestor attention with NaN."""
+    load_embodied_ops()
+    sta_mod = importlib.import_module("KERVRuntimeOptimization.embodied_ops.static_tree_attention")
+    configure_kerv_ops(
+        enabled=True,
+        include="kerv_static_tree_attention",
+        backend="triton",
+    )
+
+    torch.manual_seed(0)
+    prefix_tokens, query_tokens = 128, 19
+    query = torch.randn(1, 2, query_tokens, 128, device="cuda", dtype=dtype)
+    key = torch.randn(1, 2, prefix_tokens + query_tokens, 128, device="cuda", dtype=dtype)
+    value = torch.randn_like(key)
+    ancestors = torch.full((query_tokens, depth), -1, device="cuda", dtype=torch.int32)
+    for row in range(query_tokens):
+        start = max(0, row - (depth - 1))
+        nodes = torch.arange(start, row + 1, device="cuda", dtype=torch.int32) + prefix_tokens
+        ancestors[row, : nodes.numel()] = nodes
+
+    vp_dtype = torch.int64 if depth == 8 else torch.int32
+    valid_prefix_zero = torch.tensor([0], device="cuda", dtype=vp_dtype)
+    assert sta_mod.is_supported(query, key, value, ancestors, prefix_tokens, valid_prefix_zero)
+
+    result = static_tree_attention(
+        query,
+        key,
+        value,
+        ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=valid_prefix_zero,
+    )
+    op_result = torch.ops.flagos_embodied.kerv_static_tree_attention(
+        query,
+        key,
+        value,
+        ancestors,
+        prefix_tokens,
+        None,
+        valid_prefix_zero,
+    )
+    expected = static_tree_attention_reference(
+        query,
+        key,
+        value,
+        ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=valid_prefix_zero,
+    )
+
+    assert not torch.isnan(result).any()
+    assert not torch.isnan(op_result).any()
+    assert torch.equal(result, op_result)
+    tol = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(result, expected, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_static_tree_attention_invalid_ancestors_and_empty_rows_cuda(dtype):
+    """All-invalid ancestors with partial or zero valid prefix must match reference without NaN."""
+    load_embodied_ops()
+    sta_mod = importlib.import_module("KERVRuntimeOptimization.embodied_ops.static_tree_attention")
+    configure_kerv_ops(
+        enabled=True,
+        include="kerv_static_tree_attention",
+        backend="triton",
+    )
+
+    torch.manual_seed(1)
+    prefix_tokens, query_tokens = 128, 16
+    query = torch.randn(1, 2, query_tokens, 128, device="cuda", dtype=dtype)
+    key = torch.randn(1, 2, prefix_tokens + query_tokens, 128, device="cuda", dtype=dtype)
+    value = torch.randn_like(key)
+    all_invalid_ancestors = torch.full((query_tokens, 4), -1, device="cuda", dtype=torch.int32)
+
+    # 1. Partial valid_prefix_tokens with all-invalid ancestors (anc == -1).
+    vp_partial = torch.tensor([5], device="cuda", dtype=torch.int32)
+    assert sta_mod.is_supported(query, key, value, all_invalid_ancestors, prefix_tokens, vp_partial)
+    partial_out = static_tree_attention(
+        query,
+        key,
+        value,
+        all_invalid_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_partial,
+    )
+    partial_ref = static_tree_attention_reference(
+        query,
+        key,
+        value,
+        all_invalid_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_partial,
+    )
+    assert not torch.isnan(partial_out).any()
+    tol = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(partial_out, partial_ref, rtol=tol, atol=tol)
+
+    # 2. valid_prefix_tokens == 0 with all-invalid ancestors (anc == -1): 0 visible keys.
+    vp_zero = torch.tensor([0], device="cuda", dtype=torch.int32)
+    empty_out = static_tree_attention(
+        query,
+        key,
+        value,
+        all_invalid_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_zero,
+    )
+    empty_op = torch.ops.flagos_embodied.kerv_static_tree_attention(
+        query,
+        key,
+        value,
+        all_invalid_ancestors,
+        prefix_tokens,
+        None,
+        vp_zero,
+    )
+    empty_ref = static_tree_attention_reference(
+        query,
+        key,
+        value,
+        all_invalid_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_zero,
+    )
+    assert not torch.isnan(empty_out).any()
+    assert not torch.isnan(empty_ref).any()
+    assert torch.count_nonzero(empty_out).item() == 0
+    assert torch.equal(empty_out, empty_op)
+    assert torch.equal(empty_out, empty_ref)
+
+    # 3. Mixed rows in the same tile: even rows have valid ancestors, odd rows have 0 visible keys.
+    mixed_ancestors = all_invalid_ancestors.clone()
+    even_rows = torch.arange(0, query_tokens, 2, device="cuda", dtype=torch.int32)
+    mixed_ancestors[0::2, 0] = prefix_tokens + even_rows
+    mixed_out = static_tree_attention(
+        query,
+        key,
+        value,
+        mixed_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_zero,
+    )
+    mixed_ref = static_tree_attention_reference(
+        query,
+        key,
+        value,
+        mixed_ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp_zero,
+    )
+    assert not torch.isnan(mixed_out).any()
+    assert torch.count_nonzero(mixed_out[:, :, 1::2, :]).item() == 0
+    torch.testing.assert_close(mixed_out, mixed_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_static_tree_attention_fp16_large_ancestor_dot_product_cuda():
+    """FP16 ancestor dot products exceeding 65504 before scaling must accumulate in FP32."""
+    load_embodied_ops()
+    sta_mod = importlib.import_module("KERVRuntimeOptimization.embodied_ops.static_tree_attention")
+    configure_kerv_ops(
+        enabled=True,
+        include="kerv_static_tree_attention",
+        backend="triton",
+    )
+
+    prefix_tokens, query_tokens = 64, 16
+    ancestors = torch.full((query_tokens, 4), -1, device="cuda", dtype=torch.int32)
+    ancestors[:, 0] = prefix_tokens + torch.arange(query_tokens, device="cuda", dtype=torch.int32)
+
+    # 1. Uniform large FP16 q = k = 25.0 (unscaled dot product = 128 * 625 = 80000 > 65504).
+    q_uniform = torch.full((1, 2, query_tokens, 128), 25.0, device="cuda", dtype=torch.float16)
+    k_uniform = torch.full(
+        (1, 2, prefix_tokens + query_tokens, 128), 25.0, device="cuda", dtype=torch.float16
+    )
+    v_uniform = torch.full_like(k_uniform, 1.5)
+    vp4 = torch.tensor([4], device="cuda", dtype=torch.int32)
+    assert sta_mod.is_supported(q_uniform, k_uniform, v_uniform, ancestors, prefix_tokens, vp4)
+
+    out_uniform = static_tree_attention(
+        q_uniform,
+        k_uniform,
+        v_uniform,
+        ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp4,
+    )
+    op_uniform = torch.ops.flagos_embodied.kerv_static_tree_attention(
+        q_uniform,
+        k_uniform,
+        v_uniform,
+        ancestors,
+        prefix_tokens,
+        None,
+        vp4,
+    )
+    ref_uniform = static_tree_attention_reference(
+        q_uniform,
+        k_uniform,
+        v_uniform,
+        ancestors,
+        prefix_tokens,
+        valid_prefix_tokens=vp4,
+    )
+    assert not torch.isnan(out_uniform).any()
+    assert torch.equal(out_uniform, op_uniform)
+    torch.testing.assert_close(out_uniform, ref_uniform, rtol=1e-3, atol=1e-3)
+
+    # 2. Non-uniform positive & negative FP16 dot products (> 65504 and < -65504) with distinct V.
+    torch.manual_seed(2)
+    q_signed = torch.full((1, 2, query_tokens, 128), 25.0, device="cuda", dtype=torch.float16)
+    q_signed[:, :, 8:, :] = -25.0
+    k_varied = torch.full(
+        (1, 2, prefix_tokens + query_tokens, 128), 25.0, device="cuda", dtype=torch.float16
+    )
+    # Odd tree nodes have unscaled dot +-79987.5 vs even tree nodes +-80000.0 (diff ~1.10 after scale).
+    k_varied[:, :, prefix_tokens + 1 :: 2, 0] = 24.5
+    v_varied = torch.randn_like(k_varied)
+
+    anc_pair = torch.full((query_tokens, 4), -1, device="cuda", dtype=torch.int32)
+    for row in range(query_tokens):
+        anc_pair[row, 0] = prefix_tokens + (row // 2) * 2
+        anc_pair[row, 1] = prefix_tokens + (row // 2) * 2 + 1
+    vp0 = torch.tensor([0], device="cuda", dtype=torch.int32)
+
+    out_varied = static_tree_attention(
+        q_signed,
+        k_varied,
+        v_varied,
+        anc_pair,
+        prefix_tokens,
+        valid_prefix_tokens=vp0,
+    )
+    ref_varied = static_tree_attention_reference(
+        q_signed,
+        k_varied,
+        v_varied,
+        anc_pair,
+        prefix_tokens,
+        valid_prefix_tokens=vp0,
+    )
+    assert not torch.isnan(out_varied).any()
+    torch.testing.assert_close(out_varied, ref_varied, rtol=2e-3, atol=2e-3)
