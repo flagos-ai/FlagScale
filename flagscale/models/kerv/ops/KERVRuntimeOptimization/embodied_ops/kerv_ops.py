@@ -289,6 +289,7 @@ if triton is not None:
             values = tl.sum(weights * hidden[None, :], axis=1)
             if has_bias:
                 values += tl.load(bias_ptr + ids, mask=mask, other=0.0).to(tl.float32)
+            values = tl.where(mask, values, -float("inf"))
             local_index = tl.argmax(values, axis=0)
             local_value = tl.max(values, axis=0)
             better = local_value > best_value
