@@ -236,12 +236,17 @@ def test_offline_overlay_is_scoped_and_cleans_up_on_worker_error(tmp_path, monke
     assert not Path(path).exists()
 
 
-def test_unit_json_preserves_rank_files(tmp_path):
+def test_unit_json_preserves_rank_files(tmp_path, monkeypatch):
     import subprocess
 
     coverage = pytest.importorskip("coverage")
     source = tmp_path / "worker.py"
-    source.write_text("a = 1\nb = 2\n")
+    from coverage_worker import collect
+
+    monkeypatch.chdir(tmp_path)
+    source.write_text(
+        "a = 1\nb = 2\nif TYPE_CHECKING:\n    import x\nvalue = 3  # pragma: no cover\n"
+    )
     config = tmp_path / ".coveragerc"
     config.write_text(f"[run]\nparallel = true\ndata_file = {tmp_path}/.coverage\n")
     for rank in range(2):
@@ -258,7 +263,12 @@ def test_unit_json_preserves_rank_files(tmp_path):
     subprocess.run([sys.executable, script, config], cwd=tmp_path, check=True)
     assert len(list(tmp_path.glob(".coverage.*"))) == 2
     report = json.loads((tmp_path / "coverage.json").read_text())
-    assert report["files"]["worker.py"]["executed_lines"] == [1, 2]
+    record = report["files"]["worker.py"]
+    assert record["executed_lines"] == [1, 2]
+    assert record["missing_lines"] == [3, 4]
+    assert record["excluded_lines"] == [5]
+    hits = collect(tmp_path, {"unit-0", "unit-1"}, {"worker.py": {1, 2, 3, 4}}, tmp_path)
+    assert hits == {"unit-0": {("worker.py", 1)}, "unit-1": {("worker.py", 2)}}
 
 
 def test_full_pr_keeps_developer_selection_only():

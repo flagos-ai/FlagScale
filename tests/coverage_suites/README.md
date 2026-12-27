@@ -5,6 +5,12 @@ locations and commands. A normal pytest directory search skips these suites.
 The bare pytest file entry point is guarded too. Use the planner, which selects
 files before their optional accelerator and model imports run.
 
+Inventory, per-rank reports and merged Unit reports follow the repository's
+coverage.py 7.6.10 exclusion policy across runner images. Only explicit
+`# pragma: no cover` directives exclude lines. In particular, upgrading the
+runner's coverage.py must not silently remove `TYPE_CHECKING` blocks from
+the denominator.
+
 ## Selection
 
 The registry is in `.flagcicd/coverage_suites.yaml`. Register a directory once.

@@ -11,8 +11,6 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / ".flagcicd/coverage_scope.yaml"
 
@@ -21,8 +19,22 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def product_analyzer(**kwargs):
+    """Use the same statement exclusions for inventory, ranks and merged Unit data."""
+    import coverage
+
+    analyzer = coverage.Coverage(**kwargs)
+    # Match the repository's coverage 7.6.10 policy. Newer versions also
+    # exclude TYPE_CHECKING blocks and ellipses without an explicit pragma.
+    analyzer.set_option(
+        "report:exclude_lines", [r"#\s*(pragma|PRAGMA)[:\s]?\s*(no|NO)\s*(cover|COVER)"]
+    )
+    return analyzer
+
+
 def inventory():
     import coverage
+    import yaml
 
     config = yaml.safe_load(CONFIG.read_text())
     if config["primary_metric"] != "product" or config["product"] != ["core", "tools"]:
@@ -40,7 +52,7 @@ def inventory():
             ):
                 raise ValueError(f"Unexpected product group for {name}")
             paths[name] = group
-    analyzer = coverage.Coverage(config_file=False, data_file=None)
+    analyzer = product_analyzer(config_file=False, data_file=None)
     analyzer.load()
     scope = {}
     excluded = {}

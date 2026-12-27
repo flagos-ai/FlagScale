@@ -188,6 +188,9 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
         source = tmp_path / path
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("value = 1\n")
+    (tmp_path / "run.py").write_text(
+        "if TYPE_CHECKING:\n    import x\nvalue = 3  # pragma: no cover\n"
+    )
     # Never inherit a parent job's index when exercising a throwaway repository.
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(key, raising=False)
@@ -202,4 +205,4 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
         product_scope, "git", lambda *args: "fixture" if args[0] == "rev-parse" else git(*args)
     )
     scope, _ = product_scope.inventory()
-    assert scope == {name: {1} for name in expected}
+    assert scope == {name: {1, 2} if name == "run.py" else {1} for name in expected}

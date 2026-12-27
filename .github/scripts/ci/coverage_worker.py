@@ -9,17 +9,15 @@ import time
 from pathlib import Path
 
 from flagcicd_evidence import evidence_directory, verify_result
-from product_coverage import ROOT, project, rank_stats, read_report
+from product_coverage import ROOT, product_analyzer, project, rank_stats, read_report
 
 RUNNERS = ROOT / "tests/test_utils/runners"
 
 
 def collect(directory, expected, scope, root):
-    import coverage
-
     fragments = {}
     for path in sorted(directory.glob(".coverage.*")):
-        cov = coverage.Coverage(data_file=str(path), config_file=False)
+        cov = product_analyzer(data_file=str(path), config_file=False)
         cov.load()
         contexts = cov.get_data().measured_contexts()
         if len(contexts) != 1 or not contexts <= expected:

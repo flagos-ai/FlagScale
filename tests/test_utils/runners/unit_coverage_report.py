@@ -3,9 +3,11 @@
 """Report merged coverage without consuming rank evidence for Product Unit validation."""
 
 import argparse
+import sys
 from pathlib import Path
 
-import coverage
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / ".github/scripts/ci"))
+from product_coverage import product_analyzer
 
 
 def main():
@@ -13,7 +15,7 @@ def main():
     parser.add_argument("config", type=Path)
     args = parser.parse_args()
     directory = args.config.parent
-    report = coverage.Coverage(config_file=str(args.config), data_suffix=False)
+    report = product_analyzer(config_file=str(args.config), data_suffix=False)
     report.load()
     # Newer coverage CLI reporting commands auto-combine again and can delete
     # the shards kept by the runner. Report directly from the merged data instead.
