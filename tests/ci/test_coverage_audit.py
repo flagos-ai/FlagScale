@@ -203,9 +203,7 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(key, raising=False)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    subprocess.run(
-        ["git", "add", *sorted(expected | outside)], cwd=tmp_path, check=True
-    )
+    subprocess.run(["git", "add", *sorted(expected | outside)], cwd=tmp_path, check=True)
     monkeypatch.setattr(product_scope, "ROOT", tmp_path)
     monkeypatch.setattr(product_scope, "CONFIG", config)
     git = product_scope.git
