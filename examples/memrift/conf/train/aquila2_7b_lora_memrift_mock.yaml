@@ -1,0 +1,14 @@
+defaults:
+  - _memrift_mock
+  - _self_
+
+# BAAI/Aquila2-7B, using its Hugging Face vocabulary rather than Aquila-7B's.
+model:
+  ffn_hidden_size: 11008
+  max_position_embeddings: 8192
+  rotary_base: 1000000
+  memrift_compressed_weight_dir: ${oc.env:MEMRIFT_COMPRESSED_WEIGHT_DIR,./memrift_weights/aquila2_7b}
+
+data:
+  tokenizer:
+    vocab_size: 143973

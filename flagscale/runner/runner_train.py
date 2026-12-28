@@ -122,11 +122,21 @@ def _update_config_train(config: DictConfig):
         if system.checkpoint.get("save", None)
         else os.path.join(exp_dir, "checkpoints")
     )
-    system.checkpoint.load = (
-        resolve_path(system.checkpoint.load, "checkpoint.load")
-        if system.checkpoint.get("load", None)
-        else os.path.join(exp_dir, "checkpoints")
+    # MemRift streams the frozen base from its compressed directory. A default
+    # --load would falsely request a checkpoint resume. Preserve explicit paths
+    # so the training entrypoint can report incompatible options to the user.
+    model = config.train.get("model", {})
+    stream_weights = (
+        config.experiment.get("task", {}).get("backend") == "megatron"
+        and model.get("memrift_enable", system.get("memrift_enable", False))
+        and model.get("memrift_weight_enable", system.get("memrift_weight_enable", False))
     )
+    if system.checkpoint.get("load"):
+        system.checkpoint.load = resolve_path(system.checkpoint.load, "checkpoint.load")
+    elif stream_weights:
+        system.checkpoint.pop("load", None)
+    else:
+        system.checkpoint.load = os.path.join(exp_dir, "checkpoints")
 
     # Logging directories
     log_dir = setup_logging_dirs(system.logging, exp_dir)
@@ -284,7 +294,8 @@ def _generate_run_script_train(
     with open(host_run_script_file, "w") as f:
         f.write("#!/bin/bash\n\n")
         f.write(f"{before_start}\n")
-        f.write(f"mkdir -p {system_config.checkpoint.load}\n")
+        if system_config.checkpoint.get("load"):
+            f.write(f"mkdir -p {system_config.checkpoint.load}\n")
         f.write(f"mkdir -p {system_config.checkpoint.save}\n")
         f.write(f"mkdir -p {system_config.logging.log_dir}\n")
         f.write(f"mkdir -p {system_config.logging.pids_dir}\n")

@@ -1,0 +1,59 @@
+# Shared settings for a short, single-GPU run with compressed frozen weights.
+system:
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  disable_bias_linear: true
+  # The mock run does not require the optional Apex fused gradient kernel.
+  no_gradient_accumulation_fusion: true
+  precision:
+    bf16: true
+  logging:
+    log_interval: 1
+  checkpoint:
+    ckpt_format: torch
+
+model:
+  transformer_impl: transformer_engine
+  # Keep the smoke test independent of optional fused attention kernels.
+  attention_backend: unfused
+  num_layers: 32
+  hidden_size: 4096
+  num_attention_heads: 32
+  seq_length: 512
+  position_embedding_type: rope
+  normalization: RMSNorm
+  norm_epsilon: 1.0e-5
+  swiglu: true
+  untie_embeddings_and_output_weights: true
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+
+  peft_type: lora
+  lora_target_modules: [linear_qkv, linear_proj, linear_fc1, linear_fc2]
+  lora_dim: 16
+  lora_alpha: 32
+  memrift_enable: true
+  memrift_weight_enable: true
+  memrift_activation_enable: true
+  memrift_weight_async: true
+  memrift_act_async: true
+  memrift_prefetch_layers: 2
+
+  micro_batch_size: 1
+  global_batch_size: 1
+  train_iters: 5
+  eval_iters: 0
+  eval_interval: 100
+  optimizer:
+    lr_scheduler:
+      lr: 2.0e-4
+      lr_decay_style: constant
+
+data:
+  mock_data: true
+  split: "1,0,0"
+  tokenizer:
+    tokenizer_type: NullTokenizer
+    # Match the source embedding and output shapes without adding padding rows.
+    make_vocab_size_divisible_by: 1
