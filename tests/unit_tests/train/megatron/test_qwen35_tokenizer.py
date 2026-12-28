@@ -29,30 +29,36 @@ def test_model_vocab_cannot_drop_special_tokens():
         tokenizer._build_qwen2vl(args)
 
 
-def test_chatml_path_decoder_does_not_initialize_av():
+@pytest.mark.parametrize("options", [{"image_decode": "pil"}, {"decoder": object()}])
+def test_chatml_path_decoder_does_not_initialize_av(options):
     import pickle
 
-    from megatron.energon.flavors.webdataset import DefaultDecoderWebdatasetFactory
+    from megatron.energon.flavors.webdataset import BaseWebdatasetFactory
     from tools.datasets.qwenvl.data.energon.chatml import ChatMLWebdataset
 
-    def initialize(instance, path, **kwargs):
-        assert kwargs["auto_decode"] is False
-        assert "av_decode" not in kwargs
-        instance.image_decode = kwargs["image_decode"]
-
-    with patch.object(DefaultDecoderWebdatasetFactory, "__init__", initialize):
-        dataset = ChatMLWebdataset("unused")
-    sample = dataset._decoder(
+    with patch.object(BaseWebdatasetFactory, "__init__", return_value=None) as init:
+        dataset = ChatMLWebdataset(
+            "unused",
+            field_map={"imgs": "jpgs", "videos": "videos", "conversation": "json"},
+            **options,
+        )
+    assert (
+        not {"auto_decode", "image_decode", "av_decode", "decoder"} & init.call_args.kwargs.keys()
+    )
+    sample = dataset.load_sample(
         {
             "__key__": "example",
+            "__restore_key__": ("shard", 7),
+            "__sources__": (),
             "jpgs": pickle.dumps(["image.jpg"]),
             "videos": pickle.dumps([]),
             "json": b'{"conversations": []}',
         }
     )
-    assert sample["jpgs"] == ["image.jpg"]
-    assert sample["videos"] == []
-    assert sample["json"] == {"conversations": []}
+    assert sample.imgs == ["image.jpg"]
+    assert sample.videos == []
+    assert sample.conversation == {"conversations": []}
+    assert sample.__restore_key__ == ("shard", 7)
 
 
 @pytest.mark.parametrize("device_arch", [None, 9, 10])

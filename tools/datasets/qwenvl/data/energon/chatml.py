@@ -22,7 +22,7 @@ from webdataset.autodecode import Decoder
 
 from megatron.energon.epathlib.epath import EPath
 from megatron.energon.flavors.base_dataset import Sample
-from megatron.energon.flavors.webdataset import DefaultDecoderWebdatasetFactory
+from megatron.energon.flavors.webdataset import DefaultGenericWebdatasetFactory
 
 
 @dataclass
@@ -56,10 +56,9 @@ class NestedImagesPathHandler:
         return data
 
 
-# During training, data is automatically decoded to from default webdataset to 'ChatMLSample' when loaded using energon-dataloader,
-# and this is not done during preparation!!!
-# After decoding, the data is passed into the TaskEncoder for further processing.
-class ChatMLWebdataset(DefaultDecoderWebdatasetFactory[ChatMLSample]):
+class ChatMLWebdataset(DefaultGenericWebdatasetFactory[ChatMLSample]):
+    """Decode JSON and path lists before Energon maps fields to ChatMLSample."""
+
     __sample_type__ = ChatMLSample
 
     def __init__(
@@ -73,15 +72,13 @@ class ChatMLWebdataset(DefaultDecoderWebdatasetFactory[ChatMLSample]):
         video_decode_audio: bool = False,
         **kwargs,
     ):
-        super().__init__(
-            path,
-            # Only path lists are decoded here; do not construct the unused AV decoder.
-            auto_decode=False,
-            image_decode=image_decode,
-            ignore_decoder_errors=ignore_decoder_errors,
-            # ChatML decodes image/video paths below; Energon 6 has no av_decode option.
-            video_decode_audio=video_decode_audio,
-            **kwargs,
-        )
-        if auto_decode:
-            self._decoder = Decoder([NestedImagesPathHandler(self.image_decode)])
+        # Energon 6 passes decoder options, 7 passes a decoder object (None disables
+        # decoding). ChatML stores paths, so neither version needs an AV decoder.
+        decode_paths = kwargs.pop("decoder", True) is not None and auto_decode
+        super().__init__(path, **kwargs)
+        self._decoder = Decoder([NestedImagesPathHandler(image_decode)]) if decode_paths else None
+
+    def load_sample(self, sample):
+        if self._decoder is not None:
+            sample = self._decoder(sample)
+        return super().load_sample(sample)
