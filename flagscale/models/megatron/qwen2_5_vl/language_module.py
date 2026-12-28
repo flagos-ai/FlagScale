@@ -93,14 +93,15 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
         if self.config.fp32_residual_connection:
             embeddings = embeddings.float()
 
+        # Vision rows are concatenated in batch-major order, even though embeddings are [S,B,H].
         # Dropout.
         if self.config.sequence_parallel:
             if not reduce_scatter:
                 embeddings = embeddings.clone()
                 if image_embeds is not None:
-                    embeddings[image_input_mask] = image_embeds.to(embeddings.device, embeddings.dtype)
+                    embeddings.transpose(0, 1)[image_input_mask.T] = image_embeds.to(embeddings.device, embeddings.dtype)
                 if video_embeds is not None:
-                    embeddings[video_input_mask] = video_embeds.to(embeddings.device, embeddings.dtype)
+                    embeddings.transpose(0, 1)[video_input_mask.T] = video_embeds.to(embeddings.device, embeddings.dtype)
                 embeddings = tensor_parallel.scatter_to_sequence_parallel_region(embeddings)
             # `scatter_to_sequence_parallel_region` returns a view, which prevents
             # the original tensor from being garbage collected. Clone to facilitate GC.
@@ -112,9 +113,9 @@ class QwenVLLanguageModelEmbedding(LanguageModelEmbedding):
         else:
             embeddings = embeddings.clone()
             if image_embeds is not None:
-                embeddings[image_input_mask] = image_embeds.to(embeddings.device, embeddings.dtype)
+                embeddings.transpose(0, 1)[image_input_mask.T] = image_embeds.to(embeddings.device, embeddings.dtype)
             if video_embeds is not None:
-                embeddings[video_input_mask] = video_embeds.to(embeddings.device, embeddings.dtype)
+                embeddings.transpose(0, 1)[video_input_mask.T] = video_embeds.to(embeddings.device, embeddings.dtype)
             embeddings = self.embedding_dropout(embeddings)
 
         return embeddings

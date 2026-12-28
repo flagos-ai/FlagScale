@@ -54,12 +54,16 @@ def test_only_calls_and_final_reply_are_targets(encoder, serialize):
     }
     sample = SimpleNamespace(
         __key__="tools",
+        __restore_key__=("shard", 42),
+        __subflavor__=None,
+        __sources__=None,
         __subflavors__={},
         imgs=[],
         videos=[],
         conversation=json.dumps(data) if serialize else data,
     )
     encoded = encoder.encode_chatml(sample)
+    assert encoded.__restore_key__ == sample.__restore_key__
     encoder.tokenizer.apply_chat_template.assert_called_once_with(
         data["conversations"],
         tools=data["tools"],
@@ -91,6 +95,9 @@ def test_plain_chatml_keeps_existing_dialogue_path(encoder):
     turns = [{"from": "human", "value": "Q"}, {"from": "gpt", "value": "A"}]
     sample = SimpleNamespace(
         __key__="plain",
+        __restore_key__=("shard", 43),
+        __subflavor__=None,
+        __sources__=None,
         __subflavors__={},
         imgs=[],
         videos=[],

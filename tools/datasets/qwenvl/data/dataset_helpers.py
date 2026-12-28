@@ -30,7 +30,7 @@ import transformers
 from packaging.version import Version as PkgVersion
 from PIL import Image
 
-from megatron.energon import Batch, DefaultTaskEncoder, VQASample
+from megatron.energon import Batch, DefaultTaskEncoder, Sample, VQASample
 from megatron.training import get_args
 from megatron.training.global_vars import get_tokenizer
 from tools.datasets.qwenvl.data.energon.chatml import ChatMLSample
@@ -44,10 +44,7 @@ MAX_IMG_THRESHOLD = 5000
 
 # Type for intermediate batch, after batch()
 @dataclass
-class ImageTaskSample:
-    __key__: str
-    __subflavors__: dict
-
+class ImageTaskSample(Sample):
     imgs: list[np.ndarray]  # (c, h, w)
     videos: list[np.ndarray]  # (c, h, w)
 
@@ -79,6 +76,8 @@ class VQATaskBatch(Batch):
     text: torch.Tensor
     # (n, seq_len)
     target: torch.Tensor
+    seq_lengths: torch.Tensor | None = None
+    media_counts: torch.Tensor | None = None
 
 
 class InternalWarning(Warning): ...
@@ -147,12 +146,13 @@ class TaskEncoder(
 ):
     """A simple task encoder for captioning."""
 
-    def __init__(self):
+    def __init__(self, *, vl_padding_free=False):
         # Specify the batch_type for default batching (batching is performed here "manually" by
         # overwriting the `batch` method)
         super().__init__()
 
         self.args = get_args()
+        self.vl_padding_free = vl_padding_free
         self.tp_size = self.args.tensor_model_parallel_size
         self.cp_size = self.args.context_parallel_size
         self.sequence_parallel = self.args.sequence_parallel
@@ -575,9 +575,8 @@ class TaskEncoder(
         video_input_mask = final_input_ids == self.tokenizer.video_token_id
 
         # collect data
-        return ImageTaskSample(
-            __key__=sample.__key__,
-            __subflavors__=sample.__subflavors__,
+        return ImageTaskSample.derive_from(
+            sample,
             imgs=flattened_imgs,
             videos=flattened_videos,
             image_thw_grids=image_thw_grids,
@@ -663,9 +662,8 @@ class TaskEncoder(
         image_input_mask = np.array(input_ids) == img_token_id
 
         # collect data
-        return ImageTaskSample(
-            __key__=sample.__key__,
-            __subflavors__=sample.__subflavors__,
+        return ImageTaskSample.derive_from(
+            sample,
             imgs=flatten_patches,
             videos=list(),
             image_thw_grids=thw_grids,
@@ -740,7 +738,10 @@ class TaskEncoder(
             MAX_IMG_THRESHOLD = image_thw_grids.prod(axis=-1).sum() // 4
             FIRST_MAX_PADDING_FLAG = True
 
-        if not self.args.enable_variable_seq_lengths:
+        pack_vl = self.vl_padding_free
+        if pack_vl:
+            max_seq_len = min(max(len(s.text) for s in samples), self.seq_len)
+        elif not self.args.enable_variable_seq_lengths:
             max_seq_len = self.seq_len
         else:
             # NOTE: this is a hack to get the max padding length for the first batch to avoid OOM because of cached memory in torch
@@ -774,7 +775,7 @@ class TaskEncoder(
                 video_input_masks[i, :text_len] = np.array(s.video_input_mask)[:text_len]
             target_mat[i, :target_len] = np.array(s.target)[:target_len]
 
-        batch = VQATaskBatch(
+        batch_fields = dict(
             __keys__=[s.__key__ for s in samples],
             __subflavors__=[s.__subflavors__ for s in samples],
             imgs=imgs,
@@ -786,13 +787,34 @@ class TaskEncoder(
             video_input_mask=torch.from_numpy(video_input_masks),
             text=torch.from_numpy(text_mat),
             target=torch.from_numpy(target_mat),
+            seq_lengths=(
+                torch.tensor([min(len(s.text), self.seq_len) for s in samples], dtype=torch.long)
+                if pack_vl
+                else None
+            ),
+            media_counts=(
+                torch.tensor(
+                    [[len(s.image_thw_grids), len(s.video_thw_grids)] for s in samples],
+                    dtype=torch.long,
+                )
+                if pack_vl
+                else None
+            ),
         )
 
-        return batch
+        # Energon 7 collects __key__, __restore_key__ and sources from the encoded
+        # samples. Keep __keys__ above for FlagScale consumers on both versions.
+        if hasattr(Batch, "from_samples"):
+            return VQATaskBatch.from_samples(samples, **batch_fields)
+        return VQATaskBatch(**batch_fields)
 
     def encode_batch(self, batch: VQATaskBatch) -> dict:
         raw = dataclasses.asdict(batch)
         del raw["__subflavors__"]
+        if raw["seq_lengths"] is None:
+            del raw["seq_lengths"]
+        if raw["media_counts"] is None:
+            del raw["media_counts"]
         return raw
 
 
