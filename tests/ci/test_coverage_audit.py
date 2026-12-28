@@ -183,8 +183,16 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
     config = tmp_path / ".flagcicd/coverage_scope.yaml"
     config.parent.mkdir()
     config.write_bytes(product_scope.CONFIG.read_bytes())
-    expected = {"flagscale/pkg/worker.py", "tools/data/convert.py", "run.py"}
-    for path in expected | {"tests/test_example.py", "tools/untracked.py"}:
+    expected = {
+        "flagscale/cli.py",
+        "flagscale/models/megatron/qwen2_5_vl/language_module.py",
+        "flagscale/train/megatron/training/datasets/qwenvl_packing.py",
+        "tools/convert.py",
+        "tools/datasets/qwenvl/data/energon/chatml.py",
+        "run.py",
+    }
+    outside = {"tests/test_example.py", "flagscale/runner/tracing/native/nccl_probe.cpp"}
+    for path in expected | outside | {"tools/untracked.py", "flagscale/train/untracked.py"}:
         source = tmp_path / path
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("value = 1\n")
@@ -196,7 +204,7 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
         monkeypatch.delenv(key, raising=False)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(
-        ["git", "add", *sorted(expected), "tests/test_example.py"], cwd=tmp_path, check=True
+        ["git", "add", *sorted(expected | outside)], cwd=tmp_path, check=True
     )
     monkeypatch.setattr(product_scope, "ROOT", tmp_path)
     monkeypatch.setattr(product_scope, "CONFIG", config)

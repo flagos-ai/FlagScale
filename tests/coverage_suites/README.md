@@ -5,6 +5,12 @@ locations and commands. A normal pytest directory search skips these suites.
 The bare pytest file entry point is guarded too. Use the planner, which selects
 files before their optional accelerator and model imports run.
 
+Product Unit counts executable statements in Git-tracked Python files under
+`flagscale/` and `tools/` at every depth, plus the root `run.py`. The patterns
+in `.flagcicd/coverage_scope.yaml` go directly to `git ls-files`, where
+`*` spans subdirectories. A file that no Unit worker imports contributes
+its statements to the denominator with zero hits.
+
 Inventory, per-rank reports and merged Unit reports follow the repository's
 coverage.py 7.6.10 exclusion policy across runner images. Only explicit
 `# pragma: no cover` directives exclude lines. In particular, upgrading the
