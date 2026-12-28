@@ -183,16 +183,14 @@ def test_inventory_uses_tracked_product_files_even_without_execution(tmp_path, m
     config = tmp_path / ".flagcicd/coverage_scope.yaml"
     config.parent.mkdir()
     config.write_bytes(product_scope.CONFIG.read_bytes())
-    expected = {
-        "flagscale/cli.py",
-        "flagscale/models/megatron/qwen2_5_vl/language_module.py",
-        "flagscale/train/megatron/training/datasets/qwenvl_packing.py",
-        "tools/convert.py",
-        "tools/datasets/qwenvl/data/energon/chatml.py",
-        "run.py",
-    }
-    outside = {"tests/test_example.py", "flagscale/runner/tracing/native/nccl_probe.cpp"}
-    for path in expected | outside | {"tools/untracked.py", "flagscale/train/untracked.py"}:
+    # Exercise the same directory depths in both trees, independent of real modules.
+    roots = ("flagscale", "tools")
+    expected = {"run.py"}
+    for root in roots:
+        expected.update({f"{root}/module.py", f"{root}/a/b/c/d/module.py"})
+    outside = {"other.py", "tests/run.py", "flagscale/a/data.txt", "tools/a/data.txt"}
+    untracked = {f"{root}/a/untracked.py" for root in roots}
+    for path in expected | outside | untracked:
         source = tmp_path / path
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("value = 1\n")
