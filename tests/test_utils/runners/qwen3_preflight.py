@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
-"""Check the local inputs for the PPU Qwen3 training case before launch."""
+"""Check the local inputs for Qwen3 training and benchmark cases before launch."""
 
 import sys
 from pathlib import Path
@@ -27,6 +27,7 @@ def check_resources(data):
         Path(f"{prefix}.idx"),
         Path(f"{prefix}.bin"),
     ]
+    errors = []
     for path in inputs:
         try:
             if not path.is_file():
@@ -35,7 +36,9 @@ def check_resources(data):
                 if not stream.read(1):
                     raise OSError("empty file")
         except OSError as exc:
-            raise ValueError(f"Check tokenizer and dataset mounts: {path}: {exc}") from exc
+            errors.append(f"{path}: {exc}")
+    if errors:
+        raise ValueError("Check tokenizer and dataset mounts:\n" + "\n".join(errors))
 
     # The input mounts are read-only. Megatron builds indices in a separate cache.
     try:
@@ -47,20 +50,20 @@ def check_resources(data):
 
 
 def main(config_file):
-    # Hydra is part of the PPU training environment, not the CPU CI test suite.
+    # Hydra is part of the training environment, not the CPU CI test suite.
     try:
         from hydra import compose, initialize_config_dir
         from hydra.errors import HydraException
         from omegaconf.errors import OmegaConfBaseException
     except ImportError as exc:
-        sys.exit(f"PPU Qwen3 preflight requires hydra-core from requirements/ppu/base.txt: {exc}")
+        sys.exit(f"Qwen3 preflight requires hydra-core: {exc}")
 
     try:
         with initialize_config_dir(config_dir=str(config_file.parent), version_base=None):
             config = compose(config_name=config_file.name)
             check_resources(config.train.data)
     except (HydraException, OmegaConfBaseException, ValueError) as exc:
-        sys.exit(f"PPU Qwen3 preflight failed for {config_file}: {exc}")
+        sys.exit(f"Qwen3 preflight failed for {config_file}: {exc}")
 
 
 if __name__ == "__main__":

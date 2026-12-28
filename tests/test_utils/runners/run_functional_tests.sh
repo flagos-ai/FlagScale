@@ -122,9 +122,10 @@ run_test() {
 
     log_info "Running: $task/$model/$config"
     case "$PLATFORM/$task/$model/$config" in
-        ppu/train/qwen3/0_6b_ppu|ppu/benchmark/qwen3/ppu0_6b_tp1_pp1-reference)
-            if [[ "${FLAGSCALE_PPU_PREFLIGHT:-1}" == 1 ]]; then
-                run_config_python "$PLATFORM" "$SCRIPT_DIR/ppu_preflight.py" "$config_file" || return 1
+        ppu/train/qwen3/0_6b_ppu|ppu/benchmark/qwen3/ppu0_6b_tp1_pp1-reference|\
+        hygon/train/qwen3/0_6b_hygon|hygon/benchmark/qwen3/hygon0_6b_tp1_pp1-flagos)
+            if [[ "$PLATFORM" != ppu || "${FLAGSCALE_PPU_PREFLIGHT:-1}" == 1 ]]; then
+                run_config_python "$PLATFORM" "$SCRIPT_DIR/qwen3_preflight.py" "$config_file" || return 1
             fi
             ;;
     esac
