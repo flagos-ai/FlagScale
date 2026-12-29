@@ -752,7 +752,8 @@ class TaskEncoder(
                 max_seq_len = max(len(s.text) for s in samples)
                 max_seq_len = min(max_seq_len, self.seq_len)
         # NOTE: we need to make sure the max_seq_len is divisible by tp_size * cp_size
-        if self.cp_size > 1 or self.sequence_parallel:
+        # In VL padding-free mode, pack_vl_batch handles SP alignment after compacting.
+        if not pack_vl and (self.cp_size > 1 or self.sequence_parallel):
             max_seq_len = math.ceil(max_seq_len / (self.tp_size * self.cp_size)) * (
                 self.tp_size * self.cp_size
             )

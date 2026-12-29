@@ -3089,10 +3089,11 @@ def training_log(
                 writer.add_scalar('max_attention_logit', max_attention_logit, iteration)
             if wandb_writer:
                 wandb_writer.log({'max_attention_logit': max_attention_logit}, iteration)
+    step_microbatches = getattr(args, "vl_step_microbatches", None) or get_num_microbatches()
     # Log MoE metrics.
     moe_log_string = ""
     if args.num_experts is not None:
-        moe_loss_scale = 1 / get_num_microbatches()
+        moe_loss_scale = 1 / step_microbatches
         track_names = []
         if "aux_loss" in args.moe_router_load_balancing_type:
             track_names.append("load_balancing_loss")
@@ -3131,14 +3132,14 @@ def training_log(
 
     # Log MTP metrics.
     if args.mtp_num_layers is not None:
-        mtp_loss_scale = 1 / getattr(args, "vl_step_microbatches", get_num_microbatches())
+        mtp_loss_scale = 1 / step_microbatches
         MTPLossLoggingHelper.track_mtp_metrics(
             mtp_loss_scale, iteration, writer, wandb_writer, total_loss_dict
         )
 
     # Track sparse attention indexer loss.
     if args.dsa_indexer_loss_coeff is not None and args.dsa_indexer_loss_coeff > 0:
-        indexer_loss_scale = 1 / get_num_microbatches()
+        indexer_loss_scale = 1 / step_microbatches
         if pg_collection is None:
             # Legacy entrypoints do not pass model process groups to training_log.
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(

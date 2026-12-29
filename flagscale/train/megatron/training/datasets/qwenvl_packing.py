@@ -119,15 +119,20 @@ def split_vl_batch(batch, ranges):
         yield part
 
 
+def _has_unsupervised_sample(batch):
+    target = batch["target"]
+    lengths = batch["seq_lengths"].to(device=target.device)
+    valid = torch.arange(target.size(1), device=target.device)[None, :] < lengths[:, None]
+    return (~(valid & (target != -100)).any(dim=1)).any().item()
+
+
 def prepare_vl_microbatches(iterator, num_batches, limit, is_reader, device):
     """Synchronize split counts across TP and DP without changing the sample stream."""
     batches = [next(iterator) for _ in range(num_batches)] if is_reader else []
     lengths = [batch["seq_lengths"].tolist() for batch in batches]
     counts = [_pack_count(row, limit) for row in lengths] if is_reader else [0] * num_batches
     # Never let get_batch silently advance to the next pack after truncating all targets.
-    invalid = any(
-        (batch["target"] == -100).all(dim=1).any().item() for batch in batches
-    )
+    invalid = any(_has_unsupervised_sample(batch) for batch in batches)
     plan = torch.tensor([int(invalid), *counts], dtype=torch.int32, device=device)
     torch.distributed.all_reduce(plan, op=torch.distributed.ReduceOp.MAX)
     invalid, *counts = plan.tolist()

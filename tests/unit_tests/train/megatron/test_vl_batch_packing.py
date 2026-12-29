@@ -196,3 +196,194 @@ def test_validation_encoder_keeps_padding_when_training_is_packed():
         assert batch["text"].shape == (2, width)
         assert ("seq_lengths" in batch) == packed
         assert ("media_counts" in batch) == packed
+
+
+def test_vl_padding_free_sequence_parallel_does_not_leak_truncated_tokens():
+    from tools.datasets.qwenvl.data import dataset_helpers as helpers
+
+    args = SimpleNamespace(
+        vl_padding_free=True,
+        tensor_model_parallel_size=4,
+        context_parallel_size=1,
+        sequence_parallel=True,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        patch_size=16,
+        max_padding_length=5,
+        vision_root=".",
+        enable_variable_seq_lengths=False,
+    )
+    sample = helpers.ImageTaskSample.derive_from(
+        SimpleNamespace(
+            __key__="truncated",
+            __restore_key__=("shard", 1),
+            __subflavor__=None,
+            __subflavors__={},
+            __sources__=None,
+        ),
+        imgs=[],
+        videos=[],
+        image_thw_grids=[],
+        video_thw_grids=[],
+        second_per_grid_ts=[],
+        image_input_mask=[False, False, False, False, False, True, True],
+        video_input_mask=[False] * 7,
+        text=[1, 2, 3, 4, 5, 6, 7],
+        target=[-100, -100, -100, -100, -100, 42, 43],
+    )
+    with (
+        patch.object(helpers, "get_args", return_value=args),
+        patch.object(helpers, "get_tokenizer", return_value=SimpleNamespace(pad_token_id=0)),
+    ):
+        train = helpers.TaskEncoder(vl_padding_free=True)
+        valid = helpers.TaskEncoder()
+    packed_batch = train.encode_batch(train.batch([sample]))
+    assert packed_batch["text"].shape == (1, 5)
+    assert packed_batch["target"].shape == (1, 5)
+    assert packed_batch["seq_lengths"].tolist() == [5]
+    assert not packed_batch["image_input_mask"].any().item()
+    with (
+        patch.object(torch.distributed, "all_reduce", lambda plan, op: None),
+        pytest.raises(ValueError, match="no supervised"),
+    ):
+        prepare_vl_microbatches(iter([packed_batch]), 1, 8, True, "cpu")
+    # Non-packed validation encoder keeps TP*CP rounding for padded sequence-parallel batches.
+    padded_batch = valid.encode_batch(valid.batch([sample]))
+    assert padded_batch["text"].shape == (1, 8)
+
+
+def test_prepare_vl_microbatches_checks_targets_within_seq_lengths():
+    batch = example()
+    # Sample 0 has seq_lengths[0] == 4: clear targets inside [:4], leave non--100 past 4.
+    batch["target"][0, :4] = -100
+    batch["target"][0, 4:] = 99
+    with patch.object(torch.distributed, "all_reduce", lambda plan, op: None):
+        with pytest.raises(ValueError, match="no supervised"):
+            prepare_vl_microbatches(iter([batch]), 1, 8, True, "cpu")
+        batch["target"][0, 3] = 7
+        parts, count = prepare_vl_microbatches(iter([batch]), 1, 8, True, "cpu")
+        assert count == 2
+        assert len(list(parts)) == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        # Non-divisor training mbs with validation enabled falls back to 1.
+        (dict(micro_batch_size=7, eval_iters=100), 1),
+        # Explicit smaller eval_global_batch_size where previous mbs does not divide eval_gbs // dp.
+        (dict(micro_batch_size=16, eval_global_batch_size=64, eval_iters=100), 1),
+        # Explicit smaller eval_global_batch_size even with eval_iters=0 must not inherit gbs // dp.
+        (dict(micro_batch_size=1, eval_global_batch_size=64, eval_iters=0), 1),
+        # Compatible previous mbs is preserved for smaller eval_global_batch_size.
+        (dict(micro_batch_size=4, eval_global_batch_size=64, eval_iters=100), 4),
+    ],
+)
+def test_vl_eval_micro_batch_size_satisfies_divisibility(kwargs, expected):
+    args = batch_args(**kwargs)
+    _configure_vl_batch_size(args)
+    assert args.eval_micro_batch_size == expected
+    eval_gbs = getattr(args, "eval_global_batch_size", None) or args.global_batch_size
+    assert eval_gbs % (args.eval_micro_batch_size * args.data_parallel_size) == 0
+
+
+def test_training_log_scales_moe_mtp_and_indexer_by_vl_step_microbatches():
+    from megatron.training import training as training_mod
+
+    recorded = {}
+
+    class DummyTracker:
+        def report(self, *, loss_scale, **_kwargs):
+            recorded["moe"] = loss_scale
+            return ""
+
+    class DummyMTP:
+        @staticmethod
+        def track_mtp_metrics(loss_scale, *_args, **_kwargs):
+            recorded["mtp"] = loss_scale
+
+    class DummyIndexer:
+        @staticmethod
+        def track_indexer_metrics(*, loss_scale, **_kwargs):
+            recorded["indexer"] = loss_scale
+
+    args = SimpleNamespace(
+        timing_log_level=0,
+        micro_batch_size=32,
+        data_parallel_size=8,
+        world_size=8,
+        seq_length=1024,
+        tensorboard_log_interval=10,
+        log_interval=10,
+        num_experts=8,
+        moe_router_load_balancing_type="aux_loss",
+        moe_z_loss_coeff=None,
+        moe_per_layer_logging=False,
+        num_layers=2,
+        moe_layer_freq=1,
+        mtp_num_layers=1,
+        dsa_indexer_loss_coeff=0.1,
+        cuda_graph_impl="none",
+        calculate_per_token_loss=True,
+        hybrid_layer_pattern=None,
+        vl_step_microbatches=8,
+    )
+    with (
+        patch.object(training_mod, "get_args", return_value=args),
+        patch.object(training_mod, "get_timers", return_value=lambda _name: SimpleNamespace()),
+        patch.object(training_mod, "get_tensorboard_writer", return_value=None),
+        patch.object(training_mod, "get_wandb_writer", return_value=None),
+        patch.object(training_mod, "get_one_logger", return_value=None),
+        patch.object(training_mod, "get_energy_monitor", return_value=None),
+        patch.object(training_mod, "get_num_microbatches", return_value=1),
+        patch.object(training_mod, "is_last_rank", return_value=False),
+        patch.object(
+            training_mod,
+            "reduce_max_stat_across_model_parallel_group",
+            return_value=None,
+        ),
+        patch.object(training_mod, "is_hybrid_model", return_value=False),
+        patch.object(training_mod, "get_moe_metrics_tracker", return_value=DummyTracker()),
+        patch.object(training_mod, "MTPLossLoggingHelper", DummyMTP),
+        patch.object(training_mod, "DSAIndexerLossLoggingHelper", DummyIndexer),
+        patch.object(training_mod, "_get_indexer_logging_layer_counts", return_value=(2, 2)),
+        patch.object(training_mod.one_logger_utils, "track_app_tag", lambda *a, **k: None),
+    ):
+        training_mod.training_log(
+            loss_dict={},
+            total_loss_dict={},
+            learning_rate=1e-4,
+            iteration=1,
+            loss_scale=1.0,
+            report_memory_flag=False,
+            skipped_iter=0,
+            grad_norm=None,
+            params_norm=None,
+            num_zeros_in_grad=None,
+            max_attention_logit=None,
+            pg_collection=object(),
+        )
+        assert recorded == {"moe": 1 / 8, "mtp": 1 / 8, "indexer": 1 / 8}
+
+        for fallback_value in (None, "unset"):
+            if fallback_value == "unset":
+                del args.vl_step_microbatches
+            else:
+                args.vl_step_microbatches = fallback_value
+            recorded.clear()
+            with patch.object(training_mod, "get_num_microbatches", return_value=4):
+                training_mod.training_log(
+                    loss_dict={},
+                    total_loss_dict={},
+                    learning_rate=1e-4,
+                    iteration=1,
+                    loss_scale=1.0,
+                    report_memory_flag=False,
+                    skipped_iter=0,
+                    grad_norm=None,
+                    params_norm=None,
+                    num_zeros_in_grad=None,
+                    max_attention_logit=None,
+                    pg_collection=object(),
+                )
+            assert recorded == {"moe": 1 / 4, "mtp": 1 / 4, "indexer": 1 / 4}

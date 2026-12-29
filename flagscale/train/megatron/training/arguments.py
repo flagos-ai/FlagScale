@@ -478,9 +478,16 @@ def _configure_vl_batch_size(args):
         f"VL padding-free: micro_batch_size {previous} -> {args.micro_batch_size} "
         f"(global_batch_size={gbs}, data_parallel_size={dp})"
     )
-    # Padded validation keeps the configured batch size, independent of the training override.
-    if args.eval_micro_batch_size is None and args.eval_iters:
-        args.eval_micro_batch_size = previous if previous is not None else 1
+    # Padded validation keeps a valid configured batch size, independent of the training override.
+    if args.eval_micro_batch_size is None:
+        eval_gbs = getattr(args, "eval_global_batch_size", None)
+        if eval_gbs is None:
+            eval_gbs = gbs
+        if args.eval_iters or eval_gbs % (args.micro_batch_size * dp):
+            if previous is not None and previous > 0 and eval_gbs > 0 and eval_gbs % (previous * dp) == 0:
+                args.eval_micro_batch_size = previous
+            else:
+                args.eval_micro_batch_size = 1
 
 
 def validate_args(args, defaults={}):
