@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .retention_node import NodeClient, atomic
 from .status_journal import StatusJournal
-from .stop_evidence import stop_requested
+from .stop_evidence import MANUAL_STOP, stop_requested
 
 
 class LiveNodes:
@@ -189,6 +189,7 @@ class LiveNodes:
                     comm_uid_hash=finding.comm_uid_hash,
                     comm_seq=finding.comm_seq,
                     last_heartbeat_unix_ns=analyzer.last_heartbeat_ns(rank),
+                    **(MANUAL_STOP if finding.details.get("planned_stop") else {}),
                 )
         if self.pending_incidents:
             self.flush_incidents()
@@ -215,6 +216,7 @@ class LiveNodes:
                         row.get("detected_at_unix_ns"),
                         source_rank=row["rank"],
                         last_heartbeat_unix_ns=row.get("last_heartbeat_unix_ns"),
+                        **(MANUAL_STOP if row.get("planned_stop") else {}),
                     )
         except FileNotFoundError:
             pass

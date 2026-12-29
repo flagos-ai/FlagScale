@@ -340,3 +340,56 @@ def test_rank_that_never_started_is_detected_from_expected_world_size():
     findings = analyzer.scan(now_s=4, now_unix_ns=4_000_000_000)
     assert [finding["rank"] for finding in findings] == [1]
     assert findings[0]["reason"] == "rank_process_heartbeat_never_observed"
+
+
+def test_stop_warning_and_real_timeout_are_tagged_only_for_this_run(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    from flagscale.runner.heartbeat import monitor
+    from flagscale.runner.tracing.stop_evidence import request_line
+
+    monkeypatch.setattr(monitor.signal, "signal", lambda *_: None)
+    for kind in ("manual", "stale", "natural", "fast"):
+        directory = tmp_path / ("dir with spaces " + kind)
+        directory.mkdir()
+        findings = directory / "findings.jsonl"
+        (directory / "done").write_text("0")
+        if kind != "natural":
+            for _ in range(2):
+                subprocess.run(
+                    ["bash", "-ec", request_line(directory, "old" if kind == "stale" else "run")],
+                    check=True,
+                )
+        args = monitor.build_parser().parse_args(
+            [
+                "--heartbeat-dir",
+                str(directory),
+                "--status-file",
+                str(directory / "status.json"),
+                "--run-id",
+                "run",
+                "--nice",
+                "0",
+                "--report-file",
+                str(findings),
+                "--completion-file",
+                str(directory / "done"),
+                "--expected-world-size",
+                "1",
+                "--initial-process-timeout",
+                "0" if kind in ("manual", "stale") else "120",
+            ]
+        )
+        assert monitor.run_monitor(args) == 0
+        rows = [json.loads(line) for line in findings.read_text().splitlines()]
+        manual = kind in ("manual", "fast")
+        assert sum(row.get("finding_type") == "manual_stop" for row in rows) == int(manual)
+        assert sum("timeout_type" in row for row in rows) == int(kind in ("manual", "stale"))
+        assert all(("stop_label" in row) == manual for row in rows)
+        if manual:
+            assert all(
+                row["stop_reason"] == "manual_stop" and row["stop_label"] == "人为停止"
+                for row in rows
+            )
+            assert "人为停止" in findings.read_text()

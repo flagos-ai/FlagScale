@@ -3,11 +3,20 @@
 """Record stop observations without interpreting them as device failures."""
 
 import json
+import shlex
 from pathlib import Path
+
+MANUAL_STOP = dict(planned_stop=True, stop_reason="manual_stop", stop_label="人为停止")
+
+
+def request_line(directory, run_id):
+    marker = shlex.quote(str(Path(directory) / "stop.requested"))
+    payload = shlex.quote(json.dumps({"run_id": run_id, "event": "stop_requested"}))
+    return f"printf '%s\\n' {payload} >> {marker}"
 
 
 def stop_requested(directory, run_id):
-    """Do not silence a new run on account of another launch's stop marker."""
+    """Match the stop request to the current run, including legacy per-run markers."""
     path = Path(directory) / "stop.requested"
     try:
         with path.open("rb") as marker:

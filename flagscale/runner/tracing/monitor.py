@@ -28,6 +28,7 @@ from typing import TextIO
 
 from .analyzer import Finding, TraceAnalyzer
 from .inspector import InspectorReader
+from .stop_evidence import MANUAL_STOP, stop_requested
 from flagscale.runner.heartbeat.health_reader import HardwareHealthReader
 
 logger = logging.getLogger("flagscale.tracing")
@@ -125,9 +126,12 @@ class JsonlTailer:
         return events
 
 
-def _append_findings(file_obj: TextIO, findings: list[Finding]) -> None:
+def _append_findings(file_obj: TextIO, findings: list[Finding], *, planned=False) -> None:
     for finding in findings:
-        payload = json.dumps(finding.to_dict(), sort_keys=True, separators=(",", ":"))
+        record = finding.to_dict()
+        if planned:
+            record.update(MANUAL_STOP)
+        payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         file_obj.write(payload + "\n")
         logger.warning("NCCL trace finding: %s", payload)
     if findings:
@@ -196,7 +200,6 @@ def run_monitor(args: argparse.Namespace) -> int:
         enabled=bool(args.inspector_dir) and live is None,
         correlation_window_s=args.inspector_correlation_window,
     )
-    from .stop_evidence import stop_requested
 
     stopping = False
     failed_completion_seen_monotonic_s: float | None = None
@@ -209,11 +212,11 @@ def run_monitor(args: argparse.Namespace) -> int:
         signal.signal(signum, request_stop)
 
     with report_file.open("a", encoding="utf-8") as output:
+        stop_reported = False
 
         def scan_and_record():
-            # Keep ingesting final events on a deliberate stop. Do not turn
-            # shutdown latency into a new hang or discard pre-stop findings.
-            if stopping or stop_requested(trace_dir, args.run_id):
+            nonlocal stop_reported
+            if stopping and not stop_requested(trace_dir, args.run_id):
                 return
             now = time.time_ns()
             findings = analyzer.scan(
@@ -223,13 +226,22 @@ def run_monitor(args: argparse.Namespace) -> int:
                 inspector=live or inspector_reader.poll(),
                 trace_source_issues=trace_tailer.source_issues(),
             )
-            if stopping or stop_requested(trace_dir, args.run_id):
+            planned = stop_requested(trace_dir, args.run_id)
+            if stopping and not planned:
                 return
+            if planned and not stop_reported:
+                # A fast stop need not cross any timeout threshold. Report the
+                # request once, without inventing a failed rank or collective.
+                findings.append(Finding("manual_stop", args.run_id, "", -1, now, dict(MANUAL_STOP)))
+                stop_reported = True
+            if planned:
+                for finding in findings:
+                    finding.details.update(MANUAL_STOP)
             if live:
                 if args.heartbeat_dir:
                     live.heartbeat_incidents(args.heartbeat_dir, analyzer)
                 live.freeze_findings(findings, analyzer)
-            _append_findings(output, findings)
+            _append_findings(output, findings, planned=planned)
 
         def poll_and_scan():
             observed = time.monotonic()
@@ -275,6 +287,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                 poll_and_scan()
                 break
             time.sleep(args.scan_interval)
+        if stopping and not stop_reported and stop_requested(trace_dir, args.run_id):
+            poll_and_scan()
         if live:
             result = live.finish(
                 analyzer, args.shutdown_timeout, scan_before_report=scan_and_record

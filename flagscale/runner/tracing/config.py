@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 from dataclasses import dataclass
@@ -334,10 +333,15 @@ class TraceLaunchConfig:
             return [self._mark_workers(node_rank, "seal")]
         if not self.enabled or node_rank != 0:
             return []
-        return stop_process_shell_lines(
-            self.monitor_pid_file,
-            f"flagscale.runner.tracing.monitor --trace-dir {self.trace_dir}",
-        )
+        from .stop_evidence import request_line
+
+        return [
+            request_line(self.trace_dir, self.run_id),
+            *stop_process_shell_lines(
+                self.monitor_pid_file,
+                f"flagscale.runner.tracing.monitor --trace-dir {self.trace_dir}",
+            ),
+        ]
 
     def publication_lines(self, node_rank: int) -> list[str]:
         if self.enabled and self.retention_window_bytes:
@@ -351,9 +355,9 @@ class TraceLaunchConfig:
 
     def planned_stop_lines(self):
         if self.enabled and self.retention_window_bytes:
-            marker = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
-            payload = shlex.quote(json.dumps({"run_id": self.run_id, "event": "stop_requested"}))
-            return [f"printf '%s\\n' {payload} >> {marker}"]
+            from .stop_evidence import request_line
+
+            return [request_line(self.trace_dir, self.run_id)]
         return []
 
     def _mark_workers(self, node_rank, kind):

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .health_reader import HardwareHealthIndex, HardwareHealthReader
+from flagscale.runner.tracing.stop_evidence import MANUAL_STOP, stop_requested
 
 logger = logging.getLogger("flagscale.heartbeat")
 
@@ -412,7 +413,7 @@ def _completion_exit_code(path: Path | None) -> int | None:
 
 def _append_findings(file_obj: TextIO, findings: list[dict[str, Any]]) -> None:
     for finding in findings:
-        payload = json.dumps(finding, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(finding, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         file_obj.write(payload + "\n")
         logger.warning("GPU heartbeat finding: %s", payload)
     if findings:
@@ -466,7 +467,6 @@ def run_monitor(args: argparse.Namespace) -> int:
     stop_file = Path(args.planned_stop_file) if getattr(args, "planned_stop_file", None) else None
     if exit_recorders and stop_file is not None:
         from .final_status import finalize, finish_success
-        from flagscale.runner.tracing.stop_evidence import stop_requested
 
     def request_stop(_signum, _frame) -> None:
         nonlocal stopping
@@ -476,15 +476,32 @@ def run_monitor(args: argparse.Namespace) -> int:
         signal.signal(signum, request_stop)
 
     with report_file.open("a", encoding="utf-8") as output:
+        stop_reported = False
+
+        def publish(findings):
+            nonlocal stop_reported
+            if stop_requested(stop_dir, args.run_id):
+                if not stop_reported:
+                    findings.append(
+                        dict(
+                            finding_type="manual_stop",
+                            run_id=args.run_id,
+                            detected_at_unix_ns=time.time_ns(),
+                        )
+                    )
+                    stop_reported = True
+                for finding in findings:
+                    finding.update(MANUAL_STOP)
+            _append_findings(output, findings)
+
+        stop_dir = stop_file.parent if stop_file is not None else heartbeat_dir
         while not stopping:
             now_s = time.monotonic()
             for event in tailer.poll():
                 analyzer.ingest(event, now_s)
             # A recorder seal is published only after its job-owned workers exit.
             planned_stop = bool(
-                exit_recorders
-                and stop_file is not None
-                and stop_requested(stop_file.parent, args.run_id)
+                exit_recorders and stop_file and stop_requested(stop_dir, args.run_id)
             )
             # In worker mode the finalizer owns receipts. Do not probe
             # individual paths on NFS until the launcher requests a stop.
@@ -540,8 +557,7 @@ def run_monitor(args: argparse.Namespace) -> int:
                 with (report_file.parent / "recoveries.jsonl").open("a") as journal:
                     for event in recovered:
                         journal.write(json.dumps(event, separators=(",", ":")) + "\n")
-            if not planned_stop:
-                _append_findings(output, findings)
+            publish(findings)
             snapshot = analyzer.snapshot(now_s, now_unix_ns, hardware_health)
             if exit_recorders:
                 snapshot["exit_recorders"] = exit_recorders
@@ -561,6 +577,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                         args.exit_timeout,
                         exit_recorders,
                     )
+                    if not stop_reported:
+                        publish([])
                     return 0 if ok else 2
                 break
             if exit_code is not None and failed_seen_s is None:
@@ -568,6 +586,8 @@ def run_monitor(args: argparse.Namespace) -> int:
             if failed_seen_s is not None and now_s - failed_seen_s >= args.failure_grace_period:
                 break
             time.sleep(args.scan_interval)
+        if not stop_reported:
+            publish([])
     return 0
 
 

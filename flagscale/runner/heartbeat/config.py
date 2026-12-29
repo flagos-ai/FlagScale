@@ -243,6 +243,9 @@ class HeartbeatLaunchConfig:
             return []
         lines: list[str] = []
         if node_rank == 0 and not defer_monitor:
+            from flagscale.runner.tracing.stop_evidence import request_line
+
+            lines.append(request_line(self.heartbeat_dir, self.run_id))
             lines.extend(
                 stop_process_shell_lines(
                     self.monitor_pid_file,
