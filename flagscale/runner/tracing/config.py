@@ -344,6 +344,7 @@ class TraceLaunchConfig:
             requested = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
             return [
                 f"if [ \\$rc -ne 0 ] && [ ! -e {requested} ]; then {self._mark_workers(node_rank, 'failed')}; fi",
+                f"if [ \\$rc -eq 0 ]; then {self._mark_workers(node_rank, 'success')}; fi",
                 self._mark_workers(node_rank, "seal"),
             ]
         return []
@@ -359,6 +360,9 @@ class TraceLaunchConfig:
         from .retention_node import socket_path
 
         local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(f".{kind}")
+        if kind == "success":
+            # Local evidence only. A remote host cannot certify a local worker exit.
+            return f"if [ -d {shlex.quote(str(local.parent))} ]; then touch {shlex.quote(str(local))}; fi"
         shared = Path(self.trace_dir) / "retention" / f"{kind}-{node_rank}"
         return f"if [ -d {shlex.quote(str(local.parent))} ]; then touch {shlex.quote(str(local))}; fi; touch {shlex.quote(str(shared))}"
 

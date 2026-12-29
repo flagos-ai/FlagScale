@@ -139,6 +139,7 @@ class NodeEvidence:
         self.timing_examples = ByteWindow(min(budget, 64 * 1024))
         self.sealed = False
         self.training_failed = False
+        self.local_exit_verified = False
         self.forgotten = {}
         self.counts = Counter()
         self.loss = Counter()
@@ -440,6 +441,7 @@ class NodeEvidence:
                 loss_ranks=self._loss_ranks(),
                 sealed=self.sealed,
                 training_failed=self.training_failed,
+                local_exit_verified=self.local_exit_verified,
                 unfinished_probes=sorted(self.unfinished_probes),
                 trace_drain=self.drain_receipt(),
                 probe_bytes=self.probe.size,

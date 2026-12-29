@@ -465,7 +465,7 @@ def run_monitor(args: argparse.Namespace) -> int:
     exit_recorders = getattr(args, "exit_recorders", 0)
     stop_file = Path(args.planned_stop_file) if getattr(args, "planned_stop_file", None) else None
     if exit_recorders and stop_file is not None:
-        from .final_status import finalize
+        from .final_status import finalize, finish_success
         from flagscale.runner.tracing.stop_evidence import stop_requested
 
     def request_stop(_signum, _frame) -> None:
@@ -553,6 +553,15 @@ def run_monitor(args: argparse.Namespace) -> int:
                 return 0 if finalize(status_file, args.run_id, args.exit_timeout) else 2
             exit_code = _completion_exit_code(completion_file)
             if exit_code == 0:
+                if exit_recorders and stop_file is not None:
+                    ok = finish_success(
+                        status_file,
+                        stop_file.parent,
+                        args.run_id,
+                        args.exit_timeout,
+                        exit_recorders,
+                    )
+                    return 0 if ok else 2
                 break
             if exit_code is not None and failed_seen_s is None:
                 failed_seen_s = now_s

@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -23,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .retention import NodeEvidence, incident_snapshot
+from .status_journal import StatusJournal
 from .stop_evidence import stop_requested
 
 
@@ -45,6 +47,22 @@ def atomic(path, value):
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
+
+
+def local_exit_confirmed(sources):
+    """Verify a single worker from the local recorder's PID namespace."""
+    if len(sources) != 1:
+        return False
+    _, pid, host = sources[0]
+    if type(pid) is not int or pid <= 0 or host != socket.gethostname():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
 
 
 class IncidentFiles:
@@ -334,6 +352,11 @@ def serve(args):
     ing = api = None
     finished = False
     try:
+        # Reserve both segments before publishing the endpoint. Only this
+        # recorder owns the run-scoped stream, including across rotations.
+        summary = shared / f"node-{args.node}.summary.json"
+        journal = StatusJournal(summary, args.run_id)
+        journal.reserve()
         key, cert = path.parent / "key.pem", path.parent / "cert.pem"
         subprocess.run(
             [
@@ -383,13 +406,22 @@ def serve(args):
         terminate = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: terminate.set())
-        summary = shared / f"node-{args.node}.summary.json"
         final = shared / f"node-{args.node}.final.json"
         sealed = False
         seal_time = None
         last_summary = 0
         previous_counts = {}
         minute_start = time.monotonic()
+
+        def publish_summary(*, finished=False):
+            status = evidence.status()
+            try:
+                journal.publish(status, final=finished)
+            except (OSError, ValueError) as exc:
+                print(f"Trace status publication failed: {exc}", file=sys.stderr)
+            if finished:
+                # Keep the final snapshot available to offline tools.
+                atomic(summary, status)
 
         def interval():
             nonlocal previous_counts, minute_start
@@ -410,8 +442,8 @@ def serve(args):
 
         while not terminate.is_set():
             now = time.monotonic()
-            if now - last_summary >= 5:
-                atomic(summary, evidence.status())
+            if not sealed and now - last_summary >= 5:
+                publish_summary()
                 last_summary = now
             if not sealed and now - minute_start >= 60:
                 interval()
@@ -446,12 +478,16 @@ def serve(args):
                             Path(args.heartbeat_dir) / f"node-{args.node}.heartbeat-exit.json",
                             dict(run_id=args.run_id, sources=evidence.status()["sources"]),
                         )
+                    if not stopped and not active and host_path.with_suffix(".success").exists():
+                        verified = local_exit_confirmed(evidence.status()["sources"])
+                        with evidence.lock:
+                            evidence.local_exit_verified = verified
                     snap = evidence.snapshot(False)
                     snap.update(run_id=args.run_id, node=args.node)
                     atomic(final, snap)
                     with evidence.lock:
                         evidence.sealed = True
-                    atomic(summary, evidence.status())
+                    publish_summary(finished=True)
                     interval()
                     sealed = True
                     seal_time = now
@@ -474,6 +510,7 @@ def serve(args):
         shutil.rmtree(path.parent)
         if path != host_path and not any(host_path.parent.glob("worker-*")):
             host_path.with_suffix(".seal").unlink(missing_ok=True)
+            host_path.with_suffix(".success").unlink(missing_ok=True)
             host_path.with_suffix(".failed").unlink(missing_ok=True)
             try:
                 host_path.parent.rmdir()

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .retention_node import NodeClient, atomic
+from .status_journal import StatusJournal
 from .stop_evidence import stop_requested
 
 
@@ -219,6 +220,10 @@ class LiveNodes:
             pass
 
     def _saved_status(self, node):
+        journal = StatusJournal(self.shared / f"node-{node}.summary.json", self.run_id)
+        last = journal.latest()
+        if last and last[1] and last[2].get("sealed") is True:
+            return last[2]
         saved = json.loads((self.shared / f"node-{node}.final.json").read_text())
         if not isinstance(saved, dict) or (saved.get("run_id"), saved.get("node")) != (
             self.run_id,
