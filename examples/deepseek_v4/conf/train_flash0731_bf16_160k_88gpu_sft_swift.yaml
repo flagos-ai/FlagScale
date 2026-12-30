@@ -1,0 +1,69 @@
+# python run.py --config-path examples/deepseek_v4/conf --config-name train_flash0731_bf16_160k_88gpu_sft_swift
+# For two full-pipeline debug steps, append these Hydra overrides to the command above.
+# '~train.model.step_batch_size_schedule' +train.model.global_batch_size=12 train.model.train_samples=24 experiment.disable_checkpoint_save=true '~train.system.checkpoint.save' '~train.system.checkpoint.save_interval'
+defaults:
+- _self_
+- train: flash0731_bf16_160k_88gpu_sft_swift
+experiment:
+  exp_name: DeepSeek-V4-Flash-0731-BF16-160K-88GPU-Muon-SFT-swift-high-6ep
+  exp_dir: ${experiment.repo_dir}/outputs/dsv4-160k-88gpu/exp/${now:%Y%m%d-%H%M%S}
+  task:
+    type: train
+    backend: megatron
+    entrypoint: flagscale/train/megatron/train_deepseek_v4.py
+  runner:
+    ssh_port: 2322
+    master_addr: 10.8.1.105
+    master_port: 29657
+    nproc_per_node: 8
+    hostfile: ${experiment.repo_dir}/outputs/dsv4-160k-88gpu/hostfile_11node
+    nnodes: 11
+    rdzv_backend: static
+    max_restarts: 0
+  shell_cmds: null
+  envs:
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+    NVIDIA_TF32_OVERRIDE: '1'
+    CUDA_DEVICE_MAX_CONNECTIONS: '1'
+    TORCH_NCCL_AVOID_RECORD_STREAMS: '1'
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    NCCL_BUFFSIZE: "1048576"
+    NCCL_MAX_NCHANNELS: "8"
+    NCCL_NVLS_ENABLE: '0'
+    NCCL_GRAPH_REGISTER: '0'
+    PYTHONWARNINGS: ignore
+    NCCL_DEBUG: WARN
+    NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+    NUM_OF_STAGES_DISPATCH_API: '10'
+    NUM_OF_IN_FLIGHT_S2G_DISPATCH_API: '8'
+    NCCL_IB_HCA: mlx5_100,mlx5_101,mlx5_102,mlx5_103,mlx5_104,mlx5_105,mlx5_106,mlx5_107
+    NCCL_SOCKET_IFNAME: bond0
+    NCCL_IB_DISABLE: 0
+    NCCL_IB_GID_INDEX: '-1'
+    MAX_JOBS: '2'
+    OUTPUT_PATH: ${experiment.exp_dir}
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    HYDRA_FULL_ERROR: '1'
+    # Packed CSA specializes on layer type, pack boundaries and grad mode.
+    TORCHDYNAMO_CACHE_SIZE_LIMIT: '256'
+    DSV4_COMPILE_HAGG_BWD: '1'
+    DSV4_NUMA_BIND: '0'
+    TRITON_CACHE_AUTOTUNING: '1'
+    TRITON_CACHE_DIR: /tmp/dsv4-160k-88gpu-triton
+    NVTE_CPU_OFFLOAD_V1: '1'
+    REASONING_EFFORT: high
+    THINK_IN_PROMPT: '1'
+    TORCHINDUCTOR_CACHE_DIR: /public-nvme/flagscale/lizhiyu/dsv4-160k-88gpu-inductor-24e58f61e
+    OMP_NUM_THREADS: '2'
+    WANDB_MODE: disabled
+  cmds:
+    before_start: ulimit -n 1048576 && export PATH=/public/lizhiyu/envs/dsv4-train-back/bin:$PATH && export LD_LIBRARY_PATH=/public/lizhiyu/nccl/build/lib:$LD_LIBRARY_PATH
+  repo_dir: /public/lizhiyu/FlagScale
+  disable_checkpoint_io: false
+  disable_checkpoint_save: false
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra

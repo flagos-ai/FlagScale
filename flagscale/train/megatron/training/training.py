@@ -45,7 +45,7 @@ import math
 import os
 import sys
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -2566,6 +2566,22 @@ def dummy_train_step(data_iterator):
             )
 
 
+@contextmanager
+def _offload_muon_state(optimizer):
+    """Keep parameters and gradients on GPU. Restore state before optimizer.step()."""
+    moved = []
+    try:
+        for _, state in optimizer.state.items():
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor) and value.is_cuda and value.ndim:
+                    state[key] = value.cpu()
+                    moved.append((state, key, value.device))
+        yield
+    finally:
+        for state, key, device in moved:
+            state[key] = state[key].to(device)
+
+
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
     """Single training step."""
     args = get_args()
@@ -2645,7 +2661,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, args.save)
         ########## FlagScale Begin ##########
-        with OptionalSectionContext(
+        state_context = nullcontext()
+        if getattr(args, "muon_offload_between_steps", False):
+            if args.optimizer != "muon":
+                raise ValueError("--muon-offload-between-steps requires --optimizer muon")
+            state_context = _offload_muon_state(optimizer)
+        with state_context, OptionalSectionContext(
             fs_straggler,
             "forward_backward",
             enabled=should_profile_straggler,

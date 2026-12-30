@@ -19,6 +19,7 @@ if rank != 0:
     warnings.filterwarnings("ignore", category=UserWarning)
     warnings.filterwarnings("ignore", category=FutureWarning)
 
+from contextlib import nullcontext
 from functools import partial
 from typing import Any
 
@@ -447,15 +448,24 @@ def forward_step(
             ######### FlagScale Modify #########
             return schedule_plan, partial(loss_func, loss_mask, loss_scale=loss_scale, model=model)
         else:
-            output_tensor = model(
-                tokens,
-                position_ids,
-                attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-                packed_seq_params=packed_seq_params,
-                **padding_kwargs,
-            )
+            activation_context = nullcontext()
+            if getattr(args, "dsv4_offload_checkpoint_inputs", False):
+                if args.recompute_granularity != "full":
+                    raise ValueError("DSV4 checkpoint input offload requires full recomputation")
+                # Only checkpoint inputs accumulate across in-flight microbatches.
+                # The loss stage has no pipeline warmup and needs no offload.
+                if not mpu.is_pipeline_last_stage():
+                    activation_context = torch.autograd.graph.save_on_cpu(pin_memory=True)
+            with activation_context:
+                output_tensor = model(
+                    tokens,
+                    position_ids,
+                    attention_mask,
+                    labels=labels,
+                    loss_mask=loss_mask,
+                    packed_seq_params=packed_seq_params,
+                    **padding_kwargs,
+                )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
     ######### FlagScale Modify #########

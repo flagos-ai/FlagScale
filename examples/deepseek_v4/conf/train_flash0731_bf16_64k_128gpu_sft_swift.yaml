@@ -1,0 +1,100 @@
+# ms-swift data-backend variant of train_flash0731_bf16_64k_128gpu_sft.yaml.
+# Same model/parallel/precision settings; only the data backend differs.
+# Launch:
+#   python run.py --config-path examples/deepseek_v4/conf --config-name train_flash0731_bf16_64k_128gpu_sft_swift
+# 128-GPU SFT run described in .codex/deepseek_v41_flash_sft_8h_plan.md.
+# Derived from examples/deepseek_v4/conf/train_flash0731_bf16_64k_128gpu.yaml
+# (whose untouched copy is at /workspace/backup_sft8h/), keeping model, parallel
+# and precision settings identical. Changes are listed in
+# outputs/dsv4-flash-sft-8h/MODIFICATIONS.md -- nothing here touches model
+# semantics, precision, routing, attention, recompute or the optimizer math.
+defaults:
+  - _self_
+  - train: flash0731_bf16_64k_128gpu_sft_swift
+
+experiment:
+  exp_name: DeepSeek-V4-Flash-0731-BF16-64K-128GPU-SFT-swift
+  # Timestamped output directory containing per-epoch checkpoints and all logs.
+  exp_dir: /public/lizhiyu/FlagScale/outputs/dsv4-flash-sft-swift-128/exp/${now:%Y%m%d-%H%M%S}
+  save: ${experiment.exp_dir}/checkpoints
+  task:
+    type: train
+    backend: megatron
+    entrypoint: flagscale/train/megatron/train_deepseek_v4.py
+  runner:
+    # Verified against the cluster: sshd listens on 2322. The inherited
+    # 10710 fails with "Permission denied (publickey)".
+    ssh_port: 2322
+    master_addr: 10.8.1.106
+    master_port: 11649
+    nproc_per_node: 8
+    # MODIFICATION: the original 16-host free_hostfile does not exist on this
+    # machine. Point this at a real 16 x slots=8 hostfile before launching;
+    # PP8 x CP8 needs 64 GPUs per DP replica, so this config cannot run on
+    # fewer than 8 nodes. For a runnable single-node check use
+    # train_flash0731_sft_1node.yaml instead.
+    hostfile: /public/lizhiyu/FlagScale/outputs/dsv4-flash-sft/hostfile_16node
+    nnodes: 16
+    rdzv_backend: static
+    max_restarts: 0
+  shell_cmds: null
+  envs:
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+    NVIDIA_TF32_OVERRIDE: '1'
+    CUDA_DEVICE_MAX_CONNECTIONS: '1'
+    TORCH_NCCL_AVOID_RECORD_STREAMS: '1'
+    NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    NCCL_NVLS_ENABLE: '0'
+    NCCL_GRAPH_REGISTER: '0'
+    PYTHONWARNINGS: ignore
+    NCCL_DEBUG: WARN
+    NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+    NUM_OF_STAGES_DISPATCH_API: '10'
+    NUM_OF_IN_FLIGHT_S2G_DISPATCH_API: '8'
+    NCCL_IB_HCA: mlx5_100,mlx5_101,mlx5_102,mlx5_103,mlx5_104,mlx5_105,mlx5_106,mlx5_107
+    NCCL_SOCKET_IFNAME: bond0
+    NCCL_IB_DISABLE: 0
+    # RoCE v2. The GID table on these nodes is:
+    #   0,2 = IB/RoCE v1 (link-local; NOT routable across subnets)
+    #   1,3 = RoCE v2    (IPv4-mapped; routable)
+    # The cluster spans 10.8.1.x and 10.8.2.x, so a v1 index (or -1,
+    # which auto-picks and can land on v1) makes every inter-node
+    # collective hang silently. The long-running production job on this
+    # cluster uses 3.
+    NCCL_IB_GID_INDEX: '-1'
+    MAX_JOBS: '2'
+    OUTPUT_PATH: ${experiment.exp_dir}
+    CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    HYDRA_FULL_ERROR: '1'
+    # Plan section 3: keep ONLY these three DSV4_* switches.
+    # DSV4_FIXED_P2P_SHAPE is deliberately NOT set. It pins every pipeline
+    # P2P tensor to seq_length/cp, which is wrong for packed SFT: the
+    # collator pads each pack to a multiple of (TP x CP x FP8-block), so
+    # the per-stage token count varies between microbatches and the probe
+    # aborts with 'Fixed PP send contract violated'. variable_seq_lengths
+    # (auto-enabled for dsv4_hybrid + sft) negotiates the real shape.
+    DSV4_COMPILE_HAGG_BWD: '1'
+    DSV4_NUMA_BIND: '0'
+    TRITON_CACHE_AUTOTUNING: '1'
+    TRITON_CACHE_DIR: /tmp/turing-triton-bf16-cp8-pp8-ep8-seq65536-swift-v1
+    NVTE_CPU_OFFLOAD_V1: "1"
+    REASONING_EFFORT: "max"
+    THINK_IN_PROMPT: '1'
+  cmds:
+    # MODIFICATION: dsv4-train-back is the env carrying the matching
+    # Megatron-LM-FL (0.18.2+fd7538ada, pr212 -> DSv4 CSA THD/packing) plus
+    # the SFT data deps.
+    before_start: >-
+      ulimit -n 1048576 &&
+      export PATH=/public/lizhiyu/envs/dsv4-train-back/bin:$PATH &&
+      export LD_LIBRARY_PATH=/public/lizhiyu/nccl/build/lib:$LD_LIBRARY_PATH
+  repo_dir: /public/lizhiyu/FlagScale
+  # MODIFICATION: must be false; true strips the whole checkpoint block and
+  # disables both loading and saving.
+  disable_checkpoint_io: false
+action: run
+hydra:
+  run:
+    dir: ${experiment.exp_dir}/hydra
