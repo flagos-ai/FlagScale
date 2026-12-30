@@ -173,9 +173,16 @@ install_megatron_lm() {
     fi
     local pip_cmd
     pip_cmd=$(get_pip_cmd)
-    run_cmd -d "$DEBUG" bash -c "cd '$FLAGSCALE_DEPS/Megatron-LM-FL' && \
-        TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
-        $pip_cmd install --root-user-action=ignore --no-build-isolation . -v" || return 1
+    local -a python_compat_args=()
+    if [ "${FLAGSCALE_ALLOW_PYTHON311:-false}" = true ] && \
+        python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 11))'; then
+        log_warn "Experimental Python 3.11 install: ignoring Megatron-LM-FL's Requires-Python metadata"
+        python_compat_args+=(--ignore-requires-python)
+    fi
+    run_cmd -d "$DEBUG" env TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+        bash -c 'cd "$1" || exit 1; shift; exec "$@"' bash \
+        "$FLAGSCALE_DEPS/Megatron-LM-FL" "$pip_cmd" install \
+        --root-user-action=ignore --no-build-isolation "${python_compat_args[@]}" . -v || return 1
     log_success "Megatron-LM-FL ready"
 }
 

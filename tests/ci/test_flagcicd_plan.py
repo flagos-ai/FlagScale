@@ -263,7 +263,7 @@ def test_new_test_excluded_on_every_platform_requires_execution_adapter(policy_r
         path = policy_repo / f"tests/test_utils/config/platforms/{name}.yaml"
         config = yaml.safe_load(path.read_text())
         for device in config["device_types"]:
-            config[device]["tests"]["unit"].setdefault("exclude", []).append(
+            config[device]["tests"]["unit"].setdefault("ignore_test", []).append(
                 str(file.relative_to(policy_repo))
             )
         path.write_text(yaml.safe_dump(config))

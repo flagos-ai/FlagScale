@@ -61,6 +61,33 @@ def nightly_plan():
     return planner.build_plan(ROOT, profile="nightly", changed=None, labels=[])
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_legacy_unit_config_respects_explicit_empty_ignore_test(policy_repo, override):
+    config_path = policy_repo / "tests/test_utils/config/platforms/ascend.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    unit = config["unit-910c"]["tests"]["unit"]
+    ignored_file = "tests/unit_tests/test_spiky_loss_detector.py"
+    del unit["ignore_test"]
+    unit["exclude"] = [ignored_file, EXCLUDED]
+    if override:
+        unit["ignore_test"] = []
+    config_path.write_text(yaml.safe_dump(config))
+
+    plan = planner.build_plan(policy_repo, profile="nightly", changed=None, labels=[])
+    spec = planner.unit_spec(plan, "ascend", "unit-910c")
+    assert (ignored_file in spec["expected_files"]) == override
+    assert spec["deselect"] == ([] if override else [EXCLUDED])
+
+    runners = ROOT / "tests/test_utils/runners"
+    parser = policy_repo / "tests/test_utils/runners/parse_config.py"
+    parser.parent.mkdir(exist_ok=True)
+    parser.write_bytes((runners / "parse_config.py").read_bytes())
+    parsed = subprocess.check_output(
+        [sys.executable, str(parser), "--platform", "ascend", "--type", "unit"], text=True
+    )
+    assert json.loads(parsed)["ignore_test"] == ([] if override else [ignored_file, EXCLUDED])
+
+
 @pytest.mark.parametrize("platform", ["iluvatar", "cuda", "hygon", "metax", "ppu"])
 def test_kerv_dynamic_prefix_exclusion_is_scoped_to_iluvatar(tmp_path, nightly_plan, platform):
     test_file = "tests/unit_tests/models/kerv/test_ops.py"
@@ -106,7 +133,8 @@ def test_real_platform_plan_allows_configured_single_test_file_deselection(
     config = yaml.safe_load(
         (ROOT / f"tests/test_utils/config/platforms/{platform}.yaml").read_text()
     )
-    assert spec["deselect"] == [p for p in config[device]["tests"]["unit"]["exclude"] if "::" in p]
+    ignored = config[device]["tests"]["unit"]["ignore_test"]
+    assert spec["deselect"] == [p for p in ignored if "::" in p]
     assert EXCLUDED in spec["deselect"]
     assert TEST_FILE in spec["expected_files"]
     # Use real platform targets/topology, replacing hardware tests with trivial bodies.

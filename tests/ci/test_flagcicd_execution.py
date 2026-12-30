@@ -219,7 +219,11 @@ default_dist_backend() { echo gloo; }; default_torch_device_type() { echo cpu; }
     )
     (runner_dir / "parse_config.py").write_text("""
 import json
-print(json.dumps({"include": "*", "exclude": ["tests/unit_tests/ignored.py"], "nproc_per_node": 2}))
+print(json.dumps({
+    "include": "*",
+    "ignore_test": ["tests/unit_tests/ignored.py", "tests/unit_tests/test_sample.py::test_skip"],
+    "nproc_per_node": 2,
+}))
 """)
     target = root / "tests/unit_tests/test_sample.py"
     target.parent.mkdir(parents=True)
@@ -304,6 +308,7 @@ print(json.dumps({"include": "*", "exclude": ["tests/unit_tests/ignored.py"], "n
     argv = json.loads((tmp_path / "trace.json").read_text())
     assert argv[0] == "--nproc_per_node=2"
     assert "--ignore=tests/unit_tests/ignored.py" in argv
+    assert "--deselect=tests/unit_tests/test_sample.py::test_skip" in argv
     assert ("flagcicd_pytest" in argv) == planned
     assert (
         "tests/unit_tests/test_sample.py" if selection_mode == "affected" else "tests/unit_tests/"

@@ -28,7 +28,7 @@ s60:
     unit:
       nproc_per_node: 2
       include: "*"
-      exclude:
+      ignore_test:
         - tests/unit_tests/test_parallel_context.py
         - tests/unit_tests/test_spiky_loss_detector.py
         # The Enflame training image does not provide the optional VLA stack.

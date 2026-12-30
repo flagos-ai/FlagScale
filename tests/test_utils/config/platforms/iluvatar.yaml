@@ -12,7 +12,7 @@ iluvatar:
     unit:
       nproc_per_node: 2
       include: "*"
-      exclude:
+      ignore_test:
         # VLA tests require a separate multimodal dependency stack that is not
         # part of the Iluvatar Qwen3 training image.
         - tests/unit_tests/models/vla

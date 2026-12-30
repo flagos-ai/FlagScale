@@ -28,14 +28,19 @@ ACTIVE_TASKS = ("train", "hetero_train", "benchmark")
 SCHEMA = "flagcicd.plan/v2"
 
 
+def ignored_tests(config: dict) -> list[str]:
+    # Older branches may still supply the legacy platform key.
+    return config.get("ignore_test", config.get("exclude", []))
+
+
 def unit_files(
     root: Path, catalog: list[dict], config: dict, groups=None, *, automated=True
 ) -> list[str]:
     include = config.get("include", "*")
     include = [include] if isinstance(include, str) else include
-    exclude = config.get("exclude", [])
-    if not isinstance(include, list) or not include or not isinstance(exclude, list):
-        raise ValueError("Invalid platform unit include/exclude")
+    ignore_test = ignored_tests(config)
+    if not isinstance(include, list) or not include or not isinstance(ignore_test, list):
+        raise ValueError("Invalid platform unit include/ignore_test")
     result = []
     for entry in catalog:
         path = entry["path"]
@@ -49,7 +54,8 @@ def unit_files(
         ):
             continue
         if any(
-            "::" not in p and (path == p or path.startswith(p.rstrip("/") + "/")) for p in exclude
+            "::" not in p and (path == p or path.startswith(p.rstrip("/") + "/"))
+            for p in ignore_test
         ):
             continue
         if not safe_path(path) or not (root / path).is_file():
@@ -309,7 +315,7 @@ def build_plan(
             },
             "unit_ranks": ranks,
             "unit_deselect": {
-                d: [p for p in config[d]["tests"]["unit"].get("exclude", []) if "::" in p]
+                d: [p for p in ignored_tests(config[d]["tests"]["unit"]) if "::" in p]
                 for d in devices
             },
             "unit_command_targets": {

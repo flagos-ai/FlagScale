@@ -72,6 +72,7 @@ setup_script: .github/scripts/set_env_kunlunxin.sh
 test_matrix:
   unit:
     nproc_per_node: 2
+    timeout_minutes: 60
 
 # =============================================================================
 # Dependencies Configuration (Megatron-LM-FL & TE-FL)
