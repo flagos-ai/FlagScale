@@ -57,7 +57,9 @@ def _build_key_size_numel_dictionaries(keys, data):
             offset += max_dim
 
     # Move to GPU and broadcast.
-    sizes_cuda = torch.tensor(sizes, dtype=torch.long, device='cuda')
+    sizes_cuda = torch.tensor(
+        sizes, dtype=torch.long, device=cur_platform.device_name()
+    )
     torch.distributed.broadcast(
         sizes_cuda, get_tensor_model_parallel_src_rank(), group=get_tensor_model_parallel_group()
     )
@@ -105,7 +107,10 @@ def broadcast_data(keys, data, datatype):
         # Check that all keys have the same data type.
         _check_data_types(keys, data, datatype)
         # Flatten the data associated with the keys
-        flatten_data = torch.cat([data[key].contiguous().view(-1) for key in keys], dim=0).cuda()
+        flatten_data = torch.cat(
+            [data[key].to(cur_platform.current_device()).contiguous().view(-1) for key in keys],
+            dim=0,
+        )
     else:
         flatten_data = torch.empty(total_numel, device=cur_platform.current_device(), dtype=datatype)
 

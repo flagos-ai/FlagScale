@@ -30,6 +30,8 @@ system:
   disable_bias_linear: true
   reset_position_ids: true
   reset_attention_mask: true
+  # Native SBHD CSA applies causal masking internally and rejects explicit masks.
+  no_create_attention_mask_in_dataloader: true
   qk_layernorm: true
   sequence_parallel: true
   use_distributed_optimizer: true
@@ -41,7 +43,8 @@ system:
   check_for_large_grads: true
   calculate_per_token_loss: true
   deterministic_mode: true
-  no_dsa_kernel_fusion: true
+  # A100 (SM80) needs the PyTorch fallback. Fused cuDNN DSA requires SM90+.
+  dsa_kernel_backend: "none"
   precision:
     bf16: true
     attention_softmax_in_fp32: true
