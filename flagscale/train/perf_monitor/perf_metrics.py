@@ -74,7 +74,31 @@ class ModelFLOPSCalculator:
             return "moe"
         return "gpt"
 
+    def _get_data_parallel_size(self):
+        dp_size = getattr(self.args, "data_parallel_size", None)
+        if dp_size:
+            return max(1, int(dp_size))
+        # Fall back to deriving DP from the world size and model-parallel sizes.
+        world_size = max(1, getattr(self.args, "world_size", 1) or 1)
+        model_parallel_size = 1
+        for name in (
+            "tensor_model_parallel_size",
+            "pipeline_model_parallel_size",
+            "context_parallel_size",
+        ):
+            model_parallel_size *= max(1, getattr(self.args, name, 1) or 1)
+        return max(1, world_size // model_parallel_size)
+
     def _get_batch_size(self):
+        """Return the global batch size of one training step (all DP replicas).
+
+        ``get_num_microbatches()`` counts micro-batches per data-parallel
+        replica, so the samples processed by the whole job in one step are
+        ``dp * micro_batch_size * num_microbatches``, the same value Megatron
+        uses for ``consumed_train_samples``.  FLOPS and throughput computed
+        from this batch are for the whole job, which is what
+        ``tflops_total`` and the per-GPU split by ``world_size`` expect.
+        """
         num_micro_batches = getattr(self.args, "num_micro_batches", 1)
         if get_num_microbatches is not None:
             try:
@@ -82,7 +106,7 @@ class ModelFLOPSCalculator:
             except AttributeError:
                 pass
         micro_batch_size = getattr(self.args, "micro_batch_size", 1)
-        return max(1, micro_batch_size * num_micro_batches)
+        return max(1, self._get_data_parallel_size() * micro_batch_size * num_micro_batches)
 
     def calculate_total_flops(self, batch_size=None):
         if batch_size is None:

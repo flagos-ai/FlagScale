@@ -77,3 +77,59 @@ def test_perf_monitor_smoke_writes_summary(tmp_path):
 
     summary = json.loads(summary_files[0].read_text())
     assert summary["session_info"]["total_iterations"] == 4
+
+
+def _perf_args(tmp_path, **overrides):
+    args = dict(
+        perf_log_dir=str(tmp_path),
+        perf_log_format="json",
+        perf_model_type="gpt",
+        world_size=1,
+        data_parallel_size=1,
+        seq_length=2048,
+        hidden_size=1024,
+        num_layers=8,
+        num_attention_heads=16,
+        ffn_hidden_size=4096,
+        padded_vocab_size=32000,
+        micro_batch_size=1,
+        num_micro_batches=4,
+        swiglu=False,
+    )
+    args.update(overrides)
+    return SimpleNamespace(**args)
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        dict(world_size=8, data_parallel_size=8),
+        # data_parallel_size not set: derived from world_size and model-parallel sizes
+        dict(world_size=16, tensor_model_parallel_size=2, data_parallel_size=None),
+    ],
+)
+def test_perf_monitor_counts_all_data_parallel_replicas(tmp_path, parallel):
+    from flagscale.train.perf_monitor.perf_metrics import PerformanceMonitor
+
+    def metrics(**overrides):
+        monitor = PerformanceMonitor(
+            _perf_args(tmp_path, **overrides), enable_memory_tracking=False
+        )
+        monitor.step_times = [2.0]
+        return monitor.calculate_metrics()
+
+    single = metrics()
+    model_parallel = parallel.get("tensor_model_parallel_size", 1)
+    reference = metrics(world_size=model_parallel, tensor_model_parallel_size=model_parallel)
+    scaled = metrics(**parallel)
+    dp = parallel["world_size"] // model_parallel
+
+    # Each DP replica runs the same micro-batches, so a step of the whole job
+    # processes dp times the samples and dp times the FLOPS of one replica.
+    assert scaled.model_flops == pytest.approx(dp * reference.model_flops)
+    assert scaled.samples_per_second == pytest.approx(dp * reference.samples_per_second)
+    assert scaled.tokens_per_second == pytest.approx(dp * reference.tokens_per_second)
+    assert scaled.tflops_total == pytest.approx(dp * reference.tflops_total)
+    # Per-GPU throughput does not change when only data parallelism is added.
+    assert scaled.tflops_per_gpu == pytest.approx(reference.tflops_per_gpu)
+    assert reference.tflops_per_gpu == pytest.approx(single.tflops_per_gpu / model_parallel)
