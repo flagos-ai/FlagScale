@@ -81,6 +81,7 @@ experiment:
     TRITON_CACHE_DIR: /tmp/turing-triton-bf16-cp8-pp8-ep8-seq65536-swift-v1
     NVTE_CPU_OFFLOAD_V1: "1"
     REASONING_EFFORT: "max"
+    THINK_IN_PROMPT: '1'
   cmds:
     # MODIFICATION: dsv4-train-back is the env carrying the matching
     # Megatron-LM-FL (0.18.2+fd7538ada, pr212 -> DSv4 CSA THD/packing) plus

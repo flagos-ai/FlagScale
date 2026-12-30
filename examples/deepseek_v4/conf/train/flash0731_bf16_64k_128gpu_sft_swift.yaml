@@ -1,22 +1,10 @@
-# Flash-0731 BF16, 64K sequences, 128-GPU SFT -- ms-swift data backend variant.
-#
-# Identical to flash0731_bf16_64k_128gpu_sft.yaml except for the data section:
-# supervision comes from the vendored ms-swift pipeline
-# (flagscale/train/megatron/data) rather than from the chat template
-# generation spans. The two paths are pinned to each other by
-# tests/unit_tests/train/megatron/test_swift_sft_align.py and agree exactly on
-# this dataset (350/350 rows, token ids and supervised-token set), so this
-# variant exists for cross-checking, not because the results differ.
-#
-# It needs no prepared tokenizer directory -- the swift template reads the
-# upstream HF model dir directly.
-
 system:
   attention_backend: flash
   disable_bias_linear: true
   qk_layernorm: true
   dsa_kernel_backend: cudnn
   dsa_indexer_use_sparse_loss: true
+  freeze_dsv4_indexer: true
   moe_router_fusion: true
   moe_permute_fusion: true
   use_fused_mhc: true
@@ -56,7 +44,7 @@ system:
     # Converted mcore BF16 checkpoint (530G, torch_dist, iter_0000000).
     # conversion_report.json confirms it matches this config: num_layers 43,
     # mtp_num_layers 0, moe_n_hash_layers 3, padded_vocab_size 129280.
-    load: /public/lijun/models/DeepSeek-V4-Flash-0731-mcore-bf16
+    load: /public-nvme/flagscale/lizhiyu/ckpt/DeepSeek-V4-Flash-0731-mcore-bf16-20261216
     save: ${experiment.exp_dir}/checkpoints
     ckpt_format: torch_dist
     auto_detect_ckpt_format: true
@@ -129,7 +117,7 @@ model:
   mscale_all_dim: 0.0
   o_groups: 8
   o_lora_rank: 1024
-  original_max_position_embeddings: 1048576
+  original_max_position_embeddings: 65536
   experimental_attention_variant: dsv4_hybrid
   csa_window_size: 128
   csa_compress_ratios: '[0,0,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4,128,4]'
@@ -137,17 +125,18 @@ model:
   dsa_indexer_n_heads: 64
   dsa_indexer_head_dim: 128
   dsa_indexer_topk: 512
-  dsa_indexer_loss_coeff: 0.01
+  dsa_indexer_loss_coeff: 0.0
   num_experts: 256
   moe_ffn_hidden_size: 2048
   moe_shared_expert_intermediate_size: 2048
-  moe_router_load_balancing_type: seq_aux_loss
+  moe_router_load_balancing_type: none
   moe_router_topk: 6
-  moe_aux_loss_coeff: 0.001
+  moe_aux_loss_coeff: 0.0
   moe_router_topk_scaling_factor: 1.5
   moe_router_score_function: sqrtsoftplus
   moe_router_enable_expert_bias: true
-  moe_router_bias_update_rate: 0.001
+  # Keep the pretrained routing bias fixed during SFT.
+  moe_router_bias_update_rate: 0.0
   activation_func_clamp_value: 10.0
   enable_hyper_connections: true
   num_residual_streams: 4
@@ -203,8 +192,9 @@ data:
   sft_template: deepseek_v4_flash
   sft_dataset:
     # - /public/lizhiyu/data/sci-agent/hle-64k/train.jsonl
-    - /public/lizhiyu/data/sci-agent/fronter-cs-128k/data/frontier_cs/train.jsonl
-    - /public/lizhiyu/data/sci-agent/frontier_cs/v11/train.jsonl
+    # - /public/lizhiyu/data/sci-agent/fronter-cs-128k/data/frontier_cs/train.jsonl
+    # - /public/lizhiyu/data/sci-agent/frontier_cs/v11/train.jsonl
+    - /public/lizhiyu/data/sci-agent/160k/critical_compaction_clean_v3_split160k.source.jsonl
   # Keep tokenization and packing limits aligned with seq_length=131072.
   sft_max_length: 163840
   sft_packing_length: 163840

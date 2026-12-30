@@ -663,6 +663,23 @@ def _add_training_args(parser):
     group = parser.add_argument_group(title="flagscale training")
 
     group.add_argument(
+        "--dsv4-offload-checkpoint-inputs",
+        action="store_true",
+        help="Keep large recompute inputs on CPU between pipeline forward and backward.",
+    )
+    group.add_argument(
+        "--muon-offload-between-steps",
+        action="store_true",
+        help="Park Muon and fallback optimizer states on CPU during forward/backward.",
+    )
+
+    group.add_argument(
+        "--freeze-dsv4-indexer",
+        action="store_true",
+        help="Freeze DeepSeek-V4 CSA indexers while retaining sparse top-k selection.",
+    )
+
+    group.add_argument(
         "--recompute-granularity-per-stage-micro-batch",
         nargs="*",
         type=str,

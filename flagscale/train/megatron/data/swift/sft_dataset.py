@@ -176,6 +176,8 @@ def _cache_manifest(config: SwiftSFTConfig, dataset_paths: List[str], *, is_trai
         # it is not covered by the other fields and a flip would otherwise reuse
         # the previous cache.
         "think_in_prompt": os.environ.get("THINK_IN_PROMPT", ""),
+        # DeepSeek-V4 selects the system prompt prefix from this environment variable.
+        "reasoning_effort": os.environ.get("REASONING_EFFORT", ""),
         "context_parallel_size": config.context_parallel_size,
         "split_dataset_ratio": config.split_dataset_ratio if is_train else 0.0,
         "data_seed": config.data_seed,

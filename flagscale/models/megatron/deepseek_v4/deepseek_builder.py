@@ -193,6 +193,14 @@ def get_deepseek_decoder_block_spec(
     return block_spec
 
 
+def freeze_dsv4_indexers(model):
+    """Exclude indexers from optimizer updates, including decoupled weight decay."""
+    for layer in model.decoder.layers:
+        indexer = layer.self_attention.core_attention.indexer
+        if indexer is not None:
+            indexer.requires_grad_(False)
+
+
 def deepseek_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
     """Drop-in replacement builder compatible with model_provider(...)."""
     print_rank_0('building DeepSeek model (engram and mhc file) ...')
@@ -250,5 +258,9 @@ def deepseek_builder(args, pre_process, post_process, vp_stage=None, config=None
         vp_stage=vp_stage,
         pg_collection=pg_collection,
     )
+    if getattr(args, "freeze_dsv4_indexer", False):
+        if config.dsa_indexer_loss_coeff:
+            raise ValueError("--freeze-dsv4-indexer requires zero indexer loss coefficient")
+        freeze_dsv4_indexers(model)
     print(f"Model = {model}")
     return model
