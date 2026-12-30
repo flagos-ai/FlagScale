@@ -458,6 +458,7 @@ def run_monitor(args: argparse.Namespace) -> int:
         args.hardware_health_stale_after,
         expected_node_count=args.expected_node_count,
         monitor_started_unix_ns=monitor_started_unix_ns,
+        wait_for_ready=True,
     )
     stopping = False
     failed_seen_s: float | None = None

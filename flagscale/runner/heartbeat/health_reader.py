@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -193,6 +194,8 @@ class HardwareHealthReader:
         stale_after_s: float,
         expected_node_count: int = 0,
         monitor_started_unix_ns: int = 0,
+        *,
+        wait_for_ready: bool = False,
     ) -> None:
         self.heartbeat_dir = heartbeat_dir
         self.run_id = run_id
@@ -200,11 +203,45 @@ class HardwareHealthReader:
         self.stale_after_s = stale_after_s
         self.expected_node_count = expected_node_count
         self.monitor_started_unix_ns = monitor_started_unix_ns
+        self._waiting = set(range(expected_node_count)) if enabled and wait_for_ready else set()
         self._reported: set[tuple[str, str, tuple[str, ...]]] = set()
         self._reported_missing_nodes: set[int] = set()
         self._last_valid: dict[int, dict[str, Any]] = {}
         self._reported_read_failures: set[int] = set()
         self._read_episodes: dict[int, dict[str, Any]] = {}
+
+    def _check_readiness(self, now_unix_ns: int) -> None:
+        if not self._waiting:
+            return
+        # A lost marker or an older collector must never suppress a missing-node
+        # finding. Try the actual snapshot on the same scan that expires grace.
+        if self._startup_expired(now_unix_ns):
+            self._waiting.clear()
+            return
+        # Never probe an absent name (including a marker) during startup. Some
+        # shared filesystems cache a negative lookup even after a remote rename.
+        try:
+            listed = set(os.listdir(self.heartbeat_dir))
+        except OSError:
+            return
+        for node in self._waiting.copy():
+            name = f"gpu_health_node_{node}.ready"
+            if name not in listed:
+                continue
+            try:
+                marker = json.loads((self.heartbeat_dir / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                isinstance(marker, dict)
+                and marker.get("run_id") == self.run_id
+                and type(marker.get("node_rank")) is int
+                and marker["node_rank"] == node
+            ):
+                self._waiting.remove(node)
+
+    def _startup_expired(self, now_unix_ns: int) -> bool:
+        return (now_unix_ns - self.monitor_started_unix_ns) / 1_000_000_000 > self.stale_after_s
 
     def poll(self, now_unix_ns: int) -> tuple[HardwareHealthIndex, list[dict[str, Any]]]:
         if not self.enabled:
@@ -222,8 +259,9 @@ class HardwareHealthReader:
                     nodes.add(int(path.stem.removeprefix("gpu_health_node_")))
                 except ValueError:
                     continue
+        self._check_readiness(now_unix_ns)
         errors: list[dict[str, Any]] = []
-        for node in sorted(nodes):
+        for node in sorted(nodes - self._waiting):
             path = self.heartbeat_dir / f"gpu_health_node_{node}.json"
             stage = "read"
             try:
@@ -346,11 +384,7 @@ class HardwareHealthReader:
     ) -> tuple[int, ...]:
         if self.expected_node_count <= 0:
             return ()
-        monitor_age_s = max(
-            0.0,
-            (now_unix_ns - self.monitor_started_unix_ns) / 1_000_000_000,
-        )
-        if monitor_age_s <= self.stale_after_s:
+        if not self._startup_expired(now_unix_ns):
             return ()
         observed_node_ranks: set[int] = set()
         for snapshot in snapshots:
