@@ -28,7 +28,7 @@ from typing import TextIO
 
 from .analyzer import Finding, TraceAnalyzer
 from .inspector import InspectorReader
-from .stop_evidence import MANUAL_STOP, stop_requested
+from .stop_evidence import TRAINING_INTERRUPTED, stop_requested
 from flagscale.runner.heartbeat.health_reader import HardwareHealthReader
 
 logger = logging.getLogger("flagscale.tracing")
@@ -126,11 +126,9 @@ class JsonlTailer:
         return events
 
 
-def _append_findings(file_obj: TextIO, findings: list[Finding], *, planned=False) -> None:
+def _append_findings(file_obj: TextIO, findings: list[Finding]) -> None:
     for finding in findings:
         record = finding.to_dict()
-        if planned:
-            record.update(MANUAL_STOP)
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         file_obj.write(payload + "\n")
         logger.warning("NCCL trace finding: %s", payload)
@@ -229,19 +227,16 @@ def run_monitor(args: argparse.Namespace) -> int:
             planned = stop_requested(trace_dir, args.run_id)
             if stopping and not planned:
                 return
-            if planned and not stop_reported:
-                # A fast stop need not cross any timeout threshold. Report the
-                # request once, without inventing a failed rank or collective.
-                findings.append(Finding("manual_stop", args.run_id, "", -1, now, dict(MANUAL_STOP)))
+            interrupted = planned or failed_completion_seen_monotonic_s is not None
+            if interrupted and not stop_reported:
+                # A fast interruption may have no timed-out collective or failed rank.
+                findings.append(Finding(TRAINING_INTERRUPTED, args.run_id, "", -1, now, {}))
                 stop_reported = True
-            if planned:
-                for finding in findings:
-                    finding.details.update(MANUAL_STOP)
             if live:
                 if args.heartbeat_dir:
                     live.heartbeat_incidents(args.heartbeat_dir, analyzer)
                 live.freeze_findings(findings, analyzer)
-            _append_findings(output, findings, planned=planned)
+            _append_findings(output, findings)
 
         def poll_and_scan():
             observed = time.monotonic()

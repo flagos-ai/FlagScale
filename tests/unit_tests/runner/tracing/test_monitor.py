@@ -104,13 +104,18 @@ def test_final_scan_respects_stop_identity_and_keeps_real_failures(tmp_path, mon
         )
         assert monitor.run_monitor(args) == 0
         rows = [json.loads(s) for s in report.read_text().splitlines()]
-        expected = ["collective_all_ranks_stuck"]
-        if marker == "job":
-            expected.append("manual_stop")
-            assert all(row["stop_label"] == "人为停止" and row["planned_stop"] for row in rows)
-        else:
-            assert all("stop_label" not in row for row in rows)
-        assert [row["hang_type"] for row in rows] == expected
+        # A nonzero exit and a stop request may race. Report one interruption
+        # in either order, preserving the independent collective diagnosis.
+        assert [row["hang_type"] for row in rows] == [
+            "collective_all_ranks_stuck",
+            "training_interrupted",
+        ]
+        _assert_no_stop_attribution(report)
+
+
+def _assert_no_stop_attribution(report):
+    for field in ("manual_stop", "人为停止", "stop_reason", "stop_label", "planned_stop"):
+        assert field not in report.read_text()
 
 
 def test_sealed_collectors_do_not_cancel_failure_grace(tmp_path, monkeypatch):
@@ -197,16 +202,16 @@ def test_sealed_collectors_do_not_cancel_failure_grace(tmp_path, monkeypatch):
         )
         assert monitor.run_monitor(args) == 0
         found = [json.loads(s)["hang_type"] for s in report.read_text().splitlines()]
+        assert found.count("training_interrupted") == 1
         if reason == "planned":
-            assert found.count("manual_stop") == 1
-            assert set(found) <= {"manual_stop", "collective_missing_exit"}
-            assert all(json.loads(s)["planned_stop"] for s in report.read_text().splitlines())
+            assert set(found) <= {"training_interrupted", "collective_missing_exit"}
         else:
-            assert found == ["collective_missing_exit"]
-        assert set(triggers) == set(found) - {"manual_stop"}
+            assert found.count("collective_missing_exit") == 1
+        assert set(triggers) == set(found) - {"training_interrupted"}
+        _assert_no_stop_attribution(report)
 
 
-def test_fast_manual_stop_warns_once_without_inventing_a_hang(tmp_path, monkeypatch):
+def test_fast_stop_warns_once_without_inventing_a_hang(tmp_path, monkeypatch):
     from flagscale.runner.tracing import monitor
     from flagscale.runner.tracing.stop_evidence import record_stop
 
@@ -234,6 +239,33 @@ def test_fast_manual_stop_warns_once_without_inventing_a_hang(tmp_path, monkeypa
     assert monitor.run_monitor(args) == 0
     before, stop = [json.loads(line) for line in report.read_text().splitlines()]
     assert before == first
-    assert stop["hang_type"] == "manual_stop" and stop["stop_label"] == "人为停止"
+    assert stop["hang_type"] == "training_interrupted"
     assert stop["comm_seq"] == -1 and "rank" not in stop["details"]
-    assert "人为停止" in report.read_text()
+    _assert_no_stop_attribution(report)
+
+
+def test_success_with_stale_stop_does_not_warn(tmp_path, monkeypatch):
+    from flagscale.runner.tracing import monitor
+    from flagscale.runner.tracing.stop_evidence import record_stop
+
+    monkeypatch.setattr(monitor.signal, "signal", lambda *_: None)
+    record_stop(tmp_path, "previous", 0, "stop_requested")
+    (tmp_path / "done").write_text("0")
+    report = tmp_path / "findings.jsonl"
+    args = monitor.build_parser().parse_args(
+        [
+            "--trace-dir",
+            str(tmp_path),
+            "--run-id",
+            "job",
+            "--report-file",
+            str(report),
+            "--completion-file",
+            str(tmp_path / "done"),
+            "--nice",
+            "0",
+        ]
+    )
+    args.drain_timeout = 0
+    assert monitor.run_monitor(args) == 0
+    assert not report.read_text()

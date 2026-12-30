@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .health_reader import HardwareHealthIndex, HardwareHealthReader
-from flagscale.runner.tracing.stop_evidence import MANUAL_STOP, stop_requested
+from flagscale.runner.tracing.stop_evidence import TRAINING_INTERRUPTED, stop_requested
 
 logger = logging.getLogger("flagscale.heartbeat")
 
@@ -480,18 +480,17 @@ def run_monitor(args: argparse.Namespace) -> int:
 
         def publish(findings):
             nonlocal stop_reported
-            if stop_requested(stop_dir, args.run_id):
-                if not stop_reported:
-                    findings.append(
-                        dict(
-                            finding_type="manual_stop",
-                            run_id=args.run_id,
-                            detected_at_unix_ns=time.time_ns(),
-                        )
+            if not stop_reported and (
+                failed_seen_s is not None or stop_requested(stop_dir, args.run_id)
+            ):
+                findings.append(
+                    dict(
+                        finding_type=TRAINING_INTERRUPTED,
+                        run_id=args.run_id,
+                        detected_at_unix_ns=time.time_ns(),
                     )
-                    stop_reported = True
-                for finding in findings:
-                    finding.update(MANUAL_STOP)
+                )
+                stop_reported = True
             _append_findings(output, findings)
 
         stop_dir = stop_file.parent if stop_file is not None else heartbeat_dir

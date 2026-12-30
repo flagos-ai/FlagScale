@@ -6,7 +6,9 @@ import json
 import shlex
 from pathlib import Path
 
-MANUAL_STOP = dict(planned_stop=True, stop_reason="manual_stop", stop_label="人为停止")
+# A shutdown request can also originate from cleanup after a failed worker.
+# Never infer who initiated the interruption or relabel other diagnostics.
+TRAINING_INTERRUPTED = "training_interrupted"
 
 
 def request_line(directory, run_id):

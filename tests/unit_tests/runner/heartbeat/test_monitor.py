@@ -342,7 +342,7 @@ def test_rank_that_never_started_is_detected_from_expected_world_size():
     assert findings[0]["reason"] == "rank_process_heartbeat_never_observed"
 
 
-def test_stop_warning_and_real_timeout_are_tagged_only_for_this_run(tmp_path, monkeypatch):
+def test_interruptions_keep_real_timeout_without_attributing_a_cause(tmp_path, monkeypatch):
     import json
     import subprocess
 
@@ -350,12 +350,12 @@ def test_stop_warning_and_real_timeout_are_tagged_only_for_this_run(tmp_path, mo
     from flagscale.runner.tracing.stop_evidence import request_line
 
     monkeypatch.setattr(monitor.signal, "signal", lambda *_: None)
-    for kind in ("manual", "stale", "natural", "fast"):
+    for kind in ("requested", "stale", "natural", "fast", "failed", "cleanup"):
         directory = tmp_path / ("dir with spaces " + kind)
         directory.mkdir()
         findings = directory / "findings.jsonl"
-        (directory / "done").write_text("0")
-        if kind != "natural":
+        (directory / "done").write_text("1" if kind in ("failed", "cleanup") else "0")
+        if kind not in ("natural", "failed"):
             for _ in range(2):
                 subprocess.run(
                     ["bash", "-ec", request_line(directory, "old" if kind == "stale" else "run")],
@@ -378,18 +378,17 @@ def test_stop_warning_and_real_timeout_are_tagged_only_for_this_run(tmp_path, mo
                 "--expected-world-size",
                 "1",
                 "--initial-process-timeout",
-                "0" if kind in ("manual", "stale") else "120",
+                "0" if kind in ("requested", "stale", "failed", "cleanup") else "120",
+                "--failure-grace-period",
+                "0",
             ]
         )
         assert monitor.run_monitor(args) == 0
         rows = [json.loads(line) for line in findings.read_text().splitlines()]
-        manual = kind in ("manual", "fast")
-        assert sum(row.get("finding_type") == "manual_stop" for row in rows) == int(manual)
-        assert sum("timeout_type" in row for row in rows) == int(kind in ("manual", "stale"))
-        assert all(("stop_label" in row) == manual for row in rows)
-        if manual:
-            assert all(
-                row["stop_reason"] == "manual_stop" and row["stop_label"] == "人为停止"
-                for row in rows
-            )
-            assert "人为停止" in findings.read_text()
+        interrupted = kind in ("requested", "fast", "failed", "cleanup")
+        assert sum(row["finding_type"] == "training_interrupted" for row in rows) == int(
+            interrupted
+        )
+        assert sum("timeout_type" in row for row in rows) == int(kind not in ("natural", "fast"))
+        for field in ("manual_stop", "人为停止", "stop_reason", "stop_label", "planned_stop"):
+            assert field not in findings.read_text()
