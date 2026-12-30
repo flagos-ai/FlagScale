@@ -93,6 +93,34 @@ def test_fused_logsoftmax_topk_matches_pytorch():
     torch.testing.assert_close(values, expected_values, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("width", [16384, 16385, 32064])
+def test_fused_logsoftmax_topk_fp32_all_neg_inf_chunk(width):
+    # Exercises the FP32 Triton path when one or more 1024-element chunks are
+    # fully masked to -inf (including non-power-of-two chunk counts).
+    logits = torch.zeros((4, width), device="cuda", dtype=torch.float32)
+    logits[:2, :8] = torch.arange(1, 9, device="cuda", dtype=torch.float32)
+    logits[:2, 1024:2048] = -float("inf")
+    logits[0, 1024] = 0.0  # row 0 control: chunk 1 still has one finite entry
+    # row 2: fewer than k=8 finite logits across the entire row
+    logits[2, :] = -float("inf")
+    logits[2, :3] = torch.tensor([5.0, 3.0, 1.0], device="cuda", dtype=torch.float32)
+    # row 3: entire row masked to -inf (matches PyTorch NaN log_softmax)
+    logits[3, :] = -float("inf")
+
+    values, indices = fused_logsoftmax_topk(logits, 8)
+    expected_values, expected_indices = torch.topk(
+        torch.nn.functional.log_softmax(logits, dim=-1), 8, dim=-1
+    )
+
+    assert torch.equal(indices[:2], expected_indices[:2])
+    torch.testing.assert_close(values[:2], expected_values[:2], rtol=1e-5, atol=1e-5)
+    assert torch.equal(indices[2, :3], expected_indices[2, :3])
+    torch.testing.assert_close(values[2, :3], expected_values[2, :3], rtol=1e-5, atol=1e-5)
+    assert torch.isneginf(values[2, 3:]).all()
+    assert torch.isnan(values[3]).all()
+    assert torch.isnan(expected_values[3]).all()
+
+
 def test_tree_attention_mask_matches_reference():
     tree_length = 48
     past_length = 19

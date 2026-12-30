@@ -64,7 +64,9 @@ def _chunk_logsumexp_topk(
     ).to(tl.float32)
 
     chunk_max = tl.max(values, axis=0)
-    chunk_sum = tl.sum(tl.exp(values - chunk_max), axis=0)
+    is_neg_inf = chunk_max == -float("inf")
+    safe_max = tl.where(is_neg_inf, 0.0, chunk_max)
+    chunk_sum = tl.where(is_neg_inf, 0.0, tl.sum(tl.exp(values - safe_max), axis=0))
     partial_offset = row * chunks + chunk
     tl.store(partial_max + partial_offset, chunk_max)
     tl.store(partial_sum + partial_offset, chunk_sum)
@@ -105,7 +107,13 @@ def _merge_logsumexp_topk(
         other=0.0,
     )
     global_max = tl.max(max_values, axis=0)
-    global_sum = tl.sum(sums * tl.exp(max_values - global_max), axis=0)
+    safe_global_max = tl.where(global_max == -float("inf"), 0.0, global_max)
+    chunk_scale = tl.where(
+        max_values == -float("inf"),
+        0.0,
+        tl.exp(max_values - safe_global_max),
+    )
+    global_sum = tl.sum(sums * chunk_scale, axis=0)
     log_normalizer = global_max + tl.log(global_sum)
 
     lanes = tl.arange(0, CANDIDATES)
