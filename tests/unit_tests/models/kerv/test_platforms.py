@@ -1,75 +1,71 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Exercise device selection without installing any vendor extension."""
+"""Check KERV++ operator dispatch through FlagScale without vendor devices."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
-from flagscale.models.kerv.platforms import base, resolve_device
+from flagscale.models.kerv.ops.kervpp import ascend, load_worker_ops, metax, moore
+from flagscale.platforms import PlatformBase, platform_manager
 
 
 @pytest.fixture
-def devices(monkeypatch):
-    runtime = Mock()
-    runtime.device_count.return_value = 2
-    runtime.is_available.return_value = True
-    torch = SimpleNamespace(
-        version=SimpleNamespace(maca="test"), cuda=runtime, device=lambda kind, i: (kind, i)
-    )
-
-    def register(extension):
-        setattr(torch, {"torch_npu": "npu", "torch_musa": "musa"}[extension], runtime)
-
-    imports = Mock(side_effect=register)
-    monkeypatch.setattr(base, "importlib", SimpleNamespace(import_module=imports))
-    monkeypatch.setattr(base, "torch", torch)
-    return runtime, imports
+def platforms(monkeypatch):
+    devices = {}
+    for kind in ("npu", "cuda", "musa"):
+        platform = Mock(spec=PlatformBase)
+        platform.name.return_value = kind
+        platform.device_count.return_value = 2
+        platform.device.return_value = SimpleNamespace(type=kind)
+        devices[kind] = platform
+    monkeypatch.setattr(platform_manager, "_current_platform", None)
+    monkeypatch.setattr(platform_manager, "PLATFORMS", devices)
+    monkeypatch.setattr(torch.version, "maca", "mock", raising=False)
+    return devices
 
 
-@pytest.mark.parametrize(
-    "platform,kind,extension",
-    [("ascend", "npu", "torch_npu"), ("metax", "cuda", None), ("moore", "musa", "torch_musa")],
-)
-def test_selects_only_requested_extension(devices, platform, kind, extension):
-    runtime, imports = devices
-    assert resolve_device(platform, 1) == (kind, 1)
-    if extension:
-        imports.assert_called_once_with(extension)
-    else:
-        imports.assert_not_called()
-    runtime.set_device.assert_called_once_with(1)
+@pytest.mark.parametrize("kind,ops", [("npu", ascend), ("cuda", metax), ("musa", moore)])
+def test_worker_uses_flagscale_device(platforms, monkeypatch, kind, ops):
+    monkeypatch.setenv("FS_PLATFORM", kind)
+    device, backend = load_worker_ops(1)
+    assert backend is ops
+    assert device is platforms[kind].device.return_value
+    platforms[kind].device.assert_called_once_with(1)
+    platforms[kind].set_device.assert_called_once_with(1)
+    for other in platforms.values():
+        other.is_available.assert_not_called()
+        if other is not platforms[kind]:
+            other.set_device.assert_not_called()
 
 
-def test_metax_requires_maca(devices):
-    runtime, _ = devices
-    del base.torch.version.maca
+def test_worker_uses_existing_platform_instance(platforms, monkeypatch):
+    monkeypatch.delenv("FS_PLATFORM", raising=False)
+    platform_manager.set_platform(platforms["musa"])
+    _, ops = load_worker_ops(0)
+    assert ops is moore
+
+
+def test_cuda_without_maca_never_installs_metax_ops(platforms, monkeypatch):
+    monkeypatch.setenv("FS_PLATFORM", "cuda")
+    monkeypatch.delattr(torch.version, "maca")
     with pytest.raises(RuntimeError, match="MACA"):
-        resolve_device("metax")
-    runtime.set_device.assert_not_called()
-
-
-def test_missing_extension_and_invisible_device(devices):
-    runtime, imports = devices
-    imports.side_effect = ImportError("vendor SDK unavailable")
-    with pytest.raises(RuntimeError, match="torch_musa"):
-        resolve_device("moore")
-    runtime.is_available.return_value = False
-    with pytest.raises(RuntimeError, match="No visible"):
-        resolve_device("metax")
-    runtime.set_device.assert_not_called()
+        load_worker_ops(0)
+    platforms["cuda"].set_device.assert_not_called()
 
 
 @pytest.mark.parametrize("index", [-1, 2, False, 0.5])
-def test_device_bounds(devices, index):
+def test_device_bounds(platforms, monkeypatch, index):
+    monkeypatch.setenv("FS_PLATFORM", "npu")
     with pytest.raises(ValueError, match="device_index"):
-        resolve_device("ascend", index)
-    devices[0].set_device.assert_not_called()
+        load_worker_ops(index)
+    platforms["npu"].set_device.assert_not_called()
 
 
-def test_unknown_backend_rejected_before_loading(devices):
-    with pytest.raises(ValueError, match="Unknown KERV platform"):
-        resolve_device("cuda")
-    devices[1].assert_not_called()
+def test_unavailable_platform_error_comes_from_flagscale(platforms, monkeypatch):
+    monkeypatch.setenv("FS_PLATFORM", "unknown")
+    with pytest.raises(ValueError, match="FS_PLATFORM"):
+        load_worker_ops(0)

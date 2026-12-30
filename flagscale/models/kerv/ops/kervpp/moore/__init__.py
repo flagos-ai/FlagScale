@@ -11,6 +11,8 @@ import torch
 
 from ..bindings import bind_operator, verifier
 
+NAME = "moore"
+
 
 class _DraftTorch:
     """Use stable ranking for the final flattened tree, leaving beam top-k alone."""
@@ -99,7 +101,7 @@ def configure_openvla(model, *, quantize=False, vision_graph=False):
     """Configure verifier MLP packing and fixed-input visual feature replay."""
     # Older MUSA drivers expose the graph API but reject graph capture.
     stats = {
-        "platform": "moore",
+        "platform": NAME,
         "vision_graph": vision_graph,
         "vision_captures": 0,
         "vision_replays": 0,

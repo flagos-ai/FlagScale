@@ -293,8 +293,6 @@ def test_cli_bool_and_mode_boundaries():
     from examples.kerv.run_univla import parse_args
 
     argv = [
-        "--platform",
-        "ascend",
         "--source_root",
         "UniVLA",
         "--checkpoint",

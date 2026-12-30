@@ -10,10 +10,10 @@ import pytest
 import torch
 from torch import nn
 
-from flagscale.models.kerv.platforms import ascend, metax, moore
-from flagscale.models.kerv.platforms.bindings import install_rotary
-from flagscale.models.kerv.platforms.metax.metax_weight_quantization import apply_metax_w8a16
-from flagscale.models.kerv.platforms.moore.weight_only_int8 import Int8WeightOnlyLinear
+from flagscale.models.kerv.ops.kervpp import ascend, load_worker_ops, metax, moore
+from flagscale.models.kerv.ops.kervpp.bindings import install_rotary
+from flagscale.models.kerv.ops.kervpp.metax.metax_weight_quantization import apply_metax_w8a16
+from flagscale.models.kerv.ops.kervpp.moore.weight_only_int8 import Int8WeightOnlyLinear
 
 
 def _openvla(layers=1, dim=32):
@@ -92,7 +92,9 @@ def test_ascend_tree_mask_keeps_prefix_and_masks_siblings_and_future_tokens():
 
 
 @pytest.mark.parametrize("platform", [ascend, metax, moore])
-def test_pre_transfer_quantization_respects_model_boundaries(platform):
+def test_pre_transfer_quantization_respects_model_boundaries(platform, monkeypatch):
+    if platform is metax:
+        monkeypatch.setattr(torch.version, "maca", "mock", raising=False)
     model = _openvla(layers=32 if platform is metax else 1, dim=256 if platform is ascend else 32)
     layers = model.language_model.model.layers
     first = 7 if platform is metax else 0
@@ -120,7 +122,20 @@ def test_pre_transfer_quantization_respects_model_boundaries(platform):
     torch.testing.assert_close(recovered, original.float(), atol=0.002, rtol=0.0)
 
 
-def test_metax_quantization_rejects_incompatible_late_projection_before_mutation():
+def test_metax_checks_maca_before_packing_either_model(monkeypatch):
+    monkeypatch.delattr(torch.version, "maca", raising=False)
+    model = _openvla(layers=32)
+    language = model.language_model
+    with pytest.raises(RuntimeError, match="MACA"):
+        metax.configure_openvla(model, quantize=True)
+    with pytest.raises(RuntimeError, match="MACA"):
+        apply_metax_w8a16(language)
+    assert isinstance(language.model.layers[7].mlp.gate_proj, nn.Linear)
+    assert not hasattr(language, "_metax_packed_storage")
+
+
+def test_metax_quantization_rejects_incompatible_late_projection_before_mutation(monkeypatch):
+    monkeypatch.setattr(torch.version, "maca", "mock", raising=False)
     model = _openvla(layers=32).language_model
     model.model.layers[24].mlp.down_proj = nn.Linear(32, 32)
     with pytest.raises(ValueError, match="model.layers.24.mlp.down_proj"):
@@ -185,7 +200,7 @@ def test_moore_resident_mask_reuse_and_overlapping_kv_commit(start):
 
 
 def test_metax_folded_attention_matches_explicit_head_repetition():
-    from flagscale.models.kerv.platforms.metax.metax_folded_gqa import folded_attention
+    from flagscale.models.kerv.ops.kervpp.metax.metax_folded_gqa import folded_attention
 
     query = torch.randn(1, 8, 1, 16)
     key = torch.randn(1, 2, 13, 16)
@@ -198,7 +213,7 @@ def test_metax_folded_attention_matches_explicit_head_repetition():
 
 
 def test_moore_vision_graph_is_opt_in_and_falls_back_for_cpu():
-    from flagscale.models.kerv.platforms.moore.vision_graph import VisionReplay
+    from flagscale.models.kerv.ops.kervpp.moore.vision_graph import VisionReplay
 
     model = _openvla()
     model.vision_backbone = nn.Identity().eval()
@@ -218,7 +233,7 @@ def test_moore_vision_capture_requires_eager_parity(mismatch):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
-    from flagscale.models.kerv.platforms.moore.vision_graph import VisionReplay
+    from flagscale.models.kerv.ops.kervpp.moore.vision_graph import VisionReplay
 
     stats = {"vision_captures": 0}
     stage = VisionReplay(nn.Identity().eval(), stats)
@@ -237,16 +252,13 @@ def test_moore_vision_capture_requires_eager_parity(mismatch):
 
 
 def test_requested_backend_numerics():
-    """Set KERV_TEST_PLATFORM on a vendor worker to exercise its actual device kernels."""
+    """Opt in to device numerics on the accelerator selected by FlagScale."""
     import os
 
-    from flagscale.models.kerv.platforms import resolve_device
-
-    name = os.environ.get("KERV_TEST_PLATFORM")
-    if not name:
-        pytest.skip("KERV_TEST_PLATFORM is unset")
-    device = resolve_device(name)
-    backend = {"ascend": ascend, "metax": metax, "moore": moore}[name]
+    if os.environ.get("KERV_TEST_DEVICE") != "1":
+        pytest.skip("Set KERV_TEST_DEVICE=1 to run device numerics")
+    device, backend = load_worker_ops(0)
+    name = backend.NAME
     width = 256
     first = 7 if name == "metax" else 0
     model = _openvla(layers=32 if name == "metax" else 1, dim=width)
@@ -270,7 +282,7 @@ def test_requested_backend_numerics():
             for mode in ("grouped", "fused"):
                 projection.execution = mode
                 torch.testing.assert_close(projection(x), reference, rtol=0.02, atol=0.015)
-            from flagscale.models.kerv.platforms.metax.pointwise import rms_native
+            from flagscale.models.kerv.ops.kervpp.metax.pointwise import rms_native
 
             hidden = torch.randn(1, 4, 4096, dtype=torch.bfloat16, device=device)
             scale = torch.randn(4096, dtype=torch.bfloat16, device=device)

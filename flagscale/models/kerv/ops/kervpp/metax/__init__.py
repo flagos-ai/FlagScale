@@ -10,6 +10,14 @@ import torch
 
 from ..bindings import install_rotary, verifier
 
+NAME = "metax"
+
+
+def require_maca():
+    """Reject incompatible CUDA builds before installing or packing MetaX operators."""
+    if not getattr(torch.version, "maca", None):
+        raise RuntimeError("KERV++ MetaX operators require a MACA build of PyTorch")
+
 
 def _rotary(q, k, cos, sin):
     from .pointwise import rope
@@ -19,9 +27,10 @@ def _rotary(q, k, cos, sin):
 
 def configure_openvla(model, *, quantize=False):
     """Preserve vendor RMS reduction order and BF16 product boundaries."""
+    require_maca()
     language_model = verifier(model)
     stats = {
-        "platform": "metax",
+        "platform": NAME,
         "rotary_layers": 0,
         "rotary_calls": 0,
         "rms_layers": 0,
@@ -31,8 +40,6 @@ def configure_openvla(model, *, quantize=False):
         from .weight_only import apply_cpu_weight_only
 
         stats["quantization"] = apply_cpu_weight_only(language_model)
-    if not getattr(torch.version, "maca", None):
-        return stats
     install_rotary(language_model, "cuda", _rotary, stats)
     for module in language_model.modules():
         if type(module).__name__ != "LlamaRMSNorm":

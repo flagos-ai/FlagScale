@@ -158,15 +158,17 @@ def test_full_decode_then_one_round_only_after_execution():
     assert policy.decode(inputs, threshold=0) == initial
 
 
-def test_musa_graph_requires_explicit_moore_platform():
+def test_openvla_respects_flagscale_selection_before_loading(monkeypatch):
     from flagscale.models.kerv.openvla.adapter import load_policy
+    from flagscale.platforms import platform_manager
 
-    with pytest.raises(ValueError, match="musa_vision_graph"):
+    monkeypatch.setattr(platform_manager, "_current_platform", None)
+    monkeypatch.setenv("FS_PLATFORM", "unavailable")
+    with pytest.raises(ValueError, match="FS_PLATFORM"):
         load_policy(
             "base",
             "draft",
             "libero_goal",
-            platform="ascend",
             device_index=0,
             suffix_steps=3,
             quantize=False,

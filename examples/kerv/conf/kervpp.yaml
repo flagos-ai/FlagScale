@@ -4,10 +4,9 @@
 defaults:
   - _self_
   - inference: ${oc.env:KERV_MODEL}
-  - kerv_platform: ${oc.env:KERV_PLATFORM}
 
 experiment:
-  exp_name: kervpp_${oc.env:KERV_MODEL}_${kerv_platform.name}
+  exp_name: kervpp_${oc.env:KERV_MODEL}_${oc.env:FS_PLATFORM,auto}
   exp_dir: ${oc.env:KERV_OUTPUT_ROOT,outputs}/${experiment.exp_name}
   task:
     type: inference
@@ -17,6 +16,7 @@ experiment:
     hostfile: null
     nproc_per_node: 1
   envs:
+    FS_PLATFORM: ${oc.env:FS_PLATFORM,""}
     LIBERO_CONFIG_PATH: ${oc.env:LIBERO_CONFIG_PATH,./.libero}
     PYOPENGL_PLATFORM: ${oc.env:PYOPENGL_PLATFORM,osmesa}
     MUJOCO_GL: ${oc.env:MUJOCO_GL,osmesa}

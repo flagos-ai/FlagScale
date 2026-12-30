@@ -37,7 +37,6 @@ def _boolean(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", required=True, choices=["ascend", "metax", "moore"])
     parser.add_argument("--device_index", type=int, default=0)
     for key in ("source_root", "checkpoint", "vision_tokenizer", "draft_checkpoint", "output_dir"):
         parser.add_argument(f"--{key}", type=Path, required=True)
@@ -255,7 +254,7 @@ def _run(args):
         "success_rate": successes / len(results),
         "episode_results": results,
         "mode": args.mode,
-        "platform": args.platform,
+        "platform": policy.platform_name,
         "device": str(device),
         "weight_quantization": policy.weight_quantization,
         "metax_swiglu": policy.swiglu_fusion,

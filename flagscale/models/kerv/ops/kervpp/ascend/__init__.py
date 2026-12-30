@@ -11,6 +11,8 @@ import torch
 
 from ..bindings import bind_operator, install_rotary, verifier
 
+NAME = "ascend"
+
 
 def tree_parent_indices(sorted_indices, parent_ids, *, right=False):
     """Vectorized lower bound on AI Core for KERV's short candidate lists."""
@@ -63,7 +65,7 @@ def _rotary(q, k, cos, sin):
 def configure_openvla(model, *, quantize=False):
     """Bind NPU-specific kernels before device transfer."""
     language_model = verifier(model)
-    stats = {"platform": "ascend", "rotary_layers": 0, "rotary_calls": 0, "mask_calls": 0}
+    stats = {"platform": NAME, "rotary_layers": 0, "rotary_calls": 0, "mask_calls": 0}
     if quantize:
         from .quantization import apply_cpu_mlp_int8
 

@@ -74,7 +74,6 @@ class NativePolicyConfig:
     vision_tokenizer: Path
     fast_tokenizer: Path | None = None
     normalizer: Path | None = None
-    platform: str = "ascend"
     device_index: int = 0
     attn_implementation: str = "sdpa"
     max_new_tokens: int = 80
@@ -106,12 +105,6 @@ class NativePolicyConfig:
                 raise FileNotFoundError(path)
         if self.max_new_tokens < 2:
             raise ValueError("max_new_tokens must allow action tokens and EOA")
-        if self.platform != "metax" and (
-            self.metax_w8a16 or self.metax_folded_gqa or self.metax_fused_swiglu
-        ):
-            raise ValueError("MetaX options require platform=metax")
-        if self.metax_folded_gqa and self.attn_implementation != "sdpa":
-            raise ValueError("Folded GQA requires SDPA")
 
 
 @contextlib.contextmanager
@@ -134,10 +127,14 @@ class NativePolicy:
         import torch
         from transformers import AutoImageProcessor, AutoModel, AutoProcessor
 
-        from ..platforms import resolve_device
+        from ..ops.kervpp import load_worker_ops
         from .draft import bind_target_identity
 
-        self.device = resolve_device(config.platform, config.device_index)
+        self.device, ops = load_worker_ops(config.device_index)
+        self.platform_name = ops.NAME
+        use_metax = ops.NAME == "metax"
+        if use_metax and config.metax_folded_gqa and config.attn_implementation != "sdpa":
+            raise ValueError("Folded GQA requires SDPA")
         with _source_path(config.source_root):
             from emu3.mllm import Emu3MoE, Emu3Processor, Emu3Tokenizer
 
@@ -151,23 +148,23 @@ class NativePolicy:
         if getattr(self.model.config, "action_experts", False):
             raise ValueError("The UniVLA image policy requires discrete FAST actions")
         self.weight_quantization = None
-        if config.metax_w8a16:
-            from ..platforms.metax.metax_weight_quantization import apply_metax_w8a16
+        if use_metax and config.metax_w8a16:
+            from ..ops.kervpp.metax.metax_weight_quantization import apply_metax_w8a16
 
             self.weight_quantization = apply_metax_w8a16(
                 self.model, execution=config.metax_w8a16_execution
             )
         self.model = self.model.to(self.device)
         self.swiglu_fusion = None
-        if config.metax_fused_swiglu:
-            from ..platforms.metax.metax_swiglu import install_rounded_swiglu
+        if use_metax and config.metax_fused_swiglu:
+            from ..ops.kervpp.metax.metax_swiglu import install_rounded_swiglu
 
             self.swiglu_fusion = install_rounded_swiglu(self.model)
         bind_target_identity(self.model, config.checkpoint, config.base_revision)
         self.model.eval()
         self.folded_gqa = None
-        if config.metax_folded_gqa:
-            from ..platforms.metax.metax_folded_gqa import install_folded_gqa
+        if use_metax and config.metax_folded_gqa:
+            from ..ops.kervpp.metax.metax_folded_gqa import install_folded_gqa
 
             self.folded_gqa = install_folded_gqa(self.model)
         self.tokenizer = Emu3Tokenizer.from_pretrained(

@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import json
 import shutil
-from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 
+from ..ops.kervpp import load_worker_ops
 from ..runtime import verify_candidates
 from .verified_suffix import ACTION_DIM, ActionTokens, use_verified_suffix
 
@@ -176,7 +176,6 @@ def load_policy(
     draft_checkpoint: str,
     suite: str,
     *,
-    platform: str,
     device_index: int,
     suffix_steps: int,
     quantize: bool,
@@ -184,14 +183,8 @@ def load_policy(
     musa_resident_kv: bool = False,
 ):
     """Load a matching local OpenVLA verifier and KERV drafter on one device."""
-    from ..platforms import resolve_device
-
-    if musa_vision_graph and platform != "moore":
-        raise ValueError("musa_vision_graph requires the moore platform")
-    if musa_resident_kv and platform != "moore":
-        raise ValueError("musa_resident_kv requires the moore platform")
-    device = resolve_device(platform, device_index)
-    backend = import_module(f"flagscale.models.kerv.platforms.{platform}")
+    device, backend = load_worker_ops(device_index)
+    use_musa = device.type == "musa"
     # Import from KERV/openvla/prismatic to avoid the training-only RLDS imports
     # in prismatic/__init__.py. FlagScale scopes this path to the worker.
     from extern.hf import utils
@@ -225,26 +218,26 @@ def load_policy(
     # KERV's Kalman tree calls get_action_dim() without a suite argument.
     base.norm_stats = {key: stats[key]}
     model = _load_speculative_model(SpecVLAforActionPrediction, base, checkpoint, draft_checkpoint)
-    options = {"vision_graph": musa_vision_graph} if platform == "moore" else {}
+    options = {"vision_graph": musa_vision_graph} if use_musa else {}
     info = backend.configure_openvla(base, quantize=quantize, **options)
     info["attention"] = base.language_model.config._attn_implementation
     model.eval().to(device)
     # MMModel's tree mask and position IDs are ordinary tensor attributes.
     model.ea_layer.init_tree()
-    if platform == "ascend":
+    if device.type == "npu":
         info["vectorized_searchsorted"] = backend.configure_draft(model.ea_layer)
-    elif platform == "moore":
+    elif use_musa:
         info["stable_draft_selection"] = backend.configure_draft(model.ea_layer)
     # A path limit changes which candidates participate in verification.
     # Keep the platform-specific widths used by the deployment profiles.
     model._flagos_static_tree_runtime_enabled = True
-    model._flagos_tree_verify_max_paths = 24 if platform == "moore" else 0
+    model._flagos_tree_verify_max_paths = 24 if use_musa else 0
     model._flagos_kv_commit_batched_enabled = True
     info["verify_max_paths"] = model._flagos_tree_verify_max_paths
     model._flagos_tree_builder_enabled = True
     model._flagos_kalman_batch_enabled = True
     cache = None
-    if musa_resident_kv:
+    if use_musa and musa_resident_kv:
         from extern.hf.flagos_persistent_cache import KervPersistentTreeCache
 
         cache = KervPersistentTreeCache(

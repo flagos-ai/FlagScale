@@ -15,11 +15,14 @@ from flagscale.models.kerv.entrypoint import load_kerv_task_config, run_kerv_ent
 EXAMPLES = Path(__file__).resolve().parents[4] / "examples" / "kerv"
 
 
-def _arguments(tmp_path, monkeypatch, model, platform):
+def _arguments(tmp_path, monkeypatch, model, platform=None):
     checkpoint = tmp_path / "test checkpoint"
+    if platform is None:
+        monkeypatch.delenv("FS_PLATFORM", raising=False)
+    else:
+        monkeypatch.setenv("FS_PLATFORM", platform)
     for key, value in {
         "KERV_MODEL": model,
-        "KERV_PLATFORM": platform,
         "KERV_EXAMPLE_ROOT": str(EXAMPLES),
         "KERV_DEVICE_INDEX": "2",
         "KERV_BASE_CHECKPOINT": str(checkpoint),
@@ -32,22 +35,24 @@ def _arguments(tmp_path, monkeypatch, model, platform):
         config = compose(config_name="kervpp")
         OmegaConf.resolve(config)
     assert config.experiment.task.entrypoint == "flagscale/inference/inference_kerv.py"
+    assert config.experiment.envs.FS_PLATFORM == (platform or "")
     # FlagScale writes just the inference section to the per-worker config.
     path = tmp_path / "worker.yaml"
     OmegaConf.save(config.inference, path)
     task = load_kerv_task_config(path)
     assert task.entrypoint == f"run_{model}.py"
     argv = run_kerv_entrypoint(task, dry_run=True)
+    assert "--platform" not in argv
     parse = runpy.run_path(str(EXAMPLES / task.entrypoint))["parse_args"]
     return parse(argv)
 
 
-@pytest.mark.parametrize("platform", ["ascend", "metax", "moore"])
+@pytest.mark.parametrize("platform", ["npu", "cuda", "musa", None])
 @pytest.mark.parametrize("model", ["openvla", "univla"])
 def test_kervpp_model_and_platform(tmp_path, monkeypatch, model, platform):
     args = _arguments(tmp_path, monkeypatch, model, platform)
-    assert (args.platform, args.device_index, args.seed) == (platform, 2, 7)
-    assert args.output_dir == tmp_path / f"kervpp_{model}_{platform}" / "rollout"
+    assert (args.device_index, args.seed) == (2, 7)
+    assert args.output_dir == tmp_path / f"kervpp_{model}_{platform or 'auto'}" / "rollout"
     if model == "univla":
         assert args.checkpoint == tmp_path / "test checkpoint"
         assert args.max_steps == 6
@@ -56,11 +61,16 @@ def test_kervpp_model_and_platform(tmp_path, monkeypatch, model, platform):
         assert args.max_episode_steps == 6
 
 
-def test_metax_options_stay_on_metax(tmp_path, monkeypatch):
+def test_univla_options_reach_worker_with_auto_detection(tmp_path, monkeypatch):
     monkeypatch.setenv("KERV_METAX_FOLDED_GQA", "true")
     monkeypatch.setenv("KERV_METAX_FUSED_SWIGLU", "true")
     monkeypatch.setenv("KERV_METAX_W8A16", "true")
-    actual = _arguments(tmp_path, monkeypatch, "univla", "metax")
+    actual = _arguments(tmp_path, monkeypatch, "univla")
     assert actual.metax_folded_gqa and actual.metax_fused_swiglu and actual.metax_w8a16
-    other = _arguments(tmp_path, monkeypatch, "univla", "ascend")
-    assert not (other.metax_folded_gqa or other.metax_fused_swiglu or other.metax_w8a16)
+
+
+def test_openvla_options_reach_worker_with_auto_detection(tmp_path, monkeypatch):
+    monkeypatch.setenv("KERV_MUSA_VISION_GRAPH", "true")
+    monkeypatch.setenv("KERV_MUSA_RESIDENT_KV", "true")
+    actual = _arguments(tmp_path, monkeypatch, "openvla")
+    assert actual.musa_vision_graph and actual.musa_resident_kv

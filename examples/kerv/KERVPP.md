@@ -1,16 +1,17 @@
 # KERV++ inference on Ascend, MetaX and Moore Threads
 
 Run a single LIBERO episode with OpenVLA or the UniVLA image policy.
-The [model profiles](conf/inference/) supply the decoding options and the
-[platform profiles](conf/kerv_platform/) select the accelerator. The worker
-uses the existing FlagScale KERV entrypoint. The original
+The [model profiles](conf/inference/) supply the decoding options.
+[FlagScale](../../flagscale/platforms/) selects and binds the device.
+The worker enables vendor-specific optimizations on matching hardware.
+The original
 [`inference.yaml`](conf/inference.yaml) and training profiles are unchanged.
 
-| Platform | Runtime | OpenVLA | UniVLA |
-| --- | --- | --- | --- |
-| `ascend` | CANN and `torch_npu` | Tree indexing, mask, rotary embedding and optional weight-only INT8 | NPU execution, SDPA and output head offload |
-| `metax` | MACA PyTorch with `torch.version.maca` | RMSNorm, rotary embedding and optional group-32 INT8 | Optional folded GQA, fused SwiGLU and W8A16 |
-| `moore` | MUSA and `torch_musa` | Persistent KV cache, optional vision graph and weight-only INT8 | Output head and cold embedding offload |
+| Accelerator | `FS_PLATFORM` | Runtime | OpenVLA | UniVLA |
+| --- | --- | --- | --- | --- |
+| Huawei Ascend 910C | `npu` | CANN and `torch_npu` | Tree indexing, mask, rotary embedding and optional weight-only INT8 | NPU execution, SDPA and output head offload |
+| MetaX C550 | `cuda` | MACA PyTorch with `torch.version.maca` | RMSNorm, rotary embedding and optional group-32 INT8 | Optional folded GQA, fused SwiGLU and W8A16 |
+| Moore Threads S5000 | `musa` | MUSA and `torch_musa` | Persistent KV cache, optional vision graph and weight-only INT8 | Output head and cold embedding offload |
 
 ## Environment and assets
 
@@ -72,12 +73,14 @@ export KERV_DRAFT_CHECKPOINT=/path/to/goal-runtime-bf16.pt
 
 ## Run
 
-Choose one model above and one platform below. Set the accelerator visibility
-in the vendor runtime before launching. The device index is relative to
-visible devices. The worker fails if the requested runtime is unavailable.
+Choose a model above. Set `FS_PLATFORM` using the table or leave it unset
+for FlagScale to detect the accelerator on the worker. MetaX uses the CUDA
+interface and requires a MACA build of PyTorch. Set accelerator visibility
+in the vendor runtime before launching. The device index is relative to the
+visible devices.
 
 ```bash
-export KERV_PLATFORM=moore    # ascend, metax or moore
+export FS_PLATFORM=musa    # npu, cuda (MACA) or musa
 export KERV_DEVICE_INDEX=0
 export LIBERO_CONFIG_PATH=/path/to/libero-config
 export KERV_TASK_SUITE=libero_goal
@@ -91,7 +94,9 @@ flagscale inference kerv -c examples/kerv/conf/kervpp.yaml
 The dry run checks configuration composition. A real run loads the models
 and executes the simulator. Use a fresh output root for every run. To limit a
 smoke test, set `KERV_MAX_EPISODE_STEPS`. Check the success field or episode
-results in `$KERV_OUTPUT_ROOT/kervpp_${KERV_MODEL}_${KERV_PLATFORM}/rollout/summary.json`.
+results in `$KERV_OUTPUT_ROOT/kervpp_${KERV_MODEL}_${FS_PLATFORM-auto}/rollout/summary.json`.
+With automatic detection, the output directory uses the suffix `_auto`.
+The summary records the actual accelerator as `ascend`, `metax` or `moore`.
 Reaching a step limit does not establish task success.
 
 - **OpenVLA** defaults to one full action decode followed by three actions
@@ -100,7 +105,7 @@ Reaching a step limit does not establish task success.
   dimensions. `actions.jsonl` records draft accepts and predicted dimensions
   separately. Set `KERV_SUFFIX_STEPS=0` for full decoding at every step.
   `KERV_QUANTIZE=true` opts into platform-specific weight packing. The
-  Ascend profile uses uncalibrated group-128 weights. On Moore Threads,
+  Ascend implementation uses uncalibrated group-128 weights. On Moore Threads,
   the static tree uses up to 24 candidate paths. Set
   `KERV_MUSA_RESIDENT_KV=true` for the preallocated verifier cache and
   `KERV_MUSA_VISION_GRAPH=true` only on drivers supporting graph capture.
@@ -116,7 +121,7 @@ Reaching a step limit does not establish task success.
 
 ```bash
 python -m pytest -q tests/unit_tests/models/kerv
-KERV_TEST_PLATFORM="$KERV_PLATFORM" python -m pytest -q \
+KERV_TEST_DEVICE=1 python -m pytest -q \
   tests/unit_tests/models/kerv/test_platform_ops.py -k requested_backend
 ```
 

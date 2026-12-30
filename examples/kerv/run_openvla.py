@@ -30,7 +30,6 @@ from flagscale.models.kerv.openvla.adapter import load_policy
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", choices=("ascend", "metax", "moore"), required=True)
     parser.add_argument("--device_index", type=int, default=0)
     parser.add_argument("--pretrained_checkpoint", required=True)
     parser.add_argument("--spec_checkpoint", required=True)
@@ -136,7 +135,6 @@ def main():
         args.pretrained_checkpoint,
         args.spec_checkpoint,
         args.task_suite_name,
-        platform=args.platform,
         device_index=args.device_index,
         suffix_steps=args.kalman_verified_suffix_steps,
         quantize=args.quantize,
@@ -170,7 +168,7 @@ def main():
         info["kv_commits"] = policy.cache.commit_count
         info["mask_reuses"] = policy.cache.mask_buffer_reuses
     summary = {
-        "platform": args.platform,
+        "platform": info["platform"],
         "device": str(device),
         "optimizations": info,
         "task_suite_name": args.task_suite_name,
@@ -178,10 +176,10 @@ def main():
         "episode_index": args.episode_index,
         "seed": args.seed,
         "env_seed": args.env_seed,
-        "musa_resident_kv": args.musa_resident_kv,
+        "musa_resident_kv": policy.cache is not None,
         "kalman_verified_suffix_steps": args.kalman_verified_suffix_steps,
         "quantize": args.quantize,
-        "musa_vision_graph": args.musa_vision_graph,
+        "musa_vision_graph": info.get("vision_graph", False),
         "steps": steps,
         "success": success,
     }
