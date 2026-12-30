@@ -89,7 +89,7 @@ experiment:
       ulimit -n 1048576 &&
       export PATH=/public/lizhiyu/envs/dsv4-train-back/bin:$PATH &&
       export LD_LIBRARY_PATH=/public/lizhiyu/nccl/build/lib:$LD_LIBRARY_PATH
-  repo_dir: /public/lizhiyu/FlagScale-dsv4-128gpu
+  repo_dir: /public/lizhiyu/FlagScale
   # MODIFICATION: must be false; true strips the whole checkpoint block and
   # disables both loading and saving.
   disable_checkpoint_io: false
