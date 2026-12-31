@@ -486,7 +486,7 @@ jobs:
 
       - name: Log in to registry
         if: inputs.push || matrix.registry_login
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ matrix.registry }}
           username: ${{ secrets.REGISTRY_USERNAME }}
@@ -508,7 +508,7 @@ jobs:
       - name: Build image (attempt 1)
         id: build_attempt_1
         continue-on-error: true
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -538,7 +538,7 @@ jobs:
 
       - name: Build image (attempt 2)
         if: steps.build_attempt_1.outcome == 'failure'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
