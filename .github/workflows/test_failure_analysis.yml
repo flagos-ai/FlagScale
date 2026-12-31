@@ -54,7 +54,7 @@ jobs:
 
       - name: Detect flaky test failures
         id: detect
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         env:
           ANTHROPIC_BASE_URL:  ${{ secrets.ANTHROPIC_BASE_URL }}
           GH_TOKEN: ${{ github.token }}
@@ -135,7 +135,7 @@ jobs:
         if: |
           fromJSON(steps.detect.outputs.structured_output).is_flaky == false &&
           github.event.workflow_run.event == 'pull_request'
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         env:
           ANTHROPIC_BASE_URL:  ${{ secrets.ANTHROPIC_BASE_URL }}
           GH_TOKEN: ${{ github.token }}
