@@ -299,3 +299,35 @@ def test_static_tree_attention_fixed_prefix_gap_matches_reference():
         valid_prefix_tokens=valid_prefix_tensor,
     )
     torch.testing.assert_close(result, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("action_size", [50, 300])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_action_projection_select_all_negative_logits_matches_reference_cuda(
+    dtype, action_size, use_bias
+):
+    """Padded action lanes must not win argmax when every valid logit is negative."""
+    configure_kerv_ops(
+        enabled=True,
+        include="kerv_action_projection_select",
+        backend="triton",
+    )
+    torch.manual_seed(1390)
+    rows, hidden_size, offset = 8, 64, 100
+    hidden = torch.rand(rows, hidden_size, device="cuda", dtype=dtype) + 0.5
+    weight = -(torch.rand(action_size, hidden_size, device="cuda", dtype=dtype) + 0.1)
+    best_row = action_size // 3
+    weight[best_row] = -0.001
+    bias = torch.zeros(action_size, device="cuda", dtype=dtype) if use_bias else None
+    reference = torch.nn.functional.linear(
+        hidden.float(),
+        weight.float(),
+        bias.float() if bias is not None else None,
+    )
+    assert (reference < 0).all()
+    expected = reference.argmax(dim=-1) + offset
+    result = kerv_action_projection_select(hidden, weight, offset, bias)
+    assert ((result - offset) < action_size).all()
+    assert torch.equal(result, expected)
