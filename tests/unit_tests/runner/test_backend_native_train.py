@@ -357,3 +357,75 @@ def test_generate_run_script_custom_pkg_dir(
         with open(script_path, "r") as f:
             content = f.read()
             assert f"cd {custom_root}" in content
+
+
+def _native_trace_config(config, root):
+    logging = config.train.system.logging
+    logging.log_dir = str(root / "logs")
+    logging.pids_dir = str(root / "pids")
+    logging.scripts_dir = str(root / "scripts")
+    config.experiment.runner.tracing = {
+        "enabled": True,
+        "inspector": {
+            "enabled": True,
+            "plugin_library": "plugin.so",
+            "bridge_library": "bridge.so",
+        },
+    }
+
+
+def test_native_trace_stop_targets_running_job_before_dispatch(
+    tmp_path, mock_config, mock_get_args_native, mock_update_config_train
+):
+    from pathlib import Path
+
+    from flagscale.runner.diagnostics import active_run_id_file
+    from flagscale.runner.launcher.launcher_ssh import SshLauncher
+    from flagscale.runner.tracing.stop_evidence import stop_requested
+
+    _native_trace_config(mock_config, tmp_path)
+    running = NativeTrainBackend(mock_config)
+    run_id = running.trace_config.run_id
+    path = running.generate_run_script(mock_config, "localhost", 0, "true", pkg_dir=str(tmp_path))
+    script = Path(path).read_text()
+    active = Path(active_run_id_file(mock_config.train.system.logging.pids_dir))
+    assert script.index(str(active)) < script.index("flagscale.runner.tracing.retention_node")
+    active.parent.mkdir(exist_ok=True)
+    active.write_text(run_id)
+    mock_config.action = "stop"
+    stopping = NativeTrainBackend(mock_config)
+    launcher = SshLauncher(mock_config, stopping)
+    trace_dir = Path(running.trace_config.trace_dir)
+    assert not stop_requested(trace_dir, run_id)
+    assert stopping.trace_config.run_id == run_id
+
+    def dispatch(host, node_rank):
+        assert stop_requested(trace_dir, run_id)
+        assert not (trace_dir / "retention" / "seal-0").exists()
+        stop = Path(stopping.generate_stop_script(host, node_rank)).read_text()
+        assert str(trace_dir / "retention" / "seal-0") in stop
+        assert "stop.requested" not in stop
+
+    with patch.object(launcher, "_stop_each", side_effect=dispatch) as send_stop:
+        launcher.stop()
+        send_stop.assert_called_once_with("localhost", 0)
+        active.write_text("a-new-job")
+        with pytest.raises(RuntimeError, match="Active native Trace run changed"):
+            launcher.stop()
+        assert send_stop.call_count == 1
+
+
+def test_native_trace_stop_without_active_run_does_not_create_a_fake_log(
+    tmp_path, mock_config, mock_get_args_native, mock_update_config_train
+):
+    from flagscale.runner.launcher.launcher_ssh import SshLauncher
+
+    _native_trace_config(mock_config, tmp_path)
+    mock_config.action = "stop"
+    stopping = NativeTrainBackend(mock_config)
+    launcher = SshLauncher(mock_config, stopping)
+    with patch.object(launcher, "_stop_each") as send_stop:
+        launcher.stop()
+        send_stop.assert_called_once_with("localhost", 0)
+    assert not stopping.trace_config.enabled
+    assert not (tmp_path / "logs" / "tracing").exists()

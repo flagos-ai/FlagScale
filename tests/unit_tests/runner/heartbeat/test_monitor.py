@@ -340,3 +340,55 @@ def test_rank_that_never_started_is_detected_from_expected_world_size():
     findings = analyzer.scan(now_s=4, now_unix_ns=4_000_000_000)
     assert [finding["rank"] for finding in findings] == [1]
     assert findings[0]["reason"] == "rank_process_heartbeat_never_observed"
+
+
+def test_interruptions_keep_real_timeout_without_attributing_a_cause(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    from flagscale.runner.heartbeat import monitor
+    from flagscale.runner.tracing.stop_evidence import request_line
+
+    monkeypatch.setattr(monitor.signal, "signal", lambda *_: None)
+    for kind in ("requested", "stale", "natural", "fast", "failed", "cleanup"):
+        directory = tmp_path / ("dir with spaces " + kind)
+        directory.mkdir()
+        findings = directory / "findings.jsonl"
+        (directory / "done").write_text("1" if kind in ("failed", "cleanup") else "0")
+        if kind not in ("natural", "failed"):
+            for _ in range(2):
+                subprocess.run(
+                    ["bash", "-ec", request_line(directory, "old" if kind == "stale" else "run")],
+                    check=True,
+                )
+        args = monitor.build_parser().parse_args(
+            [
+                "--heartbeat-dir",
+                str(directory),
+                "--status-file",
+                str(directory / "status.json"),
+                "--run-id",
+                "run",
+                "--nice",
+                "0",
+                "--report-file",
+                str(findings),
+                "--completion-file",
+                str(directory / "done"),
+                "--expected-world-size",
+                "1",
+                "--initial-process-timeout",
+                "0" if kind in ("requested", "stale", "failed", "cleanup") else "120",
+                "--failure-grace-period",
+                "0",
+            ]
+        )
+        assert monitor.run_monitor(args) == 0
+        rows = [json.loads(line) for line in findings.read_text().splitlines()]
+        interrupted = kind in ("requested", "fast", "failed", "cleanup")
+        assert sum(row["finding_type"] == "training_interrupted" for row in rows) == int(
+            interrupted
+        )
+        assert sum("timeout_type" in row for row in rows) == int(kind not in ("natural", "fast"))
+        for field in ("manual_stop", "人为停止", "stop_reason", "stop_label", "planned_stop"):
+            assert field not in findings.read_text()

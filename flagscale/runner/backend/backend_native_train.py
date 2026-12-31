@@ -18,7 +18,12 @@ from datetime import datetime
 from omegaconf import DictConfig, OmegaConf
 
 from flagscale.runner.backend.backend_base import BackendBase
-from flagscale.runner.diagnostics import diagnostic_command_body
+from flagscale.runner.diagnostics import (
+    active_run_id_file,
+    active_run_id_setup_lines,
+    diagnostic_command_body,
+    read_active_run_id,
+)
 from flagscale.runner.heartbeat.config import prepare_heartbeat_launch_config
 from flagscale.runner.runner_train import _get_args_native, _update_config_train
 from flagscale.runner.tracing.config import prepare_trace_launch_config
@@ -40,6 +45,25 @@ class NativeTrainBackend(BackendBase):
         self.trace_config = prepare_trace_launch_config(
             self.config, self.rdzv_id, self.heartbeat_config
         )
+        self._trace_run_file = ""
+        if self.trace_config.retention_window_bytes:
+            logging_config = self.config.train.system.logging
+            self._trace_run_file = active_run_id_file(logging_config.pids_dir)
+            if str(self.config.get("action", "run")).lower() == "stop":
+                active = read_active_run_id(self._trace_run_file)
+                if active:
+                    self.heartbeat_config = prepare_heartbeat_launch_config(self.config, active)
+                    self.trace_config = prepare_trace_launch_config(
+                        self.config, active, self.heartbeat_config
+                    )
+                else:
+                    from flagscale.runner.heartbeat.config import HeartbeatLaunchConfig
+                    from flagscale.runner.tracing.config import TraceLaunchConfig
+
+                    logger.warning("No active native Trace run found for stop")
+                    self._trace_run_file = ""
+                    self.trace_config = TraceLaunchConfig(enabled=False)
+                    self.heartbeat_config = HeartbeatLaunchConfig(enabled=False)
         self.user_envs = self.config.experiment.get("envs", {})
         self.user_script = self.config.experiment.task.entrypoint
         self.resources = parse_hostfile(self.config.experiment.runner.get("hostfile", None))
@@ -101,6 +125,11 @@ class NativeTrainBackend(BackendBase):
             f.write("\n")
             f.write(f"export PYTHONPATH={pkg_dir}:{megatron_dir}:${{PYTHONPATH}}\n")
             f.write("\n")
+            if self._trace_run_file:
+                for line in active_run_id_setup_lines(
+                    self._trace_run_file, self.trace_config.run_id, node_rank
+                ):
+                    f.write(f"{line}\n")
             for line in self.heartbeat_config.shell_setup_lines(node_rank):
                 f.write(f"{line}\n")
             if self.heartbeat_config.enabled:
@@ -134,7 +163,11 @@ class NativeTrainBackend(BackendBase):
             f.write("\n")
 
             command_body = diagnostic_command_body(
-                node_rank, self.heartbeat_config, self.trace_config
+                node_rank,
+                self.heartbeat_config,
+                self.trace_config,
+                active_run_id_path=self._trace_run_file,
+                active_run_id=self.trace_config.run_id,
             )
             if background:
                 f.write(
@@ -149,6 +182,21 @@ class NativeTrainBackend(BackendBase):
         os.chmod(host_run_script_file, 0o755)
 
         return host_run_script_file
+
+    def prepare_stop(self):
+        """Publish stop intent once, before dispatching any host stop command."""
+        if not self._trace_run_file:
+            return
+        from flagscale.runner.tracing.stop_evidence import record_stop
+
+        trace = self.trace_config
+        if read_active_run_id(self._trace_run_file) != trace.run_id:
+            raise RuntimeError("Active native Trace run changed before stop")
+        try:
+            record_stop(trace.trace_dir, trace.run_id, 0, "stop_requested")
+        except OSError as exc:
+            # A broken shared filesystem must not prevent a requested stop.
+            logger.warning("Cannot mark native Trace run %s for stop: %s", trace.run_id, exc)
 
     def generate_stop_script(self, host, node_rank):
         if getattr(self.config, "train", None):
