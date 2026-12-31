@@ -82,7 +82,7 @@ jobs:
       serve_env_path: ${{ steps.contract.outputs.serve_env_path }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -433,7 +433,7 @@ jobs:
 
       - name: Checkout source (attempt 1)
         id: checkout_attempt_1
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         continue-on-error: true
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -443,7 +443,7 @@ jobs:
       - name: Checkout source (attempt 2)
         id: checkout_attempt_2
         if: steps.checkout_attempt_1.outcome == 'failure'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         continue-on-error: true
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -452,7 +452,7 @@ jobs:
 
       - name: Checkout source (attempt 3)
         if: steps.checkout_attempt_2.outcome == 'failure'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -467,7 +467,7 @@ jobs:
           echo "no_proxy=${no_proxy:-${NO_PROXY:-}}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver: docker
 
