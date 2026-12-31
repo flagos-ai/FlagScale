@@ -57,7 +57,7 @@ jobs:
       runtime_contract_key: ${{ steps.config.outputs.runtime_contract_key }}
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
@@ -233,7 +233,7 @@ jobs:
       - name: Checkout source (attempt 1)
         id: checkout_1
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
@@ -244,7 +244,7 @@ jobs:
         id: checkout_2
         if: steps.checkout_1.outcome == 'failure'
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
@@ -254,7 +254,7 @@ jobs:
       - name: Checkout source (attempt 3)
         id: checkout_3
         if: steps.checkout_2.outcome == 'failure'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
@@ -265,7 +265,7 @@ jobs:
         if: needs.resolve.outputs.megatron_enabled == 'true'
         id: checkout_megatron_1
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.megatron_repo }}
           ref: ${{ needs.resolve.outputs.megatron_ref }}
@@ -276,7 +276,7 @@ jobs:
         if: needs.resolve.outputs.megatron_enabled == 'true' && steps.checkout_megatron_1.outcome == 'failure'
         id: checkout_megatron_2
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.megatron_repo }}
           ref: ${{ needs.resolve.outputs.megatron_ref }}
@@ -285,7 +285,7 @@ jobs:
 
       - name: Checkout Megatron-LM-FL (attempt 3)
         if: needs.resolve.outputs.megatron_enabled == 'true' && steps.checkout_megatron_2.outcome == 'failure'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.megatron_repo }}
           ref: ${{ needs.resolve.outputs.megatron_ref }}
@@ -296,7 +296,7 @@ jobs:
         if: needs.resolve.outputs.te_fl_enabled == 'true'
         id: checkout_te_fl_1
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.te_fl_repo }}
           ref: ${{ needs.resolve.outputs.te_fl_ref }}
@@ -308,7 +308,7 @@ jobs:
         if: needs.resolve.outputs.te_fl_enabled == 'true' && steps.checkout_te_fl_1.outcome == 'failure'
         id: checkout_te_fl_2
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.te_fl_repo }}
           ref: ${{ needs.resolve.outputs.te_fl_ref }}
@@ -318,7 +318,7 @@ jobs:
 
       - name: Checkout TransformerEngine-FL (attempt 3)
         if: needs.resolve.outputs.te_fl_enabled == 'true' && steps.checkout_te_fl_2.outcome == 'failure'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ needs.resolve.outputs.te_fl_repo }}
           ref: ${{ needs.resolve.outputs.te_fl_ref }}
@@ -556,7 +556,7 @@ jobs:
       - name: Upload prepared Megatron artifact
         id: publish_megatron
         if: needs.resolve.outputs.megatron_enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prepared-megatron-${{ inputs.platform }}-${{ github.run_id }}
           path: megatron-lm-fl-install
@@ -567,7 +567,7 @@ jobs:
       - name: Upload prepared TE-FL artifact
         id: publish_te
         if: needs.resolve.outputs.te_fl_enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prepared-te-fl-${{ inputs.platform }}-${{ github.run_id }}
           path: te-fl-wheel
