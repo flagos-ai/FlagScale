@@ -119,6 +119,11 @@ def test_owner(project: dict, path: str) -> str | None:
 
 def discover_tests(root: Path, project: dict) -> list[dict]:
     result = []
+    optional = {}
+    if (root / ".flagcicd/coverage_suites.yaml").exists():
+        from coverage_selection import registry
+
+        _, optional = registry(root.resolve())
     for path in sorted(tracked_tests(root)):
         exception = project["test_exceptions"].get(path)
         if exception:
@@ -131,6 +136,8 @@ def discover_tests(root: Path, project: dict) -> list[dict]:
             )
         if path.startswith("tests/unit_tests/") and path.endswith(".py"):
             suite = "accelerator-unit"
+        elif path.startswith("tests/coverage_suites/") and path in optional:
+            suite = "coverage-" + path.split("/")[2]
         elif path.startswith("tests/ci/") and (path.endswith(".py") or len(Path(path).parts) == 3):
             suite = "ci-control"
         else:

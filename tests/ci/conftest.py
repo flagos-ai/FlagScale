@@ -15,6 +15,7 @@ def policy_repo(tmp_path):
         ".flagcicd",
         ".github/configs",
         "tests/ci",
+        "tests/coverage_suites",
         "tests/unit_tests",
         "tests/functional_tests",
         "tests/test_utils/config/platforms",

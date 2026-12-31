@@ -1,0 +1,109 @@
+# Supplemental workers for planned full Unit jobs. Extended dependencies are opt-in.
+version: 1
+pilots:
+  ppu:
+    devices: [ppu]
+    profiles: [branch, nightly, requested]
+    base: [common, tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, kerv, swift, swift_json]
+    extended: [robot_data, vla]
+  ascend:
+    devices: [unit-910c]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, kerv, swift]
+    extended: []
+  cuda:
+    devices: [a100]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, kerv, swift]
+    extended: []
+  enflame:
+    devices: [s60]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, dcp, cuda_transport, decoder, training_media, training, models, processor, image_transforms, swift]
+    extended: [robot_data, vla]
+  hygon:
+    devices: [bw1000]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, training_media, training, models, processor, kerv, swift]
+    extended: [robot_data, vla]
+  iluvatar:
+    devices: [iluvatar]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, swift]
+    extended: []
+  kunlunxin:
+    devices: [p800]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, dcp, cuda_transport, transformers4, decoder, training_media, training, models, processor, image_transforms, swift]
+    extended: []
+  metax:
+    devices: [c550]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, cuda_transport, transformers4, decoder, training_media, training, models, swift]
+    extended: [robot_data, vla]
+  musa:
+    devices: [s5000]
+    profiles: [branch, nightly, requested]
+    base: [common]
+    validation: [tools, vision, transformers4, decoder, training_media, training, models, processor, kerv, swift]
+    extended: []
+suites:
+  tools:
+    paths: [unit/tools/data, unit/tools/weights]
+    requires: [torch, transformers, megatron.energon, PIL, numpy, webdataset, pyarrow, safetensors, sympy]
+  vision:
+    paths: [unit/tools/vision]
+    requires: [torch, transformers, megatron.core]
+  dcp:
+    paths: [unit/tools/dcp]
+    requires: [torch.distributed.checkpoint, safetensors]
+  cuda_transport:
+    paths: [unit/tools/cuda_transport]
+    requires: [torch, megatron.core]
+  decoder:
+    paths: [unit/tools/decoder]
+    requires: [torch, transformers, tokenizers]
+  training_media:
+    paths: [unit/tools/training_media]
+    requires: [torch, torchvision, PIL, datasets, megatron.energon, pyarrow, pandas]
+  transformers4:
+    paths: [unit/tools/transformers4]
+    requires: [torch, transformers, huggingface_hub, tokenizers]
+  common:
+    paths: [unit/common]
+    requires: [omegaconf, hydra, torch, psutil]
+  training:
+    paths: [unit/training/arguments, unit/training/checkpoint, unit/training/dataset, unit/training/schedule]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers]
+  swift:
+    paths: [unit/training/swift]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers]
+  swift_json:
+    paths: [unit/training/swift_json]
+    requires: [torch, megatron.core, transformers, datasets, tokenizers, fsspec, pyarrow]
+  models:
+    paths: [unit/models/attention, unit/models/megatron, unit/models/multimodal]
+    requires: [torch, megatron.core, transformer_engine, megatron.energon]
+  kerv:
+    paths: [unit/models/kerv]
+    requires: [torch, megatron.core, transformer_engine, megatron.energon]
+  image_transforms:
+    paths: [unit/models/image_transforms]
+    requires: [torch, torchvision, PIL]
+  processor:
+    paths: [unit/models/processor]
+    requires: [torch, PIL, safetensors]
+  robot_data:
+    paths: [unit/models/robot_data]
+    requires: [torch, torchvision, datasets, register_feature, local_cache, pyarrow, av, pandas, PIL]
+  vla:
+    paths: [unit/models/vla, unit/models/diffusion]
+    requires: [draccus, diffusers, peft, register_feature, local_cache, pyarrow, av, torchvision, pandas]
+    platforms: [ppu, metax, hygon, enflame]

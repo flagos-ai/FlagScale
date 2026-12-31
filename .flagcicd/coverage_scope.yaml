@@ -1,0 +1,6 @@
+# Tracked Git pathspecs (the * spans subdirectories). Never filter this by test selection.
+version: 2
+core: ['flagscale/*.py', 'run.py']
+tools: ['tools/*.py']
+primary_metric: product
+product: [core, tools]

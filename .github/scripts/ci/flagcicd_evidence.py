@@ -95,6 +95,10 @@ def validate_collection(directory: Path, spec: dict) -> list[dict]:
             node.split("::")[0] in spec["expected_files"] for node in passed
         ):
             raise ValueError("No planned automated unit testcase passed")
+        if spec.get("mode") == "coverage":
+            without_pass = set(spec["expected_files"]) - {node.split("::")[0] for node in passed}
+            if without_pass:
+                raise ValueError(f"Coverage files without a pass: {sorted(without_pass)}")
         files = set(data["files"])
         skipped = set(data["collection_skips"])
         if files != {node.split("::")[0] for node in selected}:

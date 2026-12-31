@@ -14,6 +14,11 @@
 
 defaults:
   - data
+  - _self_
+
+data:
+  # Keep generated indices off the read-only dataset mount and separate from train.
+  data_cache_path: /tmp/flagscale-data-cache/qwen3-hygon-benchmark
 
 system:
   tensor_model_parallel_size: 1
