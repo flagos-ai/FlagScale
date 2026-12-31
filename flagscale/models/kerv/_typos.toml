@@ -1,0 +1,7 @@
+# Names from the upstream KERV API at 4abb3df.
+[default.extend-identifiers]
+SpecVLAforActionPrediction = "SpecVLAforActionPrediction"
+topK_genrate = "topK_genrate"
+
+[default.extend-words]
+CANN = "CANN"

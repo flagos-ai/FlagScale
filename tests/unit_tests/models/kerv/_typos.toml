@@ -1,0 +1,3 @@
+# Match the upstream KERV draft method in test doubles.
+[default.extend-identifiers]
+topK_genrate = "topK_genrate"
