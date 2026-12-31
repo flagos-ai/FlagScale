@@ -376,7 +376,7 @@ jobs:
       - name: Restore Megatron-LM-FL cache
         if: needs.resolve.outputs.megatron_enabled == 'true'
         id: megatron_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: megatron-lm-fl-install
           key: ${{ steps.megatron_cache_key.outputs.key }}
@@ -384,7 +384,7 @@ jobs:
       - name: Restore TE-FL wheel cache
         if: needs.resolve.outputs.te_fl_enabled == 'true'
         id: te_fl_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: te-fl-wheel
           key: ${{ steps.te_fl_cache_key.outputs.key }}
@@ -538,7 +538,7 @@ jobs:
         # Explicit PR source executes under the dispatch ref: never publish it to that ref's cache.
         if: inputs.source_sha == '' && inputs.source_repository == '' && needs.resolve.outputs.megatron_enabled == 'true' && steps.megatron_cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: megatron-lm-fl-install
           key: ${{ steps.megatron_cache_key.outputs.key }}
@@ -547,7 +547,7 @@ jobs:
         # Explicit PR source executes under the dispatch ref: never publish it to that ref's cache.
         if: inputs.source_sha == '' && inputs.source_repository == '' && needs.resolve.outputs.te_fl_enabled == 'true' && steps.te_fl_cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: te-fl-wheel
           key: ${{ steps.te_fl_cache_key.outputs.key }}
