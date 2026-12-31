@@ -33,6 +33,7 @@ def test_functional_runner_preserves_dependency_paths(tmp_path, source_position)
         # Keep the test independent from the prepared runtime exported by CI.
         GITHUB_WORKSPACE=str(tmp_path / "github-workspace"),
     )
+    env.pop("BASH_ENV", None)
     if source_position is None:
         env.pop("FLAGSCALE_DEPS", None)
     else:

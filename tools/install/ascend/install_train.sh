@@ -69,37 +69,6 @@ install_pip() {
     fi
 }
 
-ensure_python_config() {
-    command -v python3-config &>/dev/null && return 0
-
-    local python_bin
-    python_bin=$(command -v python || command -v python3) || return 1
-    local python_config
-    python_config="$(dirname "$python_bin")/python3-config"
-
-    set_step "Installing python3-config for Ascend dataset helpers"
-    if [ "$DEBUG" = true ]; then
-        log_info "Would install $python_config"
-        return 0
-    fi
-
-    cat >"$python_config" <<EOF
-#!$python_bin
-import sys
-import sysconfig
-
-if sys.argv[1:] != ["--extension-suffix"]:
-    raise SystemExit("python3-config shim only supports --extension-suffix")
-suffix = sysconfig.get_config_var("EXT_SUFFIX")
-if not suffix:
-    raise SystemExit("Python EXT_SUFFIX is unavailable")
-print(suffix)
-EOF
-    chmod 0755 "$python_config"
-    "$python_config" --extension-suffix >/dev/null || return 1
-    log_success "python3-config ready"
-}
-
 transformer_engine_ready() {
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 TE_FL_SKIP_CUDA=1 python -c '
 from transformer_engine.pytorch import DotProductAttention, LayerNormLinear
@@ -108,7 +77,8 @@ from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, fp8_autocast
 }
 
 megatron_lm_ready() {
-    TE_FL_SKIP_CUDA=1 python -c '
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+        TE_FL_SKIP_CUDA=1 python -c '
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.models.gpt import GPTModel
@@ -173,9 +143,17 @@ install_megatron_lm() {
     fi
     local pip_cmd
     pip_cmd=$(get_pip_cmd)
-    run_cmd -d "$DEBUG" bash -c "cd '$FLAGSCALE_DEPS/Megatron-LM-FL' && \
-        TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
-        $pip_cmd install --root-user-action=ignore --no-build-isolation . -v" || return 1
+    local -a python_compat_args=()
+    if [ "${FLAGSCALE_ALLOW_PYTHON311:-false}" = true ] && \
+        python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 11))'; then
+        log_warn "Experimental Python 3.11 install: ignoring Megatron-LM-FL's Requires-Python metadata"
+        python_compat_args+=(--ignore-requires-python)
+    fi
+    (
+        cd "$FLAGSCALE_DEPS/Megatron-LM-FL" && \
+            TORCH_DEVICE_BACKEND_AUTOLOAD=0 run_cmd -d "$DEBUG" "$pip_cmd" install \
+            --root-user-action=ignore --no-build-isolation "${python_compat_args[@]}" . -v
+    ) || return 1
     log_success "Megatron-LM-FL ready"
 }
 
@@ -201,7 +179,8 @@ validate_training_stack() {
         return 0
     fi
 
-    TE_FL_SKIP_CUDA=1 python -c '
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+        TE_FL_SKIP_CUDA=1 python -c '
 import transformer_engine
 from transformer_engine.pytorch import DotProductAttention, LayerNormLinear
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -215,7 +194,6 @@ assert TESpecProvider is not None, "TransformerEngine spec provider is unavailab
 
 main() {
     install_pip || die "Ascend train pip failed"
-    ensure_python_config || die "python3-config setup failed"
     install_src
     validate_training_stack || die "Ascend training stack validation failed"
 }

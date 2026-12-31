@@ -21,7 +21,7 @@ display_name: "Ascend NPU Tests"
 
 # Docker image for this hardware
 ci_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
-ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-train
+ci_train_image: harbor.baai.ac.cn/flagos-dev/flagscale:ascend-runtime2.3-ci-202612081229
 ci_inference_image: harbor.baai.ac.cn/flagos-dev/flagscale:manual-20260812-ascend-dev-inference
 
 # Runner labels for this hardware
@@ -47,11 +47,12 @@ image_build:
   tasks:
     train:
       dockerfile: docker/ascend/Dockerfile.train
-      image: flagos-dev/flagscale-train
+      image: flagos-dev/flagscale
       test_roles: [train]
-      base_image: harbor.baai.ac.cn/flagos-dev/megatron-lm-fl:manual-20260717-ascend-dev
+      base_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
       build_args:
         PKG_MGR: pip
+        FLAGSCALE_ALLOW_PYTHON311: "true"
       source_refs:
         FLAGSCALE_TE_REF: transformer_engine_fl
         FLAGSCALE_MEGATRON_REF: megatron_lm_fl
