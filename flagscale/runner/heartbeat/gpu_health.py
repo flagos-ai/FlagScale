@@ -257,6 +257,7 @@ def run_collector(args: argparse.Namespace) -> int:
             logger.debug("Could not adjust GPU health collector niceness", exc_info=True)
 
     stopping = Event()
+    ready = False
 
     def request_stop(_signum, _frame) -> None:
         stopping.set()
@@ -267,6 +268,19 @@ def run_collector(args: argparse.Namespace) -> int:
     sampler = NvidiaSmiHealthSampler(args.command_timeout)
     while not stopping.is_set():
         _write_snapshot(output_file, sampler.sample(args.run_id, args.node_rank))
+        # Publish once after the first atomic rename. If the marker fails,
+        # continue sampling and retry on the next publication.
+        if not ready:
+            try:
+                _write_snapshot(
+                    output_file.with_suffix(".ready"),
+                    {"run_id": args.run_id, "node_rank": args.node_rank},
+                )
+                ready = True
+            except OSError as exc:
+                logger.warning(
+                    "Could not publish GPU health readiness for %s: %s", output_file, exc
+                )
         stopping.wait(args.interval)
     return 0
 
