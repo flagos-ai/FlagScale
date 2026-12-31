@@ -29,7 +29,7 @@ jobs:
     continue-on-error: true
     steps:
       - name: Checkout scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: .github/scripts
       - name: Resolve PR info
