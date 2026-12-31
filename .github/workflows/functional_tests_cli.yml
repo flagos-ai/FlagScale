@@ -77,7 +77,7 @@ jobs:
     steps:
       - name: Checkout code (attempt 1)
         id: checkout_attempt_1
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         continue-on-error: true
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
@@ -97,7 +97,7 @@ jobs:
       - name: Checkout code (attempt 2)
         if: steps.checkout_attempt_1.outcome == 'failure'
         id: checkout_attempt_2
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         continue-on-error: true
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
@@ -117,7 +117,7 @@ jobs:
       - name: Checkout code (attempt 3)
         if: steps.checkout_attempt_2.outcome == 'failure'
         id: checkout_attempt_3
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.source_repository || github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
