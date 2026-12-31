@@ -25,9 +25,9 @@ load_embodied_ops()
 fuse_transformer_linears = importlib.import_module(
     "KERVRuntimeOptimization.adaptive_linear_fusion"
 ).fuse_transformer_linears
-rms_norm_inference = importlib.import_module(
-    "KERVRuntimeOptimization.adaptive_rms_norm"
-).rms_norm_inference
+_adaptive_rms_norm = importlib.import_module("KERVRuntimeOptimization.adaptive_rms_norm")
+rms_norm_inference = _adaptive_rms_norm.rms_norm_inference
+add_rms_norm_inference = _adaptive_rms_norm.add_rms_norm_inference
 fused_rotary_qk = importlib.import_module(
     "KERVRuntimeOptimization.adaptive_rotary_fusion"
 ).fused_rotary_qk
@@ -51,6 +51,43 @@ def test_adaptive_rms_norm_matches_kerv_rounding():
     expected = (value.float() * inverse_rms).to(value.dtype) * weight
 
     torch.testing.assert_close(result, expected, rtol=2e-2, atol=2e-2)
+
+
+def test_add_rms_norm_matches_kerv_rounding():
+    value = torch.randn(8, 4096, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn_like(value)
+    weight = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
+
+    expected_sum = (value.float() + residual.float()).to(value.dtype)
+    inverse_rms = torch.rsqrt(expected_sum.float().square().mean(-1, keepdim=True) + 1e-6)
+    expected_out = (expected_sum.float() * inverse_rms).to(value.dtype) * weight
+
+    out, summed = add_rms_norm_inference(value.clone(), residual, (4096,), weight, 1e-6)
+    torch.testing.assert_close(summed, expected_sum, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out, expected_out, rtol=2e-2, atol=2e-2)
+
+
+def test_adaptive_rms_norm_int64_row_offsets():
+    # (rows - 1) * columns == 524288 * 4096 == 2^31 overflows signed int32 offsets.
+    rows, columns = 524289, 4096
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 14 * (1024**3):
+        pytest.skip("requires >= 14 GiB free CUDA memory to exercise >2^31 element offsets")
+
+    weight = torch.full((columns,), 2.0, device="cuda", dtype=torch.bfloat16)
+    value = torch.ones((rows, columns), device="cuda", dtype=torch.bfloat16)
+    out = rms_norm_inference(value, (columns,), weight, 1e-6)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out[0], weight, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out[-1], weight, rtol=1e-2, atol=1e-2)
+    del out
+
+    residual = torch.full((rows, columns), 3.0, device="cuda", dtype=torch.bfloat16)
+    add_out, summed = add_rms_norm_inference(value, residual, (columns,), weight, 1e-6)
+    torch.cuda.synchronize()
+    expected_sum = torch.full((columns,), 4.0, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(summed[-1], expected_sum, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(add_out[-1], weight, rtol=1e-2, atol=1e-2)
 
 
 def test_adaptive_rotary_matches_reference():

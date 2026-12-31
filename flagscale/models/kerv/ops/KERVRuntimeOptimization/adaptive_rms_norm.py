@@ -109,7 +109,7 @@ def _rms_norm_inference_kernel(
     block_size: tl.constexpr,
     round_before_weight: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < columns
 
@@ -151,7 +151,7 @@ def _add_rms_norm_inference_kernel(
     block_size: tl.constexpr,
 ):
     """Residual add plus RMSNorm with the native BF16 rounding points."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < columns
     input_offsets = row * row_stride + offsets
