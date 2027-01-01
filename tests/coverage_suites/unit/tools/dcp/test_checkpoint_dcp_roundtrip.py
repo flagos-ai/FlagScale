@@ -12,6 +12,7 @@ import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
 
 from tools.checkpoint.hf_mcore_dcp import convert
+from tools.checkpoint.hf_mcore_dcp.storage import dcp as dcp_storage
 from tools.checkpoint.hf_mcore_dcp.storage.hf import SafetensorReader
 from tools.checkpoint.hf_mcore_dcp.storage.metadata import read_mcore_artifacts
 
@@ -109,6 +110,25 @@ def to_hf(source, reference, output, *flags):
 def read_hf(path):
     reader = SafetensorReader(path)
     return {k: reader.get_tensor(k) for k in reader.keys}
+
+
+def test_legacy_dcp_writer_uses_native_default_for_bytes_and_tensors(tmp_path, monkeypatch):
+    # Older PyTorch uses an optional safe_tensors flag instead of a serialization format.
+    writer = dcp.FileSystemWriter(tmp_path)
+    monkeypatch.delattr(writer, "serialization_format", raising=False)
+    byte_item = SimpleNamespace(type=dcp_storage.WriteItemType.BYTE_IO)
+    tensor_item = SimpleNamespace(type=dcp_storage.WriteItemType.SHARD)
+    plan = SimpleNamespace(items=[tensor_item, byte_item], storage_data=SimpleNamespace(prefix="p"))
+    resolver = SimpleNamespace(
+        resolve_data=lambda item: b"state" if item is byte_item else torch.ones(1)
+    )
+
+    def legacy_write(transforms, stream, data, item, storage_key, safe_tensors=False):
+        assert safe_tensors is False
+        return item.type
+
+    monkeypatch.setattr(dcp_storage, "_write_item", legacy_write)
+    assert dcp_storage._write_bucket(writer, plan, resolver) == [byte_item.type, tensor_item.type]
 
 
 def test_fused_chunks_load_in_pytorch_and_export_without_original_weights(checkpoint, tmp_path):

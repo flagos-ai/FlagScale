@@ -101,6 +101,9 @@ def encoder_factory(monkeypatch, tmp_path):
 def chat(question="lift", answer="done", **metadata):
     return SimpleNamespace(
         __key__="demo",
+        __restore_key__=("shard", 0),
+        __sources__=None,
+        __subflavor__=None,
         __subflavors__={},
         imgs=[],
         videos=[],
@@ -145,12 +148,20 @@ class MissingBatchIdentity(TypeError):
     """The legacy converter passes __keys__ only, newer Energon requires two more fields."""
 
 
-@pytest.mark.parametrize("kind", ["qwen", "vla"])
-@pytest.mark.xfail(
-    {"__key__", "__restore_key__"} <= set(inspect.signature(Batch).parameters),
-    reason="Legacy VQATaskBatch constructor omits required Energon identity fields",
-    raises=MissingBatchIdentity,
-    strict=True,
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "qwen",
+        pytest.param(
+            "vla",
+            marks=pytest.mark.xfail(
+                {"__key__", "__restore_key__"} <= set(inspect.signature(Batch).parameters),
+                reason="Legacy VLA batch constructor omits required Energon identity fields",
+                raises=MissingBatchIdentity,
+                strict=True,
+            ),
+        ),
+    ],
 )
 def test_variable_padding_and_batch_masks(encoder_factory, kind):
     module, encoder = encoder_factory(kind)
@@ -172,6 +183,7 @@ def test_variable_padding_and_batch_masks(encoder_factory, kind):
     assert warmup.imgs.shape == warmup.videos.shape == (0, 24)
     visual = module.ImageTaskSample(
         __key__="frame",
+        **({"__restore_key__": ("shard", 2)} if kind == "qwen" else {}),
         __subflavors__={},
         imgs=images,
         videos=videos,
@@ -185,6 +197,8 @@ def test_variable_padding_and_batch_masks(encoder_factory, kind):
     )
     batch = encoder.encode_batch(encoder.batch([visual, plain]))
     assert batch["__keys__"] == ["frame", "demo"] and "__subflavors__" not in batch
+    if kind == "qwen" and hasattr(Batch, "from_samples"):
+        assert list(batch["__restore_key__"]) == [("shard", 2), ("shard", 0)]
     assert batch["text"].shape == (2, (len(plain.text) + 3) // 4 * 4)
     assert batch["text"][0, 5:].eq(0).all() and batch["target"][0, 5:].eq(-100).all()
     assert batch["image_input_mask"].nonzero().tolist() == [[0, 0], [0, 1]]
@@ -285,6 +299,9 @@ def test_vqa_weighted_answer_uses_merged_image_tokens_and_masked_prompt(
     Image.new("RGB", (56, 56), (10, 20, 30)).save(path)
     sample = SimpleNamespace(
         __key__="answer",
+        __restore_key__=("shard", 1),
+        __sources__=None,
+        __subflavor__=None,
         __subflavors__={},
         image=path,
         context="<image>lift",
@@ -296,6 +313,8 @@ def test_vqa_weighted_answer_uses_merged_image_tokens_and_masked_prompt(
         result = encoder.encode_vqa(sample)
     finally:
         np.random.set_state(state)
+    if kind == "qwen":
+        assert result.__restore_key__ == sample.__restore_key__
     assert result.image_thw_grids.tolist() == [[1, 4, 4]]
     assert result.image_input_mask.sum() == 4
     assert (result.target[result.image_input_mask] == -100).all()

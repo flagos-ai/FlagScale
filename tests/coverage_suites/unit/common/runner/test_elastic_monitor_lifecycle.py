@@ -2,11 +2,21 @@
 
 import os
 import time
+from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
 from omegaconf import OmegaConf
 
+from flagscale.runner.elastic import monitor_service
 from flagscale.runner.elastic.monitor_service import MonitorService
 from flagscale.runner.utils import JobStatus
+
+
+@pytest.fixture(autouse=True)
+def isolate_monitor_signals(monkeypatch):
+    # MonitorService installs SIGINT/SIGTERM handlers that outlive the monitor thread.
+    monkeypatch.setattr(monitor_service, "signal", Mock())
 
 
 def _config(tmp_path, timeout=1800):
@@ -77,12 +87,6 @@ def test_monitor_hang_detection_and_diagnostic_use_shared_log(tmp_path):
 
 
 def test_worker_diagnostics_prefer_current_log_and_isolate_bad_hosts(tmp_path, monkeypatch):
-    from pathlib import Path
-    from unittest.mock import Mock
-
-    from flagscale.runner.elastic import monitor_service
-
-    monkeypatch.setattr(monitor_service, "signal", Mock())
     runner = Runner()
     runner.resources = {"head": {}, "worker": {}}
     config = _config(tmp_path)
@@ -111,11 +115,6 @@ def test_worker_diagnostics_prefer_current_log_and_isolate_bad_hosts(tmp_path, m
 
 
 def test_monitor_handles_node_local_and_unallocated_jobs(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
-    from flagscale.runner.elastic import monitor_service
-
-    monkeypatch.setattr(monitor_service, "signal", Mock())
     config = _config(tmp_path)
     config.experiment.runner.no_shared_fs = True
     for host, rank in [("worker", 3), (None, None)]:

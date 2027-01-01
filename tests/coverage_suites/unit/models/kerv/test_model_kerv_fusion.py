@@ -19,7 +19,15 @@ rotary = import_module("KERVRuntimeOptimization.adaptive_rotary_fusion")
 cache = import_module("KERVRuntimeOptimization.rotary_cache")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-requires_cuda = pytest.mark.skipif(DEVICE == "cpu", reason="KERV Triton kernels require CUDA")
+
+
+@pytest.fixture
+def require_cuda_kernel():
+    if DEVICE == "cpu":
+        pytest.skip("KERV Triton kernels require CUDA")
+    # transfer_to_npu can redirect CUDA allocations even when is_available() is true.
+    if torch.empty(0, device=DEVICE).device.type == "npu":
+        pytest.skip("KERV CUDA Triton kernels cannot run on redirected NPU tensors")
 
 
 class _FrequencyTable(nn.Module):
@@ -207,7 +215,7 @@ def test_rotary_cache_validates_layers_and_invalidates_on_each_forward(tmp_path)
         cache._install_on_language_model(stack, state)
 
 
-@requires_cuda
+@pytest.mark.usefixtures("require_cuda_kernel")
 @pytest.mark.parametrize("length", [3, 12])
 def test_rotary_gathers_nonmonotonic_positions_and_writes_only_resident_key_slice(length):
     q = torch.arange(length * 4 * 128, device=DEVICE).float().sin().bfloat16()
@@ -230,7 +238,7 @@ def test_rotary_gathers_nonmonotonic_positions_and_writes_only_resident_key_slic
         rotary.fused_rotary_qk_direct(q, k, selected_cos, selected_sin, output_key=storage)
 
 
-@requires_cuda
+@pytest.mark.usefixtures("require_cuda_kernel")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_residual_rms_preserves_alias_and_rounds_before_weight(dtype, tmp_path):
     x = torch.linspace(-2, 2, 384, device=DEVICE, dtype=dtype).view(3, 128)
