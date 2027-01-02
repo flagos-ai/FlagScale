@@ -12,3 +12,14 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # transformers is pinned at 4.57.6; the patched versions (5.x) are a
+      # major-version bump that changes the model-code API surface. Upgrade
+      # to 5.x once API compatibility is verified. Re-evaluate after the
+      # 5.x line stabilises.
+      - dependency-name: "transformers"
+      # torch on iluvatar is resolved from the vendor COREX index as a
+      # custom +corex build; Dependabot cannot resolve a patched version
+      # from that ecosystem. Pin is managed in requirements/iluvatar/constraints.txt.
+      - dependency-name: "torch"
+        versions: ["*+corex*"]
