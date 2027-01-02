@@ -41,9 +41,7 @@ if __name__ == "__main__":
     )
     plan_json = os.environ.get("PLAN_JSON", "").strip()
     if plan_json:
-        errors += plan_failures(
-            json.loads(plan_json), platforms, os.environ["SOURCE_SHA"]
-        )
+        errors += plan_failures(json.loads(plan_json), platforms, os.environ["SOURCE_SHA"])
     if errors:
         raise SystemExit(f"CI failed or did not finish: {', '.join(errors)}")
     if plan_json:
