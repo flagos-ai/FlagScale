@@ -1,7 +1,7 @@
 # Vendor torch, PCCL, PPU SDK and driver compatibility belong to BASE_IMAGE.
 # Never add torch/torch_cpu/NVIDIA Apex/CUDA FlashAttention here.
 -r base.txt
-setuptools==80.9.0
+setuptools==84.1.0
 wheel==0.45.1
 pybind11>=3.0.1
 packaging>=24.2
