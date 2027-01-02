@@ -179,6 +179,7 @@ from megatron.core.utils import (
     StragglerDetector,
     check_param_hashes_across_dp_replicas,
     configure_nvtx_profiling,
+    flatten_batch_for_packed_sequences,
     get_attr_wrapped_model,
     get_model_config,
     get_pg_rank,
@@ -2524,6 +2525,7 @@ def dummy_train_step(data_iterator):
     args = get_args()
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = getattr(args, 'sft', False)
+    has_cu_seqlens = is_sft or args.dataloader_inter_document_masking
     is_hybrid_cp = args.hybrid_context_parallel
 
     BATCH_KEYS = [
@@ -2546,7 +2548,7 @@ def dummy_train_step(data_iterator):
                 batch,
                 broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
                 broadcast_group=mpu.get_tensor_model_parallel_group(),
-                is_sft=is_sft,
+                is_sft=has_cu_seqlens,
                 is_hybrid_cp=is_hybrid_cp,
                 create_attention_mask_in_dataloader=args.create_attention_mask_in_dataloader,
                 cp_size=args.context_parallel_size,
@@ -2558,11 +2560,13 @@ def dummy_train_step(data_iterator):
                 is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
                 is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
             )
+            batch = flatten_batch_for_packed_sequences(batch)
             batch = get_batch_on_this_cp_rank(
                 batch,
                 is_hybrid_cp=is_hybrid_cp,
                 cp_group=get_context_parallel_group(),
                 hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+                use_per_sequence_balancing=args.dataloader_inter_document_masking and not is_sft,
             )
 
 

@@ -150,6 +150,7 @@ def slice_loss_scale_on_cp_rank(batch, cp_group, is_hybrid_cp=False, use_contigu
 
 def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dualpipev_stage=None):
     args = get_args()
+    has_cu_seqlens = args.sft or args.dataloader_inter_document_masking
     config = core_transformer_config_from_args(args)
     tp_rank = mpu.get_tensor_model_parallel_rank()
     mtp_on_this_rank = mtp_on_this_rank_func(
@@ -228,15 +229,19 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
             return None
         if tp_rank != 0:
             value = torch.empty(
-                (1, int(numel.item())), dtype=torch.int32, device=cur_platform.device()
+                (args.micro_batch_size, int(numel.item()) // args.micro_batch_size),
+                dtype=torch.int32,
+                device=cur_platform.device(),
             )
         _broadcast(value)
         return value
 
-    if args.sft:
+    if has_cu_seqlens:
         batch["cu_seqlens"] = _broadcast_cu_seqlens(batch.get("cu_seqlens"))
         if tp_rank != 0:
-            batch["max_seqlen"] = torch.empty(1, dtype=torch.int32, device=cur_platform.device())
+            batch["max_seqlen"] = torch.empty(
+                args.micro_batch_size, dtype=torch.int32, device=cur_platform.device()
+            )
         _broadcast(batch["max_seqlen"])
         batch["cu_seqlens_padded"] = _broadcast_cu_seqlens(batch.get("cu_seqlens_padded"))
     ######### FlagScale End #########
@@ -279,7 +284,8 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         batch["loss_scale"] = batch["loss_scale"].reshape(1, -1)
     ######### FlagScale End #########
     batch = flatten_batch_for_packed_sequences(batch)
-    if batch["cu_seqlens"] is not None:
+    # Virtual chunks on this physical stage consume the same packed microbatch.
+    if batch["cu_seqlens"] is not None and vp_stage in (None, 0):
         update_seqlen_stats_from_cu_seqlens(batch["cu_seqlens"].squeeze(0))
 
     ######### FlagScale Begin #########
@@ -290,6 +296,7 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         is_hybrid_cp=args.hybrid_context_parallel,
         cp_group=cp_group,
         hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+        use_per_sequence_balancing=args.dataloader_inter_document_masking and not args.sft,
     )
     for layout, layout_batch in cp_batch.batches_by_layout.items():
         slice_loss_scale_on_cp_rank(
