@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts/ci"))
 
-from commands import comment, parse_request, source
+from commands import comment, parse_request, publish_report, report, source
 from github_api import APIError
 
 ROOT = "/repos/team/FlagScale"
@@ -65,6 +65,7 @@ class API:
         self.workflow = {"id": 7, "state": "active"}
         self.pr_reads = self.run_reads = 0
         self.race = None
+        self.comment_error = None
 
     def get(self, path, **params):
         self.calls.append(("get", path, params))
@@ -101,6 +102,8 @@ class API:
 
     def post(self, path, data=None):
         self.calls.append(("post", path, data))
+        if path.endswith("/comments") and self.comment_error:
+            raise self.comment_error
 
     @property
     def mutations(self):
@@ -137,6 +140,82 @@ def test_writer_dispatch(target):
         {"ref": "main", "inputs": {"pr_number": "42", "head_sha": SHA, "platform": target}},
     )
     assert "does not replace" in api.mutations[1][2]["body"]
+
+
+def test_dispatch_survives_confirmation_comment_forbidden(tmp_path, monkeypatch):
+    api = API()
+    api.comment_error = APIError(403)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    result = comment(api, api.event)
+
+    assert "dispatched" in result
+    assert "HTTP 403" in result
+    assert api.mutations[0][1].endswith("/ci-request.yml/dispatches")
+    assert api.mutations[1][1].endswith("/issues/42/comments")
+    assert "dispatched successfully" in summary.read_text()
+
+
+def test_report_posts_result_with_run_link():
+    api = API()
+    result = report(
+        api,
+        "team/FlagScale",
+        "42",
+        SHA,
+        "hygon",
+        "failure",
+        "https://github.com/team/FlagScale/actions/runs/99",
+    )
+
+    assert result == "Published supplemental CI failure result on PR #42"
+    assert api.mutations == [
+        (
+            "post",
+            ROOT + "/issues/42/comments",
+            {
+                "body": "Supplemental CI **failed** for **hygon**, commit `aaaaaaa`. "
+                "[View workflow run](https://github.com/team/FlagScale/actions/runs/99). "
+                "This requested run is associated with this PR but does not replace the "
+                "required CI merge gate."
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("conclusion", ["unknown", "in_progress", "success/failure"])
+def test_report_rejects_untrusted_conclusion(conclusion):
+    with pytest.raises(ValueError, match="conclusion"):
+        report(
+            API(),
+            "team/FlagScale",
+            "42",
+            SHA,
+            "hygon",
+            conclusion,
+            "https://github.com/team/FlagScale/actions/runs/99",
+        )
+
+
+def test_report_comment_failure_is_visible_without_failing_request(tmp_path, monkeypatch):
+    api = API()
+    api.comment_error = APIError(403)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    result = publish_report(
+        api,
+        "team/FlagScale",
+        "42",
+        SHA,
+        "hygon",
+        "failure",
+        "https://github.com/team/FlagScale/actions/runs/99",
+    )
+
+    assert "Could not publish" in result
+    assert "workflow run remains the source of truth" in summary.read_text()
 
 
 @pytest.mark.parametrize("permission", ["read", "triage", "none"])
@@ -329,3 +408,12 @@ def test_trusted_python_controllers():
         assert "ref: ${{ github.event.repository.default_branch }}" in text
         assert "GH_TOKEN: ${{ github.token }}" in text
         assert "GITHUB_API_URL: ${{ github.api_url }}" in text
+
+
+def test_requested_workflow_publishes_short_named_pr_result():
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/ci-request.yml"
+    text = path.read_text()
+    assert "run-name: 'Requested CI: PR #${{ inputs.pr_number }} / ${{ inputs.platform }}'" in text
+    assert "inputs.head_sha }}'" not in text.splitlines()[2]
+    assert "issues: write" in text
+    assert "python .github/scripts/ci/commands.py report" in text

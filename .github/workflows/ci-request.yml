@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 name: Requested CI
-run-name: 'Requested CI: PR #${{ inputs.pr_number }} / ${{ inputs.platform }} / ${{ inputs.head_sha }}'
+run-name: 'Requested CI: PR #${{ inputs.pr_number }} / ${{ inputs.platform }}'
 
 on:
   workflow_dispatch:
@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
   pull-requests: read
 
 # A platform supplement cannot cancel the ordinary required CI run.
@@ -133,3 +134,15 @@ jobs:
           REQUIRED_JOBS: '["resolve"]'
           EVIDENCE_ROOT: ${{ runner.temp }}/ci-evidence
         run: python .github/scripts/ci/check_results.py
+      - name: Publish requested CI result on PR
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          REQUESTED_PLATFORM: ${{ inputs.platform }}
+          CI_CONCLUSION: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python .github/scripts/ci/commands.py report
