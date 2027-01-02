@@ -206,23 +206,21 @@ def _write_bucket(writer, plan, resolver):
     path = writer.fs.concat_path(writer.path, file_name)
     tensor_items = [item for item in plan.items if item.type != WriteItemType.BYTE_IO]
     bytes_items = [item for item in plan.items if item.type == WriteItemType.BYTE_IO]
+    # Older DCP writers use the default safe_tensors=False instead of a format enum.
+    format_args = (writer.serialization_format,) if hasattr(writer, "serialization_format") else ()
     write_results = []
     with writer.fs.create_stream(path, "wb") as stream:
         for item in bytes_items:
             data = resolver.resolve_data(item)
             write_results.append(
-                _write_item(
-                    writer.transforms, stream, data, item, file_name, writer.serialization_format
-                )
+                _write_item(writer.transforms, stream, data, item, file_name, *format_args)
             )
         for item in tensor_items:
             data = resolver.resolve_data(item)
             if data.device.type != "cpu":
                 data = data.to("cpu")
             write_results.append(
-                _write_item(
-                    writer.transforms, stream, data, item, file_name, writer.serialization_format
-                )
+                _write_item(writer.transforms, stream, data, item, file_name, *format_args)
             )
         os.fsync(stream.fileno())
     return write_results
