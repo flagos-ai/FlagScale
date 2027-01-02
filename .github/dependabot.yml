@@ -18,6 +18,10 @@ updates:
       # to 5.x once API compatibility is verified. Re-evaluate after the
       # 5.x line stabilises.
       - dependency-name: "transformers"
+      # diffusers is pinned at 0.36.0 as the functional baseline for the
+      # Qwen-GR00T VLA model (PR #1120). 0.36 -> 0.38 spans two minor
+      # versions. Re-evaluate after VLA functional tests pass with 0.38.
+      - dependency-name: "diffusers"
       # torch on iluvatar is resolved from the vendor COREX index as a
       # custom +corex build; Dependabot cannot resolve a patched version
       # from that ecosystem. Pin is managed in requirements/iluvatar/constraints.txt.
