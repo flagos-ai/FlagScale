@@ -39,12 +39,11 @@ if __name__ == "__main__":
         platforms,
         json.loads(os.environ.get("REQUIRED_JOBS", '["lint","generate-matrix"]')),
     )
-    if "PLAN_JSON" in os.environ:
-        errors += plan_failures(
-            json.loads(os.environ["PLAN_JSON"]), platforms, os.environ["SOURCE_SHA"]
-        )
+    plan_json = os.environ.get("PLAN_JSON", "").strip()
+    if plan_json:
+        errors += plan_failures(json.loads(plan_json), platforms, os.environ["SOURCE_SHA"])
     if errors:
         raise SystemExit(f"CI failed or did not finish: {', '.join(errors)}")
-    if "PLAN_JSON" in os.environ:
-        verify_results(json.loads(os.environ["PLAN_JSON"]), Path(os.environ["EVIDENCE_ROOT"]))
+    if plan_json:
+        verify_results(json.loads(plan_json), Path(os.environ["EVIDENCE_ROOT"]))
     print("All selected CI checks and execution evidence passed")

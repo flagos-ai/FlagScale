@@ -51,12 +51,12 @@ def test_cache_hits_still_publish_validated_artifacts(package, publish):
 )
 def test_every_platform_reaches_fallback_after_failed_cache_restore(name):
     steps = [step for job in workflow(name)["jobs"].values() for step in job.get("steps", [])]
-    caches = [step for step in steps if step.get("uses") == "actions/cache/restore@v4"]
+    caches = [step for step in steps if step.get("uses", "").startswith("actions/cache/restore@")]
     recovery = [
         step for step in steps if step.get("uses", "").endswith("/restore-prepared-runtime")
     ]
     assert len(caches) == len(recovery) == 2
-    assert not any(step.get("uses") == "actions/download-artifact@v4" for step in steps)
+    assert not any(step.get("uses", "").startswith("actions/download-artifact@") for step in steps)
     for cache in caches:
         assert cache["continue-on-error"] is True
         assert cache["timeout-minutes"] == 15
