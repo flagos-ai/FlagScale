@@ -18,7 +18,7 @@
 vllm @ https://resource.flagos.net/repository/flagos-pypi-hosted/packages/vllm/0.13.0%2Bfl.0.1.cu128.g72506c983/vllm-0.13.0%2Bfl.0.1.cu128.g72506c983-cp312-cp312-linux_x86_64.whl
 
 # support 0.5b_multiple_instance ci test
-ray==2.49.1
+ray==2.57.0
 gymnasium==1.2.3
 dm-tree==0.1.9
 
