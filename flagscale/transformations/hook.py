@@ -222,32 +222,34 @@ class ModuleHookRegistry:
             name: The name of the hook.
             recursive: Whether to remove the hook recursively.
         """
-        if name not in self._hooks:
-            return
+        if name in self._hooks:
+            hook = self._hooks[name]
+            idx = self._order.index(name)
+            fn_ref = self._fn_refs[idx]
 
-        hook = self._hooks[name]
-        idx = self._order.index(name)
-        fn_ref = self._fn_refs[idx]
+            # Determine which forward to restore at this splice point
+            old_forward = (
+                fn_ref.original_forward if fn_ref.original_forward is not None else fn_ref.forward
+            )
 
-        # Determine which forward to restore at this splice point
-        old_forward = (
-            fn_ref.original_forward if fn_ref.original_forward is not None else fn_ref.forward
-        )
+            # Splice: if removing the last link, restore module.forward,
+            # otherwise point the next link's underlying forward to the restored function
+            if idx == len(self._fn_refs) - 1:
+                self._module_ref.forward = old_forward
+            else:
+                next_ref = self._fn_refs[idx + 1]
+                if next_ref.original_forward is not None:
+                    next_ref.original_forward = old_forward
+                else:
+                    next_ref.forward = old_forward
 
-        # Splice: if removing the last link, restore module.forward,
-        # otherwise point the next link's forward to the restored function
-        if idx == len(self._fn_refs) - 1:
-            self._module_ref.forward = old_forward
-        else:
-            self._fn_refs[idx + 1].forward = old_forward
+            # Allow hook to clean up and possibly adjust module
+            self._module_ref = hook.on_detach(self._module_ref)
 
-        # Allow hook to clean up and possibly adjust module
-        self._module_ref = hook.on_detach(self._module_ref)
-
-        # Drop bookkeeping
-        self._hooks.pop(name, None)
-        self._order.pop(idx)
-        self._fn_refs.pop(idx)
+            # Drop bookkeeping
+            self._hooks.pop(name, None)
+            self._order.pop(idx)
+            self._fn_refs.pop(idx)
 
         if recursive:
             # This happens before torch.compile, so calling `unwrap_module` is not necessary.
@@ -275,17 +277,19 @@ class ModuleHookRegistry:
                 if reg is not None:
                     reg.reset_stateful_hooks(recursive=False)
 
-    def set_state_scope(self, name: str | None = None) -> None:
+    def set_state_scope(self, name: str | None = None, recursive: bool = True) -> None:
         # TODO(yupu): Does the order matter?
         for hook_name in reversed(self._order):
             self._hooks[hook_name].set_state_scope(name)
 
-        for module_name, module in unwrap_module(self._module_ref).named_modules():
-            if module_name == "":
-                continue
-            reg = ModuleHookRegistry.get_registry_if_present(module)
-            if reg is not None:
-                reg.set_state_scope(name)
+        if recursive:
+            for module_name, module in unwrap_module(self._module_ref).named_modules():
+                if module_name == "":
+                    continue
+                module = unwrap_module(module)
+                reg = ModuleHookRegistry.get_registry_if_present(module)
+                if reg is not None:
+                    reg.set_state_scope(name, recursive=False)
 
     def __repr__(self) -> str:
         registry_repr = ""

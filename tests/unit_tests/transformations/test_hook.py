@@ -204,3 +204,62 @@ class HookTests(unittest.TestCase):
         registry.register_hook(SkipLayerHook(skip_layer=False), "skip_layer_hook")
         output = self.model(input).mean().item()
         self.assertNotEqual(output, 0.0)
+
+    def test_remove_hook_before_custom_forward_hook(self):
+        x = torch.randn(1, 4, generator=self.get_generator())
+        baseline = self.model(x).clone()
+
+        registry = ModuleHookRegistry.get_or_create_registry(self.model)
+        registry.register_hook(AddHook(1), "add_hook")
+        registry.register_hook(SkipLayerHook(skip_layer=True), "skip_layer_hook")
+
+        # Removing the earlier hook must preserve SkipLayerHook's custom_forward
+        registry.remove_hook("add_hook")
+        self.assertTrue(torch.equal(self.model(x), x))
+
+        # Removing SkipLayerHook afterwards must restore the original forward, not add_hook
+        registry.remove_hook("skip_layer_hook")
+        self.assertTrue(torch.allclose(self.model(x), baseline))
+
+        # And when custom_forward delegates to original_forward, removing an earlier hook
+        # must splice it out of original_forward as well
+        registry.register_hook(AddHook(1), "add_hook")
+        registry.register_hook(SkipLayerHook(skip_layer=False), "skip_layer_hook")
+        registry.remove_hook("add_hook")
+        self.assertTrue(torch.allclose(self.model(x), baseline))
+
+    def test_remove_hook_recursive_when_absent_on_parent(self):
+        parent_registry = ModuleHookRegistry.get_or_create_registry(self.model)
+        child_registries = [
+            ModuleHookRegistry.get_or_create_registry(block) for block in self.model.blocks
+        ]
+        for child_reg in child_registries:
+            child_reg.register_hook(AddHook(1), "child_hook")
+
+        parent_registry.remove_hook("child_hook", recursive=True)
+
+        for child_reg in child_registries:
+            self.assertIsNone(child_reg.get_hook("child_hook"))
+
+    def test_set_state_scope_visits_nested_submodules_once(self):
+        calls: list[tuple[str, str | None]] = []
+
+        class RecordingHook(ModelHook):
+            def __init__(self, tag: str):
+                super().__init__()
+                self.tag = tag
+
+            def set_state_scope(self, name: str | None = None) -> None:
+                calls.append((self.tag, name))
+
+        root_reg = ModuleHookRegistry.get_or_create_registry(self.model)
+        block_reg = ModuleHookRegistry.get_or_create_registry(self.model.blocks[0])
+        leaf_reg = ModuleHookRegistry.get_or_create_registry(self.model.blocks[0].proj_in)
+
+        root_reg.register_hook(RecordingHook("root"), "rec")
+        block_reg.register_hook(RecordingHook("block"), "rec")
+        leaf_reg.register_hook(RecordingHook("leaf"), "rec")
+
+        root_reg.set_state_scope("scope_a")
+
+        self.assertEqual(calls, [("root", "scope_a"), ("block", "scope_a"), ("leaf", "scope_a")])
