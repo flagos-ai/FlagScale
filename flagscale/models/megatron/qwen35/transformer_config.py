@@ -134,6 +134,11 @@ def get_vision_model_config(args, config):
     config.num_layers_in_first_pipeline_stage = None
     config.num_layers_in_last_pipeline_stage = None
 
+    # These settings describe the text decoder's TP layout and attention schedule.
+    config.gqa_kv_only = False
+    config.retained_attention_layers_per_stage = None
+    config.moe_shared_expert_sequence_local = False
+
     # Reset recompute settings for vision encoder
     if args.vision_recompute_activations:
         config.recompute_granularity = "full"

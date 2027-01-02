@@ -157,6 +157,7 @@ class LanguageTransformerBlock(TransformerBlock):
                     rotary_pos_emb,
                 )
 
+        retained = getattr(self, "retained_attention_layers", ())
         if self.config.recompute_method == 'uniform':
             # Uniformly divide the total number of Transformer layers and checkpoint
             # the input activation of each divided chunk.
@@ -166,7 +167,12 @@ class LanguageTransformerBlock(TransformerBlock):
                 chunk_end = min(
                     layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
                 )
-                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
+                if layer_idx in retained:
+                    hidden_states, context = custom(layer_idx, chunk_end)(
+                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                    )
+                else:
+                    hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 # NOTE: Assume that this is first pipeline stage that has at least three layers.
                     #       The other stages will just pass None for visual_pos_masks and deepstack_visual_embeds.
@@ -208,9 +214,10 @@ class LanguageTransformerBlock(TransformerBlock):
                 if (
                     layer_idx >= recompute_skip_num_layers
                     and layer_idx < recompute_layers + recompute_skip_num_layers
+                    and layer_idx not in retained
                 ):
                     hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-                elif checkpoint_activation:
+                elif checkpoint_activation and layer_idx not in retained:
                     mlp = self._get_layer(layer_idx).mlp
                     mlp.checkpoint_swiglu = True
                     try:

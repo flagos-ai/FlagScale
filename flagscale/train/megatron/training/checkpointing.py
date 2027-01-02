@@ -1926,6 +1926,28 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     if 'args' in state_dict and not args.finetune:
         checkpoint_args = state_dict['args']
         check_checkpoint_args(checkpoint_args)
+        # DP buckets store optimizer moments in local weight order. Only the
+        # fully reshardable format maps them through the QKV checkpoint factory.
+        layout_changed = getattr(checkpoint_args, 'gqa_kv_only', False) != getattr(
+            args, 'gqa_kv_only', False
+        )
+        if (
+            layout_changed
+            and not release
+            and not args.no_load_optim
+            and optimizer is not None
+            and (
+                ckpt_format != 'torch_dist'
+                or (
+                    args.use_distributed_optimizer
+                    and sharded_sd_metadata.get('distrib_optim_sharding_type') != 'fully_reshardable'
+                )
+            )
+        ):
+            raise RuntimeError(
+                'Changing gqa_kv_only requires a fully reshardable optimizer checkpoint '
+                'or --no-load-optim.'
+            )
         args.consumed_train_samples = getattr(checkpoint_args,
                                               'consumed_train_samples', 0)
         args.skipped_train_samples = getattr(checkpoint_args,
