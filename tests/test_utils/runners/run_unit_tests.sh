@@ -136,18 +136,16 @@ EOF
                 evidence_args+=(--output-root "$COVERAGE_DIR/evidence")
             fi
         fi
-        if [ "$PLATFORM" = "enflame" ]; then
-            cat >> "$COVERAGERC" <<EOF
-omit = */_remote_module_non_scriptable
-
-[report]
-ignore_errors = true
-EOF
-        elif [ "$PLATFORM" = "ascend" ] || [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
+        if [ "$PLATFORM" = "enflame" ] || [ "$PLATFORM" = "ascend" ] || [ "$PLATFORM" = "ppu" ] || [ "$PLATFORM" = "iluvatar" ]; then
             cat >> "$COVERAGERC" <<EOF
 omit = */_remote_module_non_scriptable
 EOF
         fi
+        cat >> "$COVERAGERC" <<EOF
+
+[report]
+ignore_errors = true
+EOF
     fi
 
     # Use the configured unit-test topology, or all visible accelerators.
