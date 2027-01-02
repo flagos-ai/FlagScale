@@ -2,7 +2,7 @@
 # Copyright (c) 2026 FlagOS Contributors. All rights reserved.
 #
 # Vendored from ms-swift (Apache-2.0): swift/dataset/preprocessor/core.py.
-# Only imports are rewritten; the logic is unchanged.
+# FlagScale adapts imports and checks for the optional datasets Json feature.
 import ast
 import datasets
 import json
@@ -16,7 +16,6 @@ from datasets import IterableDataset as HfIterableDataset
 from datasets import Sequence, Value
 from itertools import chain
 from ..._utils import get_cache_dir
-from packaging import version
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
 from ...template import history_to_messages
@@ -64,7 +63,8 @@ class RowPreprocessor:
         self.traceback_limit = traceback_limit
         self._traceback_counter = 0
         self.dataset_sample = dataset_sample
-        self.datasets_4 = version.parse(datasets.__version__) >= version.parse('4.0')
+        # FlagScale: datasets 4.5.0 still needs the explicit message schema.
+        self.has_json_feature = hasattr(datasets.features, 'Json')
         if not isinstance(random_state, np.random.RandomState):
             random_state = np.random.RandomState(random_state)
         self.random_state = random_state
@@ -263,7 +263,7 @@ class RowPreprocessor:
 
             if features is not None:
 
-                if self.datasets_4:
+                if self.has_json_feature:
                     from datasets.features import Json, List
                     messages_feature = List(Json())
                     for key in ['messages', 'rejected_messages', 'positive_messages', 'negative_messages']:
