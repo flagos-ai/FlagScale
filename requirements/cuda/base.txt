@@ -24,7 +24,7 @@ torchvision==0.24.0
 
 # for robotics
 datasets==4.5.0
-diffusers==0.38.0
+diffusers==0.36.0
 draccus==0.11.5
 einops==0.8.2
 epath==0.7
