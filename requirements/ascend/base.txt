@@ -20,7 +20,7 @@
 # the pinned Ascend base image. Do not resolve or replace them here.
 
 # for robotics
-datasets==4.5.0
+datasets==5.0.1
 diffusers==0.36.0
 draccus==0.11.5
 einops==0.8.2

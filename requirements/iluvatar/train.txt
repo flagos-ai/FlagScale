@@ -16,7 +16,7 @@ tensorboard>=2.19.0
 psutil>=5.9.8
 # Shared runner/autotuner and dataset utilities are imported by public unit tests.
 pandas==2.2.3
-datasets==4.5.0
+datasets==5.0.1
 # Newer wheels require NumPy 2, incompatible with the pinned vendor runtime.
 pyarrow==21.0.0
 # Match the datasets fsspec upper bound while retaining Energon storage support.
