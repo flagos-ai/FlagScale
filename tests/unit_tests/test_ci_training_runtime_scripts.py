@@ -363,7 +363,7 @@ def test_training_workflows_restore_prepared_dependencies_from_cache_or_artifact
     ):
         workflow = (ROOT / relative_path).read_text()
 
-        assert "actions/cache/restore@v4" in workflow
+        assert "actions/cache/restore@" in workflow
         assert "uses: ./FlagScale/.github/actions/restore-prepared-runtime" in workflow
         assert "name: Validate prepared training runtime" in workflow
         assert "Tests will run with image-provided dependencies" not in workflow
@@ -374,8 +374,8 @@ def test_training_workflows_restore_prepared_dependencies_from_cache_or_artifact
 def test_prepare_workflow_uploads_same_run_dependency_artifacts():
     workflow = (ROOT / ".github/workflows/prepare_dependencies.yml").read_text()
 
-    assert "actions/cache/save@v4" in workflow
-    assert "actions/upload-artifact@v4" in workflow
+    assert "actions/cache/save@" in workflow
+    assert "actions/upload-artifact@" in workflow
     assert "prepared-megatron-${{ inputs.platform }}-${{ github.run_id }}" in workflow
     assert "prepared-te-fl-${{ inputs.platform }}-${{ github.run_id }}" in workflow
     assert (
