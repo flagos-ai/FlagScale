@@ -334,7 +334,9 @@ def test_all_planned_entrypoints_and_gates_consume_execution_evidence():
         entry = workflow(name)
         gate_job = entry["jobs"]["requested-complete" if name == "ci-request" else "ci-complete"]
         assert gate_job["if"].startswith("always()")
-        assert any(s.get("uses") == "actions/download-artifact@v4" for s in gate_job["steps"])
+        assert any(
+            s.get("uses", "").startswith("actions/download-artifact@") for s in gate_job["steps"]
+        )
         assert any("check_results.py" in s.get("run", "") for s in gate_job["steps"])
         assert "CI_AFFECTED_TESTS_ENABLED" not in json.dumps(entry)
     common = workflow("all_tests_common")["jobs"]["all_tests_complete"]
@@ -343,7 +345,7 @@ def test_all_planned_entrypoints_and_gates_consume_execution_evidence():
         steps = next(iter(workflow("functional_tests_" + task)["jobs"].values()))["steps"]
         assert any("flagcicd_evidence.py" in s.get("run", "") for s in steps)
         assert any(
-            s.get("uses") == "actions/upload-artifact@v4"
+            s.get("uses", "").startswith("actions/upload-artifact@")
             and s.get("with", {}).get("name", "").startswith("ci-evidence-")
             for s in steps
         )
